@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/oschwald/maxminddb-golang"
 )
@@ -18,6 +19,58 @@ type GeoCity struct {
 	ISP       string  `json:"isp"`
 	Latitude  float64 `json:"latitude"`
 	Longitude float64 `json:"longitude"`
+}
+
+var chinesePlaceNames = map[string]map[string]string{
+	"CN": {
+		"beijing": "北京市", "tianjin": "天津市", "shanghai": "上海市", "chongqing": "重庆市",
+		"shenzhen": "深圳市", "guangzhou": "广州市", "hangzhou": "杭州市", "nanjing": "南京市",
+		"chengdu": "成都市", "wuhan": "武汉市", "xi'an": "西安市", "xian": "西安市",
+		"guangdong": "广东省", "zhejiang": "浙江省", "jiangsu": "江苏省", "shandong": "山东省",
+		"henan": "河南省", "hebei": "河北省", "hubei": "湖北省", "hunan": "湖南省",
+		"sichuan": "四川省", "fujian": "福建省", "jiangxi": "江西省", "anhui": "安徽省",
+		"liaoning": "辽宁省", "jilin": "吉林省", "heilongjiang": "黑龙江省", "shanxi": "山西省",
+		"shaanxi": "陕西省", "gansu": "甘肃省", "qinghai": "青海省", "hainan": "海南省",
+		"guizhou": "贵州省", "yunnan": "云南省", "guangxi": "广西", "ningxia": "宁夏",
+		"inner mongolia": "内蒙古", "xinjiang": "新疆", "tibet": "西藏",
+	},
+	"HK": {
+		"sheung wan": "香港上环", "central": "香港中环", "central and western": "香港中西区",
+		"wan chai": "香港湾仔", "kowloon": "香港九龙", "tsim sha tsui": "香港尖沙咀",
+		"hong kong": "中国香港",
+	},
+	"MO": {"macau": "中国澳门", "macao": "中国澳门", "taipa": "澳门氹仔"},
+	"TW": {"taipei": "台北市", "new taipei": "新北市", "taichung": "台中市", "kaohsiung": "高雄市", "tainan": "台南市"},
+}
+
+// LocalizedCity uses a known Chinese city or region name for display without changing the location's ISO code.
+func (g GeoCity) LocalizedCity() string {
+	code := strings.ToUpper(g.Country)
+	names, ok := chinesePlaceNames[code]
+	if !ok {
+		return g.City
+	}
+	for _, place := range []string{g.City, g.Region} {
+		place = strings.TrimSpace(place)
+		if strings.ContainsFunc(place, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+			return place
+		}
+		key := strings.ToLower(place)
+		key = strings.TrimSuffix(strings.TrimSuffix(key, " city"), " province")
+		if name := names[key]; name != "" {
+			return name
+		}
+	}
+	return countryName(code)
+}
+
+func geoPlaceName(names map[string]string) string {
+	for _, language := range []string{"zh-CN", "zh-Hans", "zh", "zh-HK", "zh-TW", "zh-Hant", "en"} {
+		if name := names[language]; name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 type GeoASN struct {
@@ -171,14 +224,14 @@ func (g *GeoIP) CityInfo(ip string) GeoCity {
 			}
 			out.Region = reg.Province
 			out.City = reg.City
-			if out.City == "" {
-				out.City = reg.Province
-			}
+			out.City = out.LocalizedCity()
 			out.ISP = reg.ISP
 			return out
 		}
 	}
-	return g.cityDatabaseInfo(ip)
+	out = g.cityDatabaseInfo(ip)
+	out.City = out.LocalizedCity()
+	return out
 }
 
 // CityDatabaseInfo returns the city database's coordinates without substituting regional centroids.
@@ -214,15 +267,9 @@ func (g *GeoIP) cityDatabaseInfo(ip string) GeoCity {
 		return out
 	}
 	out.Country = rec.Country.ISOCode
-	out.City = rec.City.Names["zh-CN"]
-	if out.City == "" {
-		out.City = rec.City.Names["en"]
-	}
+	out.City = geoPlaceName(rec.City.Names)
 	if len(rec.Subdivisions) > 0 {
-		out.Region = rec.Subdivisions[0].Names["zh-CN"]
-		if out.Region == "" {
-			out.Region = rec.Subdivisions[0].Names["en"]
-		}
+		out.Region = geoPlaceName(rec.Subdivisions[0].Names)
 	}
 	out.Latitude = rec.Location.Latitude
 	out.Longitude = rec.Location.Longitude

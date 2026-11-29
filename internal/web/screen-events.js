@@ -2,7 +2,7 @@
 
 const SCREEN_EVENT_LIMIT = 60;
 const SCREEN_LIVE_MAX_AGE = 20000;
-const SCREEN_REPLAY_INTERVAL = 6500;
+const SCREEN_REPLAY_INTERVAL = 2100;
 
 class ScreenAttackTimeline {
   constructor() {
@@ -42,8 +42,8 @@ class ScreenAttackTimeline {
     if (this.unconfirmed.size > SCREEN_EVENT_LIMIT) {
       this.unconfirmed.delete(this.unconfirmed.keys().next().value);
     }
-    this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
     if (event.located) {
+      this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
       this.pending.push({ event, received: now });
       if (this.pending.length > SCREEN_EVENT_LIMIT) this.pending.shift();
     }
@@ -88,18 +88,26 @@ class ScreenAttackTimeline {
     return false;
   }
 
-  take(now) {
-    if (this.hasLive(now)) {
-      this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
-      return { mode: 'live', event: this.pending.shift().event };
+  take(now, slots) {
+    if (slots <= 0) return [];
+    const cues = [];
+    while (cues.length < slots && this.hasLive(now)) {
+      cues.push({ mode: 'live', event: this.pending.shift().event });
     }
-    if (now < this.replayAfter) return null;
-    this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
+    if (cues.length) {
+      this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
+      return cues;
+    }
+    if (now < this.replayAfter) return cues;
     const located = this.recent.filter(event => event.located);
-    if (located.length === 0) return null;
+    if (!located.length) return cues;
+    this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
     const previous = located.findIndex(event => event.key === this.lastReplayed);
-    const event = located[(previous + 1) % located.length];
-    this.lastReplayed = event.key;
-    return { mode: 'replay', event };
+    for (let i = 0; i < Math.min(slots, located.length); i++) {
+      const event = located[(previous + 1 + i) % located.length];
+      cues.push({ mode: 'replay', event });
+      this.lastReplayed = event.key;
+    }
+    return cues;
   }
 }

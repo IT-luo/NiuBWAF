@@ -1,0 +1,98 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const source = readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
+
+function consolePages() {
+  const nodes = new Map();
+  const pending = [];
+  const toasts = [];
+  const charts = [];
+  const main = {
+    addEventListener() {},
+    set innerHTML(html) {
+      for (const node of nodes.values()) node.isConnected = false;
+      nodes.clear();
+      for (const [, id] of html.matchAll(/id="([^"]+)"/g)) {
+        nodes.set('#' + id, { isConnected: true, value: '', innerHTML: '', querySelectorAll: () => [],
+          addEventListener(type, listener) { this[type] = listener; } });
+      }
+    },
+  };
+  const context = vm.createContext({
+    $: id => id === '#main' ? main : nodes.get(id) || null,
+    currentAccount: {role: 'admin'}, pageHead: (_, __, actions) => actions || '', ico: () => '',
+    toast: message => toasts.push(message), esc: String, emptyHTML: (_, message) => message,
+    api: () => new Promise(resolve => pending.push(resolve)),
+    spanSeg: id => `<div id="${id}"></div>`, rankPanel: (_, id) => `<div id="${id}"></div>`,
+    rankList: () => '', card: (_, amount) => String(amount), fmtN: String,
+    tipStyle: {}, axisStyle: {}, areaGrad: () => ({}), DONUT_COLORS: [],
+    secretField: () => '',
+    donutOpt: () => ({}), barOpt: () => ({}), setInterval: () => 1, dashTimer: null,
+    mkChart() { const chart = {setOption() {}}; charts.push(chart); return chart; },
+  });
+  vm.runInContext(source.slice(source.indexOf('let logPage ='), source.indexOf('function openRequestDiagnostic(')), context);
+  vm.runInContext(source.slice(source.indexOf('async function audit()'), source.indexOf("window.addEventListener('resize'")), context);
+  vm.runInContext(source.slice(source.indexOf('async function traffic()'), source.indexOf('async function sites()')), context);
+  vm.runInContext(source.slice(source.indexOf('async function settings()'), source.indexOf('async function saveBotPolicy()')), context);
+  return { run: code => vm.runInContext(code, context), pending, toasts, nodes, charts };
+}
+
+test('late attack-log responses after navigation do not show errors', async () => {
+  const {run, pending, toasts, nodes} = consolePages();
+  run('logs()');
+  const secondQuery = run('loadLogs()');
+  const next = run('audit()');
+  pending[2]([]);
+  await next;
+  pending[0]({list: [], total: 0, size: 20});
+  pending[1]({list: [], total: 0, size: 20});
+  await secondQuery;
+  assert.deepEqual(toasts, []);
+  assert.equal(nodes.get('#audit-body').innerHTML, '暂无审计记录');
+});
+
+test('returning to attack logs discards the previous page response', async () => {
+  const {run, pending, toasts, nodes} = consolePages();
+  run('logs()');
+  run('audit()');
+  run('logs()');
+  const current = run('loadLogs()');
+  pending[3]({list: [], total: 25, size: 20});
+  await current;
+  pending[0]({list: [], total: 77, size: 20});
+  pending[2]({list: [], total: 88, size: 20});
+  await new Promise(setImmediate);
+  assert.deepEqual(toasts, []);
+  assert.match(nodes.get('#log-pager').innerHTML, /共 25 条/);
+});
+
+for (const [page, prefix, chartCount] of [['traffic', 't', 2], ['posture', 'p', 4]]) {
+  test(`${page} lets the latest time range initialize charts before the initial request returns`, async () => {
+    const {run, pending, toasts, nodes, charts} = consolePages();
+    const initial = run(`${page}()`);
+    nodes.get(`#${prefix}-span`).click({target:{closest:() => ({dataset:{h:'72'}})}});
+    pending[1]({totals:{req:72}, modules:[{key:'test', count:72}]});
+    await new Promise(setImmediate);
+    assert.equal(charts.length, chartCount);
+    assert.match(nodes.get(`#${prefix}-cards`).innerHTML, /72/);
+    pending[0]({totals:{req:24}, modules:[{key:'test', count:24}]});
+    await initial;
+    assert.match(nodes.get(`#${prefix}-cards`).innerHTML, /72/);
+    assert.equal(charts.length, chartCount);
+    assert.deepEqual(toasts, []);
+  });
+}
+
+test('security settings ignores data after navigation removes the form', async () => {
+  const {run, pending, toasts} = consolePages();
+  const settings = run('settings()');
+  const audit = run('audit()');
+  pending[0]({semantic_mode:'block'});
+  pending[1]([]);
+  await Promise.all([settings, audit]);
+  assert.deepEqual(toasts, []);
+});

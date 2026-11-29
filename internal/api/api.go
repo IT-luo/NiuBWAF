@@ -618,6 +618,12 @@ func (a *API) Handler(console http.Handler) http.Handler {
 	mux.HandleFunc("/metrics", a.metricsHandler)
 	mux.HandleFunc("GET /audit/events", a.auditFeed)
 
+	for _, path := range []string{"/screen.html", "/screen-events.js"} {
+		mux.Handle("GET "+path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			console.ServeHTTP(w, r)
+		}))
+	}
 	mux.Handle("/", console)
 	return securityHeaders(mux, a.AdminTLS)
 }
@@ -1238,11 +1244,13 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if a.Proxy.Geo.CityAvailable() {
-		for i := range list {
-			if list[i].City == "" {
-				list[i].City = a.Proxy.Geo.CityInfo(list[i].ClientIP).City
-			}
+	cityAvailable := a.Proxy.Geo.CityAvailable()
+	for i := range list {
+		entry := &list[i]
+		if entry.City == "" && cityAvailable {
+			entry.City = a.Proxy.Geo.CityInfo(entry.ClientIP).City
+		} else if entry.City != "" {
+			entry.City = (proxy.GeoCity{Country: entry.Country, City: entry.City}).LocalizedCity()
 		}
 	}
 	writeJSON(w, map[string]any{"list": list, "total": total, "page": page, "size": size})
@@ -1273,10 +1281,13 @@ func locateAttackLog(entry store.AttackLog, geo proxy.GeoCity) locatedAttackLog 
 		// IP 归属会变动。数据库已保存国家时，回放应与该次事件的国家一致。
 		geo = proxy.GeoCity{Country: entry.Country, City: entry.City}
 	}
-	if geo.City == "" {
+	if entry.City != "" && (geo.City == "" || geo.City == (proxy.GeoCity{Country: geo.Country}).LocalizedCity()) {
 		geo.City = entry.City
 	}
 	entry.Country, entry.City = geo.Country, geo.City
+	if geo.City != "" || geo.Region != "" {
+		entry.City = geo.LocalizedCity()
+	}
 	lat, lon := geo.Coordinates()
 	located := locatedAttackLog{AttackLog: entry}
 	if (lat != 0 || lon != 0) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 {

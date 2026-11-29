@@ -408,19 +408,26 @@ async function traffic() {
     ${rankPanel('受访域名', 't-host', 'host')}
     ${rankPanel('受访页面', 't-page', 'page')}
   </div>`;
+  const cards = $('#t-cards');
   let trendC = null, statusC = null;
+  let paintRequest = 0;
   const paintGeo = () => {
     const el = $('#t-geo');
     if (!el || !geoData) return;
     const arr = geoMode === 'world' ? (geoData.countries || []) : (geoData.provinces || []);
     el.innerHTML = rankList(arr.slice(0, 10), geoMetric === 'block');
   };
-  const paint = async first => {
-    const s = await api('/api/analytics?hours=' + span);
+  const paint = async () => {
+    const request = ++paintRequest;
+    const hours = span;
+    const s = await api('/api/analytics?hours=' + hours).catch(error => {
+      if (cards.isConnected && request === paintRequest) throw error;
+    });
+    if (!cards.isConnected || request !== paintRequest) return;
     geoData = s;
     trafficData = s;
     const t = s.totals || {};
-    $('#t-cards').innerHTML = `
+    cards.innerHTML = `
       ${card('请求量', fmtN(t.req), '', 'activity', '')}
       ${card('拦截量', fmtN(t.blocked), 'red', 'zap', 'red')}
       ${card('拦截率', (t.block_rate || 0) + '%', 'red', 'shield', 'red')}
@@ -432,16 +439,16 @@ async function traffic() {
       tooltip: {trigger: 'axis', ...tipStyle},
       legend: {data: ['请求', '拦截', '独立IP'], textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
       grid: {left: 50, right: 20, top: 40, bottom: 30},
-      xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, span)), ...axisStyle},
+      xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, hours)), ...axisStyle},
       yAxis: {type: 'value', ...axisStyle},
       series: [
         {name: '请求', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.req), lineStyle: {width: 2, color: '#3b71df'}, itemStyle: {color: '#3b71df'}, areaStyle: {color: areaGrad('59,113,223')}},
         {name: '拦截', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.blocked), lineStyle: {width: 2, color: '#d14c6b'}, itemStyle: {color: '#d14c6b'}, areaStyle: {color: areaGrad('209,76,107')}},
         {name: '独立IP', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.uv), lineStyle: {width: 1.5, color: '#168a70', type: 'dashed'}, itemStyle: {color: '#168a70'}}]
     };
-    if (first) trendC = mkChart($('#t-trend'), trendOpt); else trendC.setOption(trendOpt, true);
+    if (trendC) trendC.setOption(trendOpt, true); else trendC = mkChart($('#t-trend'), trendOpt);
     const stOpt = donutOpt((s.status || []).slice(0, 9).map(k => ({key: k.key + ' ' + (STATUS_NAME[k.key] || ''), count: k.count})), {num: fmtN(t.req), label: '总请求'});
-    if (first) statusC = mkChart($('#t-status'), stOpt); else statusC.setOption(stOpt, true);
+    if (statusC) statusC.setOption(stOpt, true); else statusC = mkChart($('#t-status'), stOpt);
     paintGeo();
     $('#t-os').innerHTML = rankList((s.os || []).slice(0, 5));
     $('#t-br').innerHTML = rankList((s.browser || []).slice(0, 5));
@@ -460,7 +467,7 @@ async function traffic() {
     const b = e.target.closest('button[data-h]'); if (!b) return;
     span = +b.dataset.h;
     $('#t-span').querySelectorAll('.btn').forEach(x => x.classList.toggle('on', x === b));
-    paint(false).catch(err => toast(err.message, true));
+    paint().catch(err => { if (cards.isConnected && err.message !== '未登录') toast(err.message, true); });
   });
   $('#t-geo-mode').addEventListener('click', e => {
     const b = e.target.closest('button[data-v]'); if (!b) return;
@@ -475,11 +482,12 @@ async function traffic() {
     paintGeo();
   });
   try {
-    await paint(true);
+    await paint();
+    if (!cards.isConnected) return;
     dashTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') paint(false).catch(() => {});
+      if (document.visibilityState === 'visible') paint().catch(() => {});
     }, 30000);
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (cards.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
 /* ---------------- 安全态势 ---------------- */
@@ -501,11 +509,18 @@ async function posture() {
     <div class="panel"><h3>Top 被攻击页面</h3><div id="p-path"></div></div>
     <div class="panel"><h3>Top 被攻击站点</h3><div id="p-host"></div></div>
   </div>`;
+  const cards = $('#p-cards');
   let mtC = null, catC = null, ipsC = null, mipC = null, modIPs = {};
-  const paint = async first => {
-    const s = await api('/api/analytics?hours=' + span);
+  let paintRequest = 0;
+  const paint = async () => {
+    const request = ++paintRequest;
+    const hours = span;
+    const s = await api('/api/analytics?hours=' + hours).catch(error => {
+      if (cards.isConnected && request === paintRequest) throw error;
+    });
+    if (!cards.isConnected || request !== paintRequest) return;
     const mods = s.modules || [];
-    $('#p-cards').innerHTML = mods.length
+    cards.innerHTML = mods.length
       ? mods.slice(0, 6).map(mo => card(mo.key === '信誉封禁' ? '信誉封禁拦截' : mo.key, fmtN(mo.count) + (mo.key === '信誉封禁' ? ' 次请求' : ''), 'red', MOD_ICON[mo.key] || 'zap', 'red')).join('')
       : card('安全事件', '0', 'green', 'shield', 'green');
     const top5 = mods.slice(0, 5).map(mo => mo.key);
@@ -515,25 +530,25 @@ async function posture() {
       tooltip: {trigger: 'axis', ...tipStyle},
       legend: {data: top5, textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
       grid: {left: 50, right: 20, top: 40, bottom: 30},
-      xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, span)), ...axisStyle},
+      xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, hours)), ...axisStyle},
       yAxis: {type: 'value', ...axisStyle},
       series: top5.map(name => ({name, type: 'line', smooth: true, showSymbol: false, stack: 'mod',
         lineStyle: {width: 1.5}, areaStyle: {opacity: .22},
         data: hrs.map(p => (p.modules || {})[name] || 0)}))
     };
-    if (first) mtC = mkChart($('#p-modtrend'), mtOpt); else mtC.setOption(mtOpt, true);
+    if (mtC) mtC.setOption(mtOpt, true); else mtC = mkChart($('#p-modtrend'), mtOpt);
     const cats = s.categories || [];
     const catOpt = donutOpt(cats, {num: fmtN(cats.reduce((a, c) => a + c.count, 0)), label: '安全事件'});
-    if (first) catC = mkChart($('#p-cat'), catOpt); else catC.setOption(catOpt, true);
+    if (catC) catC.setOption(catOpt, true); else catC = mkChart($('#p-cat'), catOpt);
     const ipsOpt = barOpt((s.attack_ips || []).map(k => ({key: k.key, count: k.count})), '#d14c6b');
-    if (first) ipsC = mkChart($('#p-ips'), ipsOpt); else ipsC.setOption(ipsOpt, true);
+    if (ipsC) ipsC.setOption(ipsOpt, true); else ipsC = mkChart($('#p-ips'), ipsOpt);
     modIPs = s.module_ips || {};
     const names = Object.keys(modIPs);
     if (!curMod || !names.includes(curMod)) curMod = names[0] || '';
     const sel = $('#p-modsel');
     sel.innerHTML = names.length ? names.map(k => `<option value="${esc(k)}"${k === curMod ? ' selected' : ''}>${esc(k)}</option>`).join('') : '<option value="">暂无数据</option>';
     const mipOpt = curMod ? barOpt(modIPs[curMod] || [], '#bc771e') : {title: {text: '暂无数据', left: 'center', top: 'center', textStyle: {color: '#5a6b8c', fontSize: 13, fontWeight: 400}}};
-    if (first) mipC = mkChart($('#p-modip'), mipOpt); else mipC.setOption(mipOpt, true);
+    if (mipC) mipC.setOption(mipOpt, true); else mipC = mkChart($('#p-modip'), mipOpt);
     $('#p-path').innerHTML = rankList((s.attack_paths || []).slice(0, 10));
     $('#p-host').innerHTML = rankList((s.attack_hosts || []).slice(0, 10));
   };
@@ -545,14 +560,15 @@ async function posture() {
     const b = e.target.closest('button[data-h]'); if (!b) return;
     span = +b.dataset.h;
     $('#p-span').querySelectorAll('.btn').forEach(x => x.classList.toggle('on', x === b));
-    paint(false).catch(err => toast(err.message, true));
+    paint().catch(err => { if (cards.isConnected && err.message !== '未登录') toast(err.message, true); });
   });
   try {
-    await paint(true);
+    await paint();
+    if (!cards.isConnected) return;
     dashTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') paint(false).catch(() => {});
+      if (document.visibilityState === 'visible') paint().catch(() => {});
     }, 30000);
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (cards.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
 /* ---------------- 防护站点 ---------------- */
@@ -566,13 +582,14 @@ async function sites() {
   <div class="panel table-panel"><table>
   <thead><tr><th>名称</th><th>域名</th><th>上游地址</th><th>模式</th><th>CC防护</th><th>身份认证</th><th>状态</th><th>操作</th></tr></thead>
   <tbody id="site-body"></tbody></table></div>`;
+  const siteBody = $('#site-body');
   try {
     const [list, health] = await Promise.all([api('/api/sites'), api('/api/upstreams')]);
+    if (!siteBody.isConnected) return;
     const hmap = {};
     health.forEach(h => { hmap[h.domain] = h.targets; });
     const upCell = s => (hmap[s.domain] || []).map(t =>
       `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${t.up ? '#168a70' : '#d14c6b'};margin-right:6px;box-shadow:0 0 6px ${t.up ? 'rgba(22,138,112,.6)' : 'rgba(209,76,107,.6)'}"></span>${esc(t.url)}</div>`).join('') || esc(s.upstream);
-    const siteBody = $('#site-body');
     siteBody.innerHTML = list.length ? list.map(s => `<tr>
       <td>${esc(s.name)}</td><td class="mono">${esc(s.domain)}</td><td class="mono">${upCell(s)}</td>
       <td>${s.waf_mode === 'strict' ? '<span class="tag orange">严格</span>' : '<span class="tag blue">平衡</span>'}${s.dynamic_mode === 'block' ? ' <span class="tag cyan">动态拦截</span>' : s.dynamic_mode === 'observe' ? ' <span class="tag cyan">动态观察</span>' : ''}${s.bot_mode && s.bot_mode !== 'off' ? ' <span class="tag violet">反爬' + ({block: '拦截', captcha: '验证', log: '观察'}[s.bot_mode] || '') + '</span>' : ''}</td>
@@ -598,7 +615,7 @@ async function sites() {
       else if (btn.dataset.siteAction === 'upload') openUploadPolicy(s);
       else if (btn.dataset.siteAction === 'ingress') openIngressVerification(s);
     });
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (siteBody.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
 function ingressBadge(site, status) {
@@ -954,6 +971,7 @@ async function delSite(id, domain) {
 /* ---------------- 攻击日志 ---------------- */
 let logPage = 1;
 let logRows = [];
+let logRequest = 0;
 async function logs() {
   const m = $('#main');
   m.innerHTML = pageHead('攻击日志', '检索防护事件，按请求 ID 定位拦截与回源结果',
@@ -982,10 +1000,16 @@ function logQuery() {
   return `ip=${encodeURIComponent($('#q-ip').value)}&domain=${encodeURIComponent($('#q-domain').value)}&action=${encodeURIComponent($('#q-action').value)}`;
 }
 async function loadLogs() {
+  const body = $('#log-body');
+  if (!body) return;
+  const pager = $('#log-pager');
+  const page = logPage;
+  const request = ++logRequest;
   try {
-    const d = await api(`/api/logs?page=${logPage}&size=20&${logQuery()}`);
+    const d = await api(`/api/logs?page=${page}&size=20&${logQuery()}`);
+    if (!body.isConnected || request !== logRequest) return;
     logRows = d.list;
-    $('#log-body').innerHTML = d.list.length ? d.list.map((l, i) => `<tr>
+    body.innerHTML = d.list.length ? d.list.map((l, i) => `<tr>
       <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td class="mono">${esc(l.client_ip)}</td>
       <td>${esc(l.country || '-')}</td><td>${esc(l.city || '-')}</td><td>${esc(l.method)}</td>
       <td class="mono url-cell" title="${esc(l.url)}">${esc(l.url)}</td>
@@ -995,10 +1019,10 @@ async function loadLogs() {
         ${l.rule_id > 0 && (l.action === 'waf' || l.action === 'resp' || l.action === 'semantic') ? `<button class="btn ghost sm" onclick="exclFromLog(${i})">豁免</button>` : ''}</td></tr>`).join('')
       : emptyHTML(11, '暂无记录');
     const pages = Math.max(1, Math.ceil(d.total / d.size));
-    $('#log-pager').innerHTML = `共 ${d.total} 条 · ${logPage}/${pages} 页
-      <button class="btn ghost sm" ${logPage <= 1 ? 'disabled' : ''} onclick="logPage--;loadLogs()">上一页</button>
-      <button class="btn ghost sm" ${logPage >= pages ? 'disabled' : ''} onclick="logPage++;loadLogs()">下一页</button>`;
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+    pager.innerHTML = `共 ${d.total} 条 · ${page}/${pages} 页
+      <button class="btn ghost sm" ${page <= 1 ? 'disabled' : ''} onclick="logPage--;loadLogs()">上一页</button>
+      <button class="btn ghost sm" ${page >= pages ? 'disabled' : ''} onclick="logPage++;loadLogs()">下一页</button>`;
+  } catch (e) { if (body.isConnected && request === logRequest && e.message !== '未登录') toast(e.message, true); }
 }
 
 function openRequestDiagnostic(reqID = '') {
@@ -1077,18 +1101,20 @@ async function tuning() {
   <thead><tr><th>作用站点</th><th>规则 ID</th><th>URL 前缀</th><th>参数</th><th>备注</th><th>添加时间</th><th>操作</th></tr></thead>
   <tbody id="excl-body"></tbody></table></div>
   <p class="hint" style="margin-top:10px">URL 前缀与参数均为空 = 整站（或全局）豁免该规则；填写参数则仅豁免该参数上的命中。可在攻击日志中点击「豁免」快速创建。</p>`;
+  const body = $('#excl-body');
   try {
     const [list, sites] = await Promise.all([api('/api/exclusions'), api('/api/sites')]);
+    if (!body.isConnected) return;
     exclSites = sites;
     const nameOf = id => id === 0 ? '<span class="tag orange">全局</span>' : esc((sites.find(s => s.id === id) || {}).domain || ('站点#' + id));
-    $('#excl-body').innerHTML = list.length ? list.map(e => `<tr>
+    body.innerHTML = list.length ? list.map(e => `<tr>
       <td>${nameOf(e.site_id)}</td><td class="mono">${e.rule_id}</td>
       <td class="mono">${esc(e.url_prefix || '全部路径')}</td><td class="mono">${esc(e.param || '全部参数')}</td>
       <td>${esc(e.note || '-')}</td><td class="mono">${esc(e.created_at)}</td>
       <td><button class="btn danger sm" onclick="delExcl(${e.id})">删除</button></td></tr>`).join('')
       : emptyHTML(7, '暂无豁免规则');
     if (pendingExcl) { const p = pendingExcl; pendingExcl = null; exclForm(p); }
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (body.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 function exclFromLog(i) {
   const l = logRows[i];
@@ -1151,14 +1177,16 @@ async function ips() {
   <div class="panel table-panel"><table>
   <thead><tr><th>IP / 网段</th><th>备注</th><th>过期时间</th><th>添加时间</th><th>操作</th></tr></thead>
   <tbody id="ip-body"></tbody></table></div>`;
+  const body = $('#ip-body');
   try {
     const list = await api('/api/ips?kind=' + ipKind);
-    $('#ip-body').innerHTML = list.length ? list.map(e => `<tr>
+    if (!body.isConnected) return;
+    body.innerHTML = list.length ? list.map(e => `<tr>
       <td class="mono">${esc(e.ip)}</td><td>${esc(e.note || '-')}</td>
       <td class="mono">${esc(e.expires_at || '永久')}</td><td class="mono">${esc(e.created_at)}</td>
       <td><button class="btn danger sm" onclick="delIP(${e.id})">删除</button></td></tr>`).join('')
       : emptyHTML(5, '暂无条目');
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (body.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 async function addIP() {
   const ip = $('#ip-val').value.trim();
@@ -1761,9 +1789,11 @@ async function settings() {
     </div>
     <p class="hint">默认已允许：x-www-form-urlencoded、multipart/form-data、multipart/related、text/xml、application/xml、application/soap+xml、application/json、application/cloudevents+json、application/cloudevents-batch+json。若业务提交 text/plain 等类型请求体被拦截（规则 920420 请求体类型不受支持），在此追加即可放行该类型。逗号分隔，最多 32 项；保存会重建检测引擎（约 1 秒）并即时生效，追加的类型越多、可绕过的协议面越宽，按需最小化。</p>
   </div>`;
+  const semanticMode = $('#sem-mode');
   try {
     const s = await api('/api/settings');
-    $('#sem-mode').value = s.semantic_mode || 'observe';
+    if (!semanticMode.isConnected) return;
+    semanticMode.value = s.semantic_mode || 'observe';
     $('#geo-mode').value = s.geoip_mode || 'off';
     $('#geo-countries').value = s.geoip_countries || '';
     $('#geo-status').textContent = s.geoip_available === 'true' ? 'IP 地域 库已加载' : 'IP 地域 库未加载，功能不可用';
@@ -1782,7 +1812,7 @@ async function settings() {
     $('#bot-path-limit').value = s.bot_path_limit || '0';
     renderCrawlerSources(s);
     $('#bot-policy-save').onclick = saveBotPolicy;
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (semanticMode.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
 async function saveBotPolicy() {
@@ -2506,12 +2536,14 @@ async function audit() {
   <div class="panel table-panel"><table>
   <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>详情</th></tr></thead>
   <tbody id="audit-body"></tbody></table></div>`;
+  const body = $('#audit-body');
   try {
     const list = await api('/api/audit');
-    $('#audit-body').innerHTML = list.length ? list.map(a => `<tr>
+    if (!body.isConnected) return;
+    body.innerHTML = list.length ? list.map(a => `<tr>
       <td class="mono">${esc(a.ts)}</td><td>${esc(a.user)}</td><td>${esc(a.action)}</td><td>${esc(a.detail)}</td></tr>`).join('')
       : emptyHTML(4, '暂无审计记录');
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+  } catch (e) { if (body.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
 window.addEventListener('resize', () => {

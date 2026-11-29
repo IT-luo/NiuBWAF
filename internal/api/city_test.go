@@ -13,6 +13,71 @@ import (
 	"niubwaf/internal/store"
 )
 
+func TestWallboardLocalizesStoredHongKongCity(t *testing.T) {
+	entry := store.AttackLog{Country: "HK", City: "Sheung Wan"}
+	current := proxy.GeoCity{Country: "HK", City: "Sheung Wan", Latitude: 22.286, Longitude: 114.15}
+	got := locateAttackLog(entry, current)
+	if got.Country != "HK" || got.City != "香港上环" || got.Lat == nil || got.Lon == nil || *got.Lat != current.Latitude || *got.Lon != current.Longitude {
+		t.Fatalf("current location = %+v", got)
+	}
+	got = locateAttackLog(entry, proxy.GeoCity{Country: "US", City: "Seattle", Latitude: 47.6, Longitude: -122.3})
+	if got.Country != "HK" || got.City != "香港上环" || got.Lat == nil || *got.Lat >= 30 {
+		t.Fatalf("historical location = %+v", got)
+	}
+	got = locateAttackLog(entry, proxy.GeoCity{Country: "HK", City: "中国香港"})
+	if got.City != "香港上环" {
+		t.Fatalf("coarse lookup hid the historical place: %+v", got)
+	}
+}
+
+func TestAttackLogResponsesLocalizeStoredCityWithoutRewritingHistory(t *testing.T) {
+	dir := t.TempDir()
+	attackDir := filepath.Join(dir, "logs", "attack")
+	if err := os.MkdirAll(attackDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "45.138.12.88"
+	legacy := store.AttackLog{ID: 1, Ts: "2026-11-29 09:30:29", ClientIP: ip, Country: "HK", City: "Sheung Wan", Domain: "geo.test", Status: 403, Action: "waf"}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attackDir, "0000000000000000001.ndjson"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := store.OpenWithLogStorage(filepath.Join(dir, "city.db"), store.LogStorageFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logs.Close)
+	a := &API{Store: logs, Proxy: &proxy.Proxy{Geo: proxy.NewGeoIP(dir)}}
+	for _, path := range []string{"/api/logs?screen=1", "/api/logs?attack_only=1"} {
+		t.Run(path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			a.logs(rec, httptest.NewRequest("GET", path, nil))
+			var response struct{ List []locatedAttackLog }
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != 200 || len(response.List) != 1 {
+				t.Fatalf("status=%d, response=%+v, err=%v", rec.Code, response, err)
+			}
+			entry := response.List[0]
+			if entry.Country != "HK" || entry.City != "香港上环" || entry.ClientIP != ip {
+				t.Fatalf("unexpected display record: %+v", entry)
+			}
+			if path == "/api/logs?screen=1" {
+				if entry.Lat == nil || entry.Lon == nil || *entry.Lat != 22.32 || *entry.Lon != 114.17 {
+					t.Fatalf("historical country fallback changed: %+v", entry)
+				}
+			} else if entry.Lat != nil || entry.Lon != nil {
+				t.Fatalf("the standard log response should omit coordinates: %+v", entry)
+			}
+		})
+	}
+	stored, _, err := logs.QueryLogs(ip, "", "", 1, 0)
+	if err != nil || len(stored) != 1 || stored[0].City != "Sheung Wan" {
+		t.Fatalf("stored logs=%+v, err=%v", stored, err)
+	}
+}
+
 // 真实 xdb 在位时验证读时城市补全：/api/logs 与 /api/top/ips 都应带 city
 func TestLogsAndTopIPsCarryCity(t *testing.T) {
 	src := filepath.Join("..", "..", "data", "ip2region_v4.xdb")

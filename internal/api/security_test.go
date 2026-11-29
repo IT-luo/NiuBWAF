@@ -60,6 +60,18 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestWallboardAssetsBypassCache(t *testing.T) {
+	a := &API{}
+	h := a.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	for _, path := range []string{"/screen.html", "/screen-events.js?v=multiflight"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s status=%d Cache-Control=%q", path, rec.Code, rec.Header().Get("Cache-Control"))
+		}
+	}
+}
+
 func TestRemoteKey(t *testing.T) {
 	r := httptest.NewRequest("POST", "/api/login", nil)
 	r.RemoteAddr = "198.51.100.7:54321"

@@ -67,12 +67,10 @@
 .map-legend .target{background:#16899e}
 .map-legend .path{width:13px;height:2px;border-radius:2px;background:linear-gradient(90deg,#bc771e,#d14c6b)}
 .map-source{position:absolute;right:9px;top:8px;color:var(--faint);font-size:9px;pointer-events:none}
-.map-flight{position:absolute;z-index:2;display:grid;gap:3px;min-width:132px;max-width:min(210px,calc(100% - 16px));padding:7px 9px;border:1px solid var(--border);border-radius:9px;background:var(--panel);box-shadow:var(--shadow);color:var(--text);font-size:12px;line-height:1.35;pointer-events:none;overflow-wrap:anywhere}
+.map-flight{position:absolute;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:2px 7px;width:max-content;max-width:min(220px,calc(100% - 16px));padding:4px 7px;border:1px solid var(--border);border-radius:7px;background:var(--panel);box-shadow:var(--shadow);color:var(--text);font-size:12px;line-height:1.35;pointer-events:none;overflow-wrap:anywhere}
 .map-flight[hidden]{display:none}
-.map-flight-mode{justify-self:start;padding:2px 5px;border-radius:4px;background:#fff0f3;color:var(--red);font-size:11px;font-weight:700}
-.map-flight[data-mode="replay"] .map-flight-mode{background:var(--blue-soft);color:var(--sky)}
+.map-flight strong{padding:1px 4px;border-radius:4px;background:var(--blue-soft);color:var(--sky)}
 .map-flight-ip{font-family:var(--mono)}
-.map-flight-detail{color:var(--dim);font-size:11px}
 .map-note{margin-top:-6px;color:var(--faint);font-size:11px}
 .china-map-dialog{width:min(820px,calc(100% - 24px));max-height:calc(100% - 24px);margin:auto;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:var(--shadow-raised)}
 .china-map-dialog::backdrop{background:rgba(23,42,70,.38)}
@@ -134,13 +132,12 @@
       </div>
       <div id="map-box">
         <div id="c-vector"></div><canvas id="c-map"></canvas>
-        <div id="map-flight" class="map-flight" hidden>
-          <span id="map-flight-mode" class="map-flight-mode"></span>
-          <strong id="map-flight-place"></strong>
-          <span id="map-flight-ip" class="map-flight-ip"></span>
-          <span id="map-flight-target" class="map-flight-detail"></span>
-          <time id="map-flight-time" class="map-flight-detail"></time>
-        </div>
+        <template id="map-flight-template">
+          <div class="map-flight" hidden>
+            <strong></strong>
+            <span class="map-flight-ip"></span>
+          </div>
+        </template>
         <div class="map-legend"><span><i class="source"></i>攻击来源</span><span><i class="target"></i><span id="map-target-legend">WAF 示意落点</span></span><span><i class="path"></i>攻击轨迹</span></div>
         <div class="map-source">Natural Earth · 110m</div>
       </div>
@@ -174,7 +171,7 @@
     </figcaption>
   </figure>
 </dialog>
-<script src="screen-events.js"></script>
+<script src="screen-events.js?v=routes"></script>
 <script>
 const $ = s => document.querySelector(s);
 $('#open-china-map').addEventListener('click', () => $('#china-map-dialog').showModal());
@@ -239,11 +236,13 @@ function buildMap(){
   mapDirty = true;
 }
 let timeline = new ScreenAttackTimeline();
-const mapCard = $('#map-flight');
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
-const flightTime = 1350;
-const arrivalTime = 950;
-let flight = null, evCount = 0, mapDirty = true, feedDirty = true;
+const flightTime = 680;
+const arrivalTime = 650;
+const launchGap = 240;
+const maxFlights = 4;
+const replayColors = ['#365bd6', '#8144bb', '#ad3f7f', '#087c88'];
+let flights = [], evCount = 0, mapDirty = true, feedDirty = true;
 let aggregateSources = [], mapPoints = [], feedRows = new Map();
 
 function updateMapPoints() {
@@ -256,10 +255,11 @@ function updateMapPoints() {
   mapDirty = true;
 }
 
-function highlightFeed(reveal = false) {
-  const active = feedRows.get(flight?.event.key);
-  for (const row of feedRows.values()) row.classList.toggle('is-active', row === active);
-  if (!reveal || !active) return;
+function highlightFeed(revealKey) {
+  const activeKeys = new Set(flights.filter(flight => flight.launched).map(({event}) => event.key));
+  for (const [key, row] of feedRows) row.classList.toggle('is-active', activeKeys.has(key));
+  const active = feedRows.get(revealKey);
+  if (!active) return;
   const feed = $('#feed');
   const viewport = feed.getBoundingClientRect();
   const row = active.getBoundingClientRect();
@@ -267,28 +267,48 @@ function highlightFeed(reveal = false) {
   else if (row.bottom > viewport.bottom) feed.scrollTop += row.bottom - viewport.bottom;
 }
 
-function setFlight(cue, now) {
-  flight = cue && { ...cue, started: now };
-  mapCard.hidden = !flight;
-  mapDirty = true;
-  highlightFeed(true);
-  if (!flight) return;
-
-  const { mode, event } = flight;
-  mapCard.dataset.mode = mode;
-  $('#map-flight-mode').textContent = mode === 'live' ? '实时事件' : '历史回放';
-  $('#map-flight-place').textContent = event.city || event.country || '攻击来源';
-  $('#map-flight-ip').textContent = event.ip;
-  $('#map-flight-target').textContent = '目标 · ' + (event.domain || '受保护站点');
-  $('#map-flight-time').textContent = event.ts;
+function scheduleFlight(cue, now) {
+  const { event } = cue;
+  const card = $('#map-flight-template').content.firstElementChild.cloneNode(true);
+  const [place, ip] = card.children;
+  place.textContent = event.city || event.country || '攻击来源';
+  ip.textContent = event.ip;
+  $('#map-box').append(card);
+  const usedLanes = new Set(flights.map(flight => flight.lane));
+  let lane = 0;
+  while (usedLanes.has(lane)) lane++;
+  const last = flights.at(-1);
+  const started = last ? Math.max(now, last.started + launchGap) : now;
+  flights.push({ ...cue, card, lane, started, launched: false });
 }
 
-function positionCard(x, y) {
-  const width = mapCard.offsetWidth, height = mapCard.offsetHeight;
-  const left = x + width + 20 < boxW ? x + 12 : x - width - 12;
-  const top = y - height - 9 >= 8 ? y - height - 9 : y + 10;
-  mapCard.style.left = Math.max(8, Math.min(boxW - width - 8, left)) + 'px';
-  mapCard.style.top = Math.max(8, Math.min(boxH - height - 32, top)) + 'px';
+function positionCard(card, from, occupied) {
+  card.hidden = !from;
+  if (!from) return;
+  const [x, y] = from;
+  const width = card.offsetWidth, height = card.offsetHeight;
+  if (boxW < width + 16 || boxH < height + 40) {
+    card.hidden = true;
+    return;
+  }
+
+  const beside = x + width + 20 < boxW ? x + 12 : x - width - 12;
+  const otherSide = beside > x ? x - width - 12 : x + 12;
+  const above = y - height - 9, below = y + 10;
+  const candidates = [[beside, above], [beside, below], [otherSide, above], [otherSide, below],
+    [x - width / 2, above], [x - width / 2, below]];
+  for (const [candidateX, candidateY] of candidates) {
+    const left = Math.max(8, Math.min(boxW - width - 8, candidateX));
+    const top = Math.max(8, Math.min(boxH - height - 32, candidateY));
+    const right = left + width, bottom = top + height;
+    if (occupied.some(rect => left < rect.right + 6 && right + 6 > rect.left &&
+      top < rect.bottom + 6 && bottom + 6 > rect.top)) continue;
+    card.style.left = left + 'px';
+    card.style.top = top + 'px';
+    occupied.push({ left, top, right, bottom });
+    return;
+  }
+  card.hidden = true;
 }
 
 function dot(x, y, radius, color) {
@@ -298,17 +318,9 @@ function dot(x, y, radius, color) {
   mapCtx.fill();
 }
 
-function drawFlight(now, dx, dy) {
-  const { event, mode, started } = flight;
-  const from = project(event.lon, event.lat);
-  if (!from?.every(Number.isFinite)) {
-    mapCard.hidden = true;
-    return;
-  }
-  const [sx, sy] = from;
-  if (mapDirty) positionCard(sx, sy);
+function drawFlight({ mode, lane, started }, now, sx, sy, dx, dy) {
   const elapsed = now - started;
-  const color = mode === 'live' ? '#c53063' : '#365bd6';
+  const color = mode === 'live' ? '#c53063' : replayColors[lane];
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
     const progress = reduceMotion.matches ? .5 : Math.min(1, elapsed / (flightTime + arrivalTime));
     mapCtx.save();
@@ -320,15 +332,18 @@ function drawFlight(now, dx, dy) {
   }
   const progress = reduceMotion.matches ? 1 : Math.min(1, elapsed / flightTime);
   const lift = Math.max(28, Math.min(116, Math.hypot(dx - sx, dy - sy) * .27));
-  const cx = (sx + dx) / 2;
-  const cy = Math.min(sy, dy) - lift;
+  const cx = (sx + dx) / 2 + lane * 9;
+  const cy = Math.min(sy, dy) - lift - lane * 26;
   const partialX = sx + (cx - sx) * progress;
   const partialY = sy + (cy - sy) * progress;
   const px = partialX + (cx + (dx - cx) * progress - partialX) * progress;
   const py = partialY + (cy + (dy - cy) * progress - partialY) * progress;
   const gradient = mapCtx.createLinearGradient(sx, sy, dx, dy);
   gradient.addColorStop(0, '#cb791f');
+  gradient.addColorStop(.4, color);
   gradient.addColorStop(1, color);
+  mapCtx.save();
+  if (!reduceMotion.matches) mapCtx.globalAlpha = Math.min(1, (flightTime + arrivalTime - elapsed) / 360);
   mapCtx.beginPath();
   mapCtx.moveTo(sx, sy);
   mapCtx.quadraticCurveTo(partialX, partialY, px, py);
@@ -337,6 +352,7 @@ function drawFlight(now, dx, dy) {
   mapCtx.stroke();
   dot(sx, sy, 4.5, '#cb791f');
   dot(px, py, 4, color);
+  mapCtx.restore();
   if (progress === 1) {
     const fade = reduceMotion.matches ? .32 : Math.max(0, 1 - (elapsed - flightTime) / arrivalTime);
     mapCtx.save();
@@ -361,22 +377,39 @@ function drawMap(now) {
     dot(...home, 9, 'rgba(22,137,158,.18)');
     dot(...home, 5, '#16899e');
   }
-  if (flight) drawFlight(now, home?.[0], home?.[1]);
+  const occupied = [];
+  for (const flight of flights) {
+    if (!flight.launched) continue;
+    const {event, card} = flight;
+    const from = project(event.lon, event.lat);
+    const valid = from?.every(Number.isFinite);
+    if (mapDirty) positionCard(card, valid ? from : null, occupied);
+    if (valid) drawFlight(flight, now, ...from, home?.[0], home?.[1]);
+  }
   mapDirty = false;
 }
 
 function frame(now) {
   if (feedDirty) renderFeed();
   if (boxW) {
-    if (flight && (now - flight.started >= flightTime + arrivalTime || !feedRows.has(flight.event.key) ||
-      (flight.mode === 'replay' && timeline.hasLive(now)))) {
-      setFlight(null, now);
+    const liveWaiting = timeline.hasLive(now);
+    const previousCount = flights.length;
+    flights = flights.filter(flight => {
+      if (now - flight.started < flightTime + arrivalTime && feedRows.has(flight.event.key) &&
+        (flight.mode === 'live' || !liveWaiting)) return true;
+      flight.card.remove();
+      return false;
+    });
+    const cues = timeline.take(now, maxFlights - flights.length);
+    const removed = flights.length !== previousCount;
+    for (const cue of cues) scheduleFlight(cue, now);
+    const launched = flights.filter(flight => !flight.launched && now >= flight.started);
+    for (const flight of launched) flight.launched = true;
+    if (removed || launched.length) {
+      mapDirty = true;
+      highlightFeed(launched.at(-1)?.event.key);
     }
-    if (!flight) {
-      const next = timeline.take(now);
-      if (next) setFlight(next, now);
-    }
-    if (mapDirty || flight) drawMap(now);
+    if (mapDirty || (flights.length && !reduceMotion.matches)) drawMap(now);
   }
   requestAnimationFrame(frame);
 }
@@ -497,7 +530,8 @@ function clearWallboardData() {
   timeline = new ScreenAttackTimeline();
   aggregateSources = [];
   updateMapPoints();
-  setFlight(null, performance.now());
+  for (const flight of flights) flight.card.remove();
+  flights = [];
   evCount = 0;
   renderFeed();
   for (const id of ['s-reqs', 's-blocks', 's-sites', 's-total', 'm-blocked', 'm-srcs', 'm-qps', 'm-qp', 'm-events']) {

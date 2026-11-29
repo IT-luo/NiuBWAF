@@ -8,6 +8,27 @@ import (
 	"time"
 )
 
+func TestLocalizedCity(t *testing.T) {
+	for _, tc := range []struct {
+		geo  GeoCity
+		want string
+	}{
+		{GeoCity{Country: "HK", Region: "Central and Western", City: "Sheung Wan"}, "香港上环"},
+		{GeoCity{Country: "CN", City: "Shenzhen"}, "深圳市"},
+		{GeoCity{Country: "CN", City: "Nanshan", Region: "Guangdong"}, "广东省"},
+		{GeoCity{Country: "CN", City: "桂林市", Region: "Guangxi"}, "桂林市"},
+		{GeoCity{Country: "MO", City: "Unknown locality"}, "中国澳门"},
+		{GeoCity{Country: "TW", City: "Taipei"}, "台北市"},
+		{GeoCity{Country: "US", City: "Sheung Wan"}, "Sheung Wan"},
+		{GeoCity{Country: "DE", City: "Berlin"}, "Berlin"},
+		{GeoCity{}, ""},
+	} {
+		if got := tc.geo.LocalizedCity(); got != tc.want {
+			t.Errorf("LocalizedCity(%+v) = %q, want %q", tc.geo, got, tc.want)
+		}
+	}
+}
+
 func appendTestMMDBString(buffer []byte, value string) []byte {
 	if len(value) >= 29 {
 		panic("test MMDB string is too long")
