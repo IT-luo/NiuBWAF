@@ -114,6 +114,11 @@ func ValidContentType(t string) bool {
 
 // SetContentTypes 更新追加允许的请求体类型；内容未变化时直接返回，避免重建引擎
 func (e *Engine) SetContentTypes(extra []string) error {
+	return e.SetContentTypesWithCommit(extra, func() error { return nil })
+}
+
+// SetContentTypesWithCommit prepares the replacement before persisting settings.
+func (e *Engine) SetContentTypesWithCommit(extra []string, commit func() error) error {
 	e.buildMu.Lock()
 	defer e.buildMu.Unlock()
 	e.mu.RLock()
@@ -128,7 +133,7 @@ func (e *Engine) SetContentTypes(extra []string) error {
 	}
 	e.mu.RUnlock()
 	if same {
-		return nil
+		return commit()
 	}
 	wafs := map[string]coraza.WAF{}
 	for _, mode := range []string{"balanced", "strict"} {
@@ -139,10 +144,13 @@ func (e *Engine) SetContentTypes(extra []string) error {
 		wafs[mode] = w
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := commit(); err != nil {
+		return err
+	}
 	e.wafs = wafs
 	e.variants = map[string]coraza.WAF{}
 	e.extraCT = append([]string(nil), extra...)
-	e.mu.Unlock()
 	return nil
 }
 

@@ -41,17 +41,13 @@ func (a *API) requestDiagnostics(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) historicalRequestDiagnostic(r *http.Request, id string) (proxy.RequestDiagnostic, error) {
 	d := proxy.RequestDiagnostic{ReqID: id, Historical: true, Source: "waf"}
-	var ts string
-	var challenged bool
-	err := a.Store.DB.QueryRowContext(r.Context(), `SELECT COALESCE(ts,''), COALESCE(domain,''), COALESCE(method,''),
-		COALESCE(action,''), COALESCE(rule_id,0), COALESCE(status,0),
-		COALESCE(msg LIKE '%触发人机验证%', 0)
-		FROM attack_logs WHERE req_id=? ORDER BY CASE WHEN status=200 THEN 1 ELSE 0 END, id DESC LIMIT 1`, id).
-		Scan(&ts, &d.Domain, &d.Method, &d.Module, &d.RuleID, &d.Status, &challenged)
+	item, err := a.Store.AttackByRequestID(r.Context(), id)
 	if err != nil {
 		return d, err
 	}
-	d.TS, _ = time.ParseInLocation(time.DateTime, ts, time.Local)
+	d.Domain, d.Method, d.Module = item.Domain, item.Method, item.Action
+	d.RuleID, d.Status = item.RuleID, item.Status
+	d.TS, _ = time.ParseInLocation(time.DateTime, item.Ts, time.Local)
 	d.Outcome = "blocked"
 	d.Reason = proxy.DiagnosticRuleReason(d.Module, d.Status)
 	switch {
@@ -62,7 +58,7 @@ func (a *API) historicalRequestDiagnostic(r *http.Request, id string) (proxy.Req
 		d.Module, d.RuleID = "", 0
 	case d.Status >= 300 && d.Status < 400:
 		d.Outcome = "redirected"
-	case d.Status == http.StatusTooManyRequests && challenged:
+	case d.Status == http.StatusTooManyRequests && strings.Contains(item.Msg, "触发人机验证"):
 		d.Outcome = "challenged"
 	case d.Status == 0:
 		d.Source, d.Outcome = "unknown", "unknown"

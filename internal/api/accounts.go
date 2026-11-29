@@ -68,7 +68,7 @@ func permitConsoleRequest(role, method, path string) bool {
 	}
 	if method == http.MethodGet {
 		switch path {
-		case "/api/me", "/api/csrf", "/api/stats", "/api/trend", "/api/analytics", "/api/qps",
+		case "/api/me", "/api/csrf", "/api/stats", "/api/stats/sites", "/api/trend", "/api/analytics", "/api/qps",
 			"/api/top/ips", "/api/top/rules", "/api/top/countries", "/api/top/domains", "/api/logs",
 			"/api/logs/export", "/api/ips", "/api/exclusions", "/api/events", "/api/rules",
 			"/api/rules/shadow", "/api/sites", "/api/upstreams", "/api/request-diagnostics":

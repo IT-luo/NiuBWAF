@@ -462,6 +462,27 @@ func TestUpstreamSlotsSharedAcrossSitesAndReload(t *testing.T) {
 	}
 }
 
+func TestUnlimitedUpstreamKeepsIdlePool(t *testing.T) {
+	p := newSecurityTestProxy(t, store.Site{
+		Name: "first", Domain: "first.test", Upstream: "http://first-origin.test", Enabled: true,
+	}, nil)
+	p.upstreamLimit = 0
+	p.upstreamTransport = newUpstreamTransport(0)
+	if err := p.Store.CreateSite(&store.Site{
+		Name: "second", Domain: "second.test", Upstream: "http://second-origin.test", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.Reload()
+	if p.sites["second.test"].targets[0].slots != nil {
+		t.Fatal("unlimited upstream must have no proxy concurrency slots")
+	}
+	transport := p.upstreamTransport
+	if transport.MaxConnsPerHost != 0 || transport.MaxIdleConnsPerHost != DefaultUpstreamConnections {
+		t.Fatal("unlimited upstream must retain its bounded idle pool")
+	}
+}
+
 func TestSecurityRewriteRebuildsForwardingHeadersAfterConnectionStripping(t *testing.T) {
 	type receivedRequest struct {
 		header http.Header

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
+
 	"niubwaf/internal/store"
 )
 
@@ -22,6 +25,7 @@ const (
 	dynTokenTTL   = 2 * time.Minute
 	dynNonceLimit = 8192 // 每个站点独立计数
 	dynIPLimit    = 32
+	dynPageTokens = 4
 )
 
 type dynNonce struct {
@@ -161,14 +165,38 @@ func (p *Proxy) consumeDynToken(r *http.Request, body []byte, ip string, siteID 
 }
 
 // injectDynamic 在 HTML 响应 </body> 前植入混淆脚本，向后续写操作自动附带动态令牌
-func (p *Proxy) injectDynamic(body []byte, ip string, siteID int64) []byte {
+func (p *Proxy) injectDynamic(body []byte, contentType, ip string, siteID int64) []byte {
 	token := p.issueDynToken(ip, siteID)
 	if token == "" {
 		return body
 	}
-	script := dynScript(token)
-	idx := bytes.LastIndex(bytes.ToLower(body), []byte("</body>"))
-	if idx < 0 {
+	tokens := []string{token}
+	for len(tokens) < dynPageTokens {
+		next := p.issueDynToken(ip, siteID)
+		if next == "" {
+			break
+		}
+		tokens = append(tokens, next)
+	}
+	script := dynScript(strings.Join(tokens, ","))
+	enc, name, _ := charset.DetermineEncoding(body, contentType)
+	width, offset := 1, 0
+	if name == "utf-16le" || name == "utf-16be" {
+		width = 2
+		if name == "utf-16be" {
+			offset = 1
+		}
+		var err error
+		script, err = enc.NewEncoder().Bytes(script)
+		if err != nil {
+			return body
+		}
+	}
+	idx := closingBodyOffset(body, width, offset)
+	if idx == len(body) {
+		if idx%width != 0 {
+			return body
+		}
 		return append(body, script...)
 	}
 	out := make([]byte, 0, len(body)+len(script))
@@ -176,6 +204,37 @@ func (p *Proxy) injectDynamic(body []byte, ip string, siteID int64) []byte {
 	out = append(out, script...)
 	out = append(out, body[idx:]...)
 	return out
+}
+
+// Tokenize markup so template strings inside script elements are skipped.
+func closingBodyOffset(body []byte, width, offset int) int {
+	markup := body
+	if width == 2 {
+		markup = make([]byte, len(body)/2)
+		for i := range markup {
+			pos := i * 2
+			markup[i] = ' '
+			if body[pos+1-offset] == 0 {
+				markup[i] = body[pos+offset]
+			}
+		}
+	}
+	tokenizer := html.NewTokenizer(bytes.NewReader(markup))
+	pos := 0
+	for {
+		kind := tokenizer.Next()
+		start := pos
+		pos += len(tokenizer.Raw())
+		if kind == html.ErrorToken {
+			return len(body)
+		}
+		if kind == html.EndTagToken {
+			name, _ := tokenizer.TagName()
+			if bytes.Equal(name, []byte("body")) {
+				return start * width
+			}
+		}
+	}
 }
 
 // dynScript 复用 captcha 的字符码数组混淆，正则爬虫拿不到明文令牌与算法。
@@ -206,17 +265,18 @@ func init() {
 // dynCoreJS 仅加固写操作（fetch/XHR/表单），不改写既有字段，最大限度避免误伤正常站点。
 // 令牌仅附带到同源请求，杜绝跨站泄露；IIFE 包裹使顶层 return 合法。
 const dynCoreJS = `(function(){if(window.__niubDyn)return;window.__niubDyn=1;
-var T='%s';
+var T='%s'.split(',');
+function take(){return T.shift()||'';}
+function add(n){if(n&&T.indexOf(n)<0)T.push(n);}
+function writes(m){return m==='POST'||m==='PUT'||m==='PATCH'||m==='DELETE';}
 function so(u){try{var s=typeof u==='string'?u:(u&&u.url)||'';if(!s)return false;if(s.charAt(0)==='/'&&s.charAt(1)!=='/')return true;return new URL(s,location.href).origin===location.origin;}catch(e){return false;}}
-function at(f){try{if(!f||f.querySelector('input[name="niub_dyn_token"]'))return;var i=document.createElement('input');i.type='hidden';i.name='niub_dyn_token';i.value=T;f.appendChild(i);}catch(e){}}
-function af(){var fs=document.getElementsByTagName('form');for(var i=0;i<fs.length;i++)at(fs[i]);}
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',af);else af();
-document.addEventListener('submit',function(e){at(e.target);},true);
+function at(f,b){try{if(!f)return;var i=f.querySelector('input[data-niub-dynamic]');var m=(b&&b.getAttribute('formmethod'))||f.method;var u=(b&&b.getAttribute('formaction'))||f.action;if(!m||m.toUpperCase()!=='POST'||!so(u)){if(i)i.remove();return;}if(!i){i=document.createElement('input');i.type='hidden';i.name='niub_dyn_token';i.setAttribute('data-niub-dynamic','');f.appendChild(i);}i.value=take();}catch(e){}}
+document.addEventListener('submit',function(e){at(e.target,e.submitter);},true);
 var os=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){at(this);return os.apply(this,arguments);};
-function nt(r){try{var n=r.headers.get('X-NiuB-Dyn-Token');if(n)T=n;}catch(e){}return r;}
-var of=window.fetch;if(of)window.fetch=function(u,o){try{o=o||{};var m=(o.method||(u&&u.method)||'GET').toUpperCase();if(m!=='GET'&&m!=='HEAD'&&so(u)){var h=new Headers(o.headers||(u&&u.headers)||{});h.set('X-NiuB-Dyn-Token',T);o.headers=h;}return of.call(this,u,o).then(nt);}catch(e){return of.call(this,u,o);}};
+function nt(r){try{if(so(r.url))add(r.headers.get('X-NiuB-Dyn-Token'));}catch(e){}return r;}
+var of=window.fetch;if(of)window.fetch=function(u,o){o=o||{};try{var m=(o.method||(u&&u.method)||'GET').toUpperCase();if(writes(m)&&so(u)){var h=new Headers(o.headers||(u&&u.headers)||{});var t=take();if(t){h.set('X-NiuB-Dyn-Token',t);o=Object.assign({},o,{headers:h});}}}catch(e){}return of.call(this,u,o).then(nt);};
 var oo=XMLHttpRequest.prototype.open,osend=XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open=function(m,u){this.__m=(m||'GET').toUpperCase();this.__u=u;return oo.apply(this,arguments);};
-XMLHttpRequest.prototype.send=function(b){try{var x=this;if(!x.__nl){x.__nl=1;x.addEventListener('load',function(){try{var n=x.getResponseHeader('X-NiuB-Dyn-Token');if(n)T=n;}catch(e){}});}if(this.__m&&this.__m!=='GET'&&this.__m!=='HEAD'&&so(this.__u)){this.setRequestHeader('X-NiuB-Dyn-Token',T);if(typeof b==='string'&&b.indexOf('niub_dyn_token')<0)b=(b?b+'&':'')+'niub_dyn_token='+encodeURIComponent(T);}}catch(e){}return osend.call(this,b);};
-try{new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var ns=ms[i].addedNodes;for(var j=0;j<ns.length;j++){var n=ns[j];if(n.nodeType===1){if(n.tagName==='FORM')at(n);if(n.getElementsByTagName){var fs=n.getElementsByTagName('form');for(var k=0;k<fs.length;k++)at(fs[k]);}}}}}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+XMLHttpRequest.prototype.send=function(b){try{var x=this;if(!x.__nl){x.__nl=1;x.addEventListener('load',function(){try{if(so(x.responseURL))add(x.getResponseHeader('X-NiuB-Dyn-Token'));}catch(e){}});}if(writes(this.__m)&&so(this.__u)){var t=take();if(t)this.setRequestHeader('X-NiuB-Dyn-Token',t);}}catch(e){}return osend.call(this,b);};
+
 })();`

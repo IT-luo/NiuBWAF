@@ -46,7 +46,9 @@ func runMaintenance(ctx context.Context, st *store.Store, a *api.API) <-chan str
 				fmt.Sscanf(v, "%d", &days)
 			}
 			if days > 0 {
-				st.CleanupLogs(days)
+				if err := st.CleanupLogs(days); err != nil {
+					log.Printf("清理历史日志失败: %v", err)
+				}
 			}
 			a.PurgeExpiredSessions()
 			if name, err := a.RunBackup(); err != nil {

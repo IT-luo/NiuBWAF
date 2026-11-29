@@ -212,6 +212,72 @@ func TestManagedCertificateRenewalUpdatesBoundSNI(t *testing.T) {
 	if err != nil || certs[0].Status != "ready" || certs[0].LastError != "" {
 		t.Fatalf("successful renewal check did not clear the failure: %+v (%v)", certs, err)
 	}
+
+	revokeCalls := 0
+	m.revoke = func(_ context.Context, staging bool, certPEM, keyPEM string) error {
+		revokeCalls++
+		if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil || staging {
+			t.Fatalf("unexpected material for CA revocation: %v", err)
+		}
+		if err := m.DeleteCertificate(id); err == nil {
+			t.Fatal("deleted certificate during revocation")
+		}
+		if revokeCalls == 1 {
+			return errors.New("test CA connection dropped")
+		}
+		return nil
+	}
+	if err := m.DeleteCertificate(id); err == nil {
+		t.Fatal("deleted a bound certificate")
+	}
+	if err := m.Revoke(ctx, id); err == nil || revokeCalls != 0 {
+		t.Fatal("attempted to revoke a bound certificate")
+	}
+	if err := m.Unbind(bound[0].ID, id+1); err == nil {
+		t.Fatal("stale unbind removed a newer binding")
+	}
+	for _, site := range bound {
+		if err := m.Unbind(site.ID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if active, err := st.ManagedSiteCertificates(); err != nil || len(active) != 0 {
+		t.Fatalf("managed certificates still active after unbinding: %v", err)
+	}
+	if err := m.Revoke(ctx, id); !errors.Is(err, ErrRevocationFailed) {
+		t.Fatalf("revocation failure returned %v", err)
+	}
+	if err := m.Bind(bound[0].ID, id); err == nil {
+		t.Fatal("bound a certificate whose revocation is unconfirmed")
+	}
+	if err := m.Retry(id); err == nil {
+		t.Fatal("requeued a certificate whose revocation is unconfirmed")
+	}
+	var due int
+	if err := st.DB.QueryRow(`SELECT count(*) FROM managed_certificates WHERE next_attempt<=?`, time.Now().Unix()).Scan(&due); err != nil || due != 0 {
+		t.Fatalf("older renewal worker can select certificate: due=%d err=%v", due, err)
+	}
+	if _, err := st.DB.Exec(`UPDATE managed_certificates SET next_attempt=0,status='queued' WHERE id=?`, id); err == nil {
+		t.Fatal("older retry path requeued a certificate whose revocation is unconfirmed")
+	}
+	if err := m.Revoke(ctx, id); err != nil || revokeCalls != 2 {
+		t.Fatalf("revocation retry failed: %v (%d calls)", err, revokeCalls)
+	}
+	var status string
+	var keyLength int
+	if err := st.DB.QueryRow(`SELECT status,length(key_pem)+length(account_key) FROM managed_certificates WHERE id=?`, id).
+		Scan(&status, &keyLength); err != nil || status != "revoked" || keyLength != 0 {
+		t.Fatalf("unexpected local state after revocation: status=%q key length=%d err=%v", status, keyLength, err)
+	}
+	if worked, err := m.processNext(ctx); err != nil || worked {
+		t.Fatalf("worker selected a revoked certificate: worked=%t err=%v", worked, err)
+	}
+	if err := st.DB.QueryRow(`SELECT count(*) FROM managed_certificates WHERE next_attempt<=?`, time.Now().Unix()).Scan(&due); err != nil || due != 0 {
+		t.Fatalf("older renewal worker can select revoked certificate: due=%d err=%v", due, err)
+	}
+	if err := m.DeleteCertificate(id); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDNSProviderConstructors(t *testing.T) {

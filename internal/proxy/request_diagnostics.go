@@ -39,6 +39,7 @@ type RequestDiagnostic struct {
 	BodyLimitKind     string                  `json:"body_limit_kind,omitempty"`
 	BodyBytes         int64                   `json:"body_bytes,omitempty"`
 	BodyBytesKind     string                  `json:"body_bytes_kind,omitempty"`
+	DynamicSkipReason string                  `json:"dynamic_skip_reason,omitempty"`
 	Historical        bool                    `json:"historical,omitempty"`
 }
 

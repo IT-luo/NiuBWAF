@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 
+	"golang.org/x/net/html/charset"
+
 	"niubwaf/internal/engine"
 	"niubwaf/internal/metrics"
 )
@@ -113,7 +115,23 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 		coverage = "engine_error"
 		readBody = func() ([]byte, error) {
 			var body []byte
-			body, coverage, readErr = readResponseInspectionBody(resp, encoding, p.Engine.ScanLimit())
+			limit := p.Engine.ScanLimit()
+			body, coverage, readErr = readResponseInspectionBody(resp, encoding, limit)
+			if readErr == nil && mediaType == "text/html" && len(body) != 0 {
+				codec, name, _ := charset.DetermineEncoding(body, resp.Header.Get("Content-Type"))
+				if name == "utf-16le" || name == "utf-16be" {
+					decoded, err := codec.NewDecoder().Bytes(body)
+					if err != nil {
+						coverage = "decode_error"
+						return nil, nil
+					}
+					if len(decoded) > limit {
+						coverage = "partial"
+						decoded = decoded[:limit]
+					}
+					body = decoded
+				}
+			}
 			return body, readErr
 		}
 	}
@@ -130,26 +148,40 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 	return result, readErr
 }
 
-func (p *Proxy) injectDynamicResponse(resp *http.Response, r *http.Request, ip string, siteID int64) error {
+func (p *Proxy) injectDynamicResponse(resp *http.Response, r *http.Request, ip string, siteID int64) (string, error) {
 	const limit = 5 << 20
-	if responseMediaType(resp.Header) != "text/html" ||
-		responseBodyInspectionSkip(r.Method, resp, "text/html", "") != "" ||
-		resp.Header.Get("Content-Encoding") != "" || resp.ContentLength > limit {
-		return nil
+	if responseMediaType(resp.Header) != "text/html" {
+		return "", nil
+	}
+	if reason := responseBodyInspectionSkip(r.Method, resp, "text/html", ""); reason != "" {
+		return reason, nil
+	}
+	if encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return "encoding", nil
+	}
+	if resp.ContentLength > limit {
+		return "size", nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return err
+		return "read_error", err
 	}
 	if len(body) > limit {
 		resp.Body = &multiReadCloser{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
-		return nil
+		return "size", nil
 	}
 	resp.Body.Close()
-	body = p.injectDynamic(body, ip, siteID)
+	modified := p.injectDynamic(body, resp.Header.Get("Content-Type"), ip, siteID)
+	resp.Body = io.NopCloser(bytes.NewReader(modified))
+	if len(modified) == len(body) {
+		return "unavailable", nil
+	}
+	for _, name := range []string{"ETag", "Last-Modified", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "Accept-Ranges"} {
+		resp.Header.Del(name)
+		resp.Trailer.Del(name)
+	}
 	resp.Header.Set("Cache-Control", "no-store")
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	resp.Header.Set("Content-Length", fmt.Sprint(len(body)))
-	return nil
+	resp.ContentLength = int64(len(modified))
+	resp.Header.Set("Content-Length", fmt.Sprint(len(modified)))
+	return "", nil
 }

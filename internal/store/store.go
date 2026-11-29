@@ -1,16 +1,21 @@
 package store
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,14 +26,20 @@ import (
 )
 
 const (
+	LogStorageFile   = "file"
+	LogStorageSQLite = "sqlite"
+
 	attackLogQueueSize  = 8192
 	attackLogFlushBatch = 4096
+	attackLogBatchBytes = 1 << 20
 	auditLogLimit       = 10000
 	auditPruneInterval  = 100
 )
 
 type Store struct {
-	DB *sql.DB
+	DB         *sql.DB
+	files      *localLogs
+	fileWrites bool
 
 	setMu            sync.RWMutex
 	settingsRevision uint64
@@ -42,6 +53,7 @@ type Store struct {
 	auditInserts      atomic.Uint64
 	stopCh            chan struct{}
 	doneCh            chan struct{}
+	fileLogsDone      chan struct{}
 }
 
 type trafficKey struct {
@@ -161,6 +173,13 @@ type CustomRule struct {
 }
 
 func Open(path string) (*Store, error) {
+	return OpenWithLogStorage(path, LogStorageSQLite)
+}
+
+func OpenWithLogStorage(path, mode string) (*Store, error) {
+	if mode != LogStorageFile && mode != LogStorageSQLite {
+		return nil, fmt.Errorf("未知日志存储方式 %q，应为 file 或 sqlite", mode)
+	}
 	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
@@ -182,6 +201,15 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	s.fileWrites = mode == LogStorageFile
+	if err := s.setupFileLogs(filepath.Join(filepath.Dir(path), "logs")); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("初始化本地日志: %w", err)
+	}
+	if s.fileWrites {
+		s.fileLogsDone = make(chan struct{})
+		go s.flushFileLogs()
+	}
 	go s.flushLoop()
 	return s, nil
 }
@@ -196,7 +224,7 @@ func (s *Store) flushLoop() {
 			s.flush()
 		case <-s.stopCh:
 			s.flush()
-			for len(s.logCh) > 0 {
+			for !s.fileWrites && len(s.logCh) > 0 {
 				s.flush()
 			}
 			return
@@ -214,11 +242,41 @@ func (s *Store) flush() {
 			log.Printf("统计落盘失败，丢弃 %d 条聚合: %v", len(pending), err)
 		}
 	}
+	if !s.fileWrites {
+		s.flushAttackBatch()
+	}
+}
+
+// File writes can progress even while SQLite traffic aggregation is busy.
+func (s *Store) flushFileLogs() {
+	defer close(s.fileLogsDone)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if len(s.logCh) > 0 {
+				s.flushAttackBatch()
+			}
+		case <-s.stopCh:
+			for len(s.logCh) > 0 {
+				s.flushAttackBatch()
+			}
+			return
+		}
+	}
+}
+
+func (s *Store) flushAttackBatch() {
 	batch := make([]*AttackLog, 0, attackLogFlushBatch)
-	for len(batch) < attackLogFlushBatch {
+	var bytes int
+	for len(batch) < attackLogFlushBatch && (!s.fileWrites || bytes < attackLogBatchBytes) {
 		select {
 		case l := <-s.logCh:
 			batch = append(batch, l)
+			if s.fileWrites {
+				bytes += len(l.URL) + len(l.Msg) + len(l.Domain) + len(l.ClientIP) + len(l.Country) + len(l.Method) + len(l.Action) + len(l.Severity) + len(l.ReqID) + len(l.Ts)
+			}
 		default:
 			goto write
 		}
@@ -226,6 +284,7 @@ func (s *Store) flush() {
 write:
 	if len(batch) > 0 {
 		if err := s.flushLogs(batch); err != nil {
+			s.droppedAttackLogs.Add(uint64(len(batch)))
 			log.Printf("攻击日志落盘失败，丢弃 %d 条: %v", len(batch), err)
 		}
 	}
@@ -260,6 +319,17 @@ func (s *Store) flushTraffic(pending map[trafficKey]trafficVal) error {
 
 // flushLogs 批量写入攻击日志，错误同样上报而非静默丢弃。
 func (s *Store) flushLogs(batch []*AttackLog) error {
+	if s.fileWrites {
+		return s.files.attack.append(len(batch), func(encoder *json.Encoder, index int, id int64, now string) error {
+			entry := *batch[index]
+			entry.ID, entry.City = id, ""
+			if entry.Ts == "" {
+				entry.Ts = now
+			}
+			entry.RedactQuery()
+			return encoder.Encode(entry)
+		})
+	}
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -286,6 +356,9 @@ func (s *Store) flushLogs(batch []*AttackLog) error {
 
 func (s *Store) Close() {
 	close(s.stopCh)
+	if s.fileLogsDone != nil {
+		<-s.fileLogsDone
+	}
 	<-s.doneCh
 	s.DB.Close()
 	log.Println("统计数据已落盘")
@@ -561,12 +634,6 @@ func (s *Store) migrateAuthPass() error {
 	return nil
 }
 
-// Backup 通过 VACUUM INTO 生成一致性热备份，可在服务运行中安全执行
-func (s *Store) Backup(dest string) error {
-	_, err := s.DB.Exec("VACUUM INTO ?", dest)
-	return err
-}
-
 const pbkdf2Iterations = 200000
 
 // pbkdf2SHA256 标准库实现 PBKDF2-HMAC-SHA256（RFC 8018），避免引入额外依赖
@@ -663,6 +730,43 @@ func (s *Store) SetSetting(key, val string) error {
 }
 
 func (s *Store) SetSettings(values map[string]string) error {
+	return s.setSettings(values, nil, 0)
+}
+
+// SetSettingsWithAudit commits admin settings and their audit record together.
+// File mode retains this specific record in SQLite so the commit is atomic.
+func (s *Store) SetSettingsWithAudit(values map[string]string, user, action, detail string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	entry := &AuditLog{User: user, Action: action, Detail: detail}
+	save := func() error { return s.setSettings(values, entry, 0) }
+	if s.fileWrites {
+		save = func() error {
+			return s.files.audit.locked(func() error {
+				segments, err := s.files.audit.segmentNames()
+				if err != nil {
+					return err
+				}
+				var last int64
+				if len(segments) > 0 {
+					last, _, err = s.files.audit.lastEntry(segments[len(segments)-1])
+					if err != nil {
+						return err
+					}
+				}
+				return s.setSettings(values, entry, max(time.Now().UnixMicro(), last+1))
+			})
+		}
+	}
+	if err := save(); err != nil {
+		return err
+	}
+	s.pruneAuditPeriodically()
+	return nil
+}
+
+func (s *Store) setSettings(values map[string]string, entry *AuditLog, auditID int64) error {
 	if len(values) == 0 {
 		return nil
 	}
@@ -674,6 +778,18 @@ func (s *Store) SetSettings(values map[string]string) error {
 	for key, value := range values {
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	if entry != nil {
+		if auditID == 0 {
+			_, err = tx.Exec(`INSERT INTO audit_logs(user,action,detail) VALUES(?,?,?)`, entry.User, entry.Action, entry.Detail)
+		} else {
+			_, err = tx.Exec(`INSERT INTO audit_logs(id,user,action,detail)
+				VALUES(MAX(?,COALESCE((SELECT seq+1 FROM sqlite_sequence WHERE name='audit_logs'),1)),?,?,?)`,
+				auditID, entry.User, entry.Action, entry.Detail)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -828,7 +944,20 @@ func (s *Store) QueryAttackLogs(ip, domain, action string, limit, offset int) ([
 }
 
 func (s *Store) RecentAttackLogs(limit int) ([]AttackLog, error) {
-	return s.readLogRows(" WHERE status<>200", nil, limit, 0)
+	if s.files == nil || limit == 0 {
+		return s.readLogRows(" WHERE status<>200", nil, limit, 0)
+	}
+	list := []AttackLog{}
+	err := s.walkMixedAttacks(context.Background(), " WHERE status<>200", nil, "", true, func(item *AttackLog) bool {
+		return item.Status != 200
+	}, func(item *AttackLog) error {
+		list = append(list, *item)
+		if len(list) == limit {
+			return errStopLogScan
+		}
+		return nil
+	})
+	return list, err
 }
 
 func (s *Store) queryLogs(ip, domain, action string, limit, offset int, attackOnly bool) ([]AttackLog, int, error) {
@@ -836,8 +965,13 @@ func (s *Store) queryLogs(ip, domain, action string, limit, offset int, attackOn
 	if attackOnly {
 		where += " AND status<>200"
 	}
+	if s.files != nil {
+		return s.mixedAttackPage(where, args, ip, domain, action, attackOnly, limit, offset)
+	}
 	var total int
-	s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs`+where, args...).Scan(&total)
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	list, err := s.readLogRows(where, args, limit, offset)
 	if err != nil {
 		return nil, 0, err
@@ -866,10 +1000,19 @@ func (s *Store) readLogRows(where string, args []any, limit, offset int) ([]Atta
 
 // EachAttackForAnalytics 遍历指定时段的已处置日志，用于修复旧版小时汇总。
 func (s *Store) EachAttackForAnalytics(from, to time.Time, fn func(AttackLog)) error {
+	start, end := from.Local().Format(time.DateTime), to.Local().Format(time.DateTime)
+	if err := s.eachFileAttack(context.Background(), start, func(item *AttackLog) error {
+		if item.Ts < end && item.Status != 200 {
+			fn(*item)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	rows, err := s.DB.Query(`SELECT COALESCE(client_ip,''),COALESCE(country,''),COALESCE(domain,''),
 		COALESCE(url,''),COALESCE(action,''),COALESCE(msg,''),COALESCE(rule_id,0),status
 		FROM attack_logs WHERE ts >= ? AND ts < ? AND status<>200 ORDER BY ts, id`,
-		from.Local().Format(time.DateTime), to.Local().Format(time.DateTime))
+		start, end)
 	if err != nil {
 		return err
 	}
@@ -887,6 +1030,9 @@ func (s *Store) EachAttackForAnalytics(from, to time.Time, fn func(AttackLog)) e
 // EachLog 流式遍历攻击日志（不在内存累积），供 CSV 导出等大批量场景使用
 func (s *Store) EachLog(ip, domain, action string, fn func(*AttackLog) error) error {
 	where, args := logWhere(ip, domain, action)
+	if s.files != nil {
+		return s.walkMixedAttacks(context.Background(), where, args, "", true, matchFileAttacks(ip, domain, action), fn)
+	}
 	rows, err := s.DB.Query(`SELECT id,ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id,query_redacted
 		FROM attack_logs`+where+` ORDER BY id DESC`, args...)
 	if err != nil {
@@ -907,19 +1053,31 @@ func (s *Store) EachLog(ip, domain, action string, fn func(*AttackLog) error) er
 }
 
 func (s *Store) ClearLogs() (int64, error) {
+	fileCount, err := s.clearFileAttacks()
+	if err != nil {
+		return fileCount, err
+	}
 	res, err := s.DB.Exec(`DELETE FROM attack_logs`)
 	if err != nil {
-		return 0, err
+		return fileCount, err
 	}
 	n, _ := res.RowsAffected()
-	return n, nil
+	return n + fileCount, nil
 }
 
 // MaxLogID 返回攻击日志最大行 id（O(1)），用于判断自上次计算后是否有新日志
 func (s *Store) MaxLogID() int64 {
-	var id int64
-	s.DB.QueryRow(`SELECT COALESCE(MAX(id),0) FROM attack_logs`).Scan(&id)
-	return id
+	var id, legacy int64
+	if s.files != nil {
+		if err := s.eachFileAttack(context.Background(), "", func(item *AttackLog) error {
+			id = item.ID
+			return errStopLogScan
+		}); err != nil {
+			log.Printf("读取最近的攻击日志失败: %v", err)
+		}
+	}
+	s.DB.QueryRow(`SELECT COALESCE(MAX(id),0) FROM attack_logs`).Scan(&legacy)
+	return max(id, legacy)
 }
 
 func (s *Store) ListIPs(kind string) ([]IPEntry, error) {
@@ -961,12 +1119,16 @@ func (s *Store) DeleteIP(id int64) error {
 // 排除观察记录及 blacklist/geo/reputation 等处置动作，避免封禁后自我累积导致永不解封。
 // 权重 CRITICAL=3 / WARNING=2 / 其它=1。
 func (s *Store) ScoreIPs(windowStart string, threshold int) ([]IPScore, error) {
+	legacyThreshold := threshold
+	if s.files != nil {
+		legacyThreshold = 0
+	}
 	rows, err := s.DB.Query(`SELECT client_ip,
 		SUM(CASE severity WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 ELSE 1 END) score,
 		COUNT(*) cnt, MAX(ts) last_ts
 		FROM attack_logs
 		WHERE ts >= ? AND client_ip != '' AND status<>200 AND action IN ('waf','resp','cc','semantic')
-		GROUP BY client_ip HAVING score >= ?`, windowStart, threshold)
+		GROUP BY client_ip HAVING score >= ?`, windowStart, legacyThreshold)
 	if err != nil {
 		return nil, err
 	}
@@ -978,6 +1140,25 @@ func (s *Store) ScoreIPs(windowStart string, threshold int) ([]IPScore, error) {
 			return nil, err
 		}
 		out = append(out, sc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if s.files == nil {
+		return out, nil
+	}
+	scores := make(map[string]IPScore, len(out))
+	for _, score := range out {
+		mergeIPScore(scores, score)
+	}
+	if err := s.files.scoresSince(windowStart, scores); err != nil {
+		return nil, err
+	}
+	out = out[:0]
+	for _, score := range scores {
+		if score.Score >= threshold {
+			out = append(out, score)
+		}
 	}
 	return out, nil
 }
@@ -1054,13 +1235,41 @@ func (s *Store) PruneReputation(before string) {
 func (s *Store) IPAttackCount(ip string) int {
 	var n int
 	s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs WHERE client_ip=? AND status<>200 AND action IN ('waf','resp','cc','semantic')`, ip).Scan(&n)
+	if s.files != nil {
+		err := s.files.eachSummary("", func(_ logSegment, summary *attackSummary) error {
+			n += summary.scores[ip].Count
+			return nil
+		})
+		if err != nil {
+			log.Printf("读取本地 IP 攻击次数失败: %v", err)
+		}
+	}
 	return n
 }
 
-func (s *Store) Audit(user, action, detail string) {
-	if _, err := s.DB.Exec(`INSERT INTO audit_logs(user,action,detail) VALUES(?,?,?)`, user, action, detail); err != nil {
-		return
+func (s *Store) Audit(user, action, detail string) (err error) {
+	defer func() {
+		if err != nil {
+			log.Printf("审计日志落盘失败: %v", err)
+		}
+	}()
+	if s.fileWrites {
+		return s.files.audit.appendWithFloor(1, func() (int64, error) {
+			var id int64
+			err := s.DB.QueryRow(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='audit_logs'),0)`).Scan(&id)
+			return id, err
+		}, func(encoder *json.Encoder, _ int, id int64, now string) error {
+			return encoder.Encode(AuditLog{ID: id, Ts: now, User: user, Action: action, Detail: detail})
+		})
 	}
+	if _, err := s.DB.Exec(`INSERT INTO audit_logs(user,action,detail) VALUES(?,?,?)`, user, action, detail); err != nil {
+		return err
+	}
+	s.pruneAuditPeriodically()
+	return nil
+}
+
+func (s *Store) pruneAuditPeriodically() {
 	if s.auditInserts.Add(1)%auditPruneInterval == 0 {
 		if err := s.pruneAuditLogs(); err != nil {
 			log.Printf("审计日志清理失败: %v", err)
@@ -1077,6 +1286,19 @@ func (s *Store) pruneAuditLogs() error {
 }
 
 func (s *Store) ListAudit(limit int) ([]AuditLog, error) {
+	local := []AuditLog{}
+	if s.files != nil && limit != 0 {
+		err := scanLogFile(context.Background(), s.files.audit, "", func(item *AuditLog) error {
+			local = append(local, *item)
+			if len(local) == limit {
+				return errStopLogScan
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	rows, err := s.DB.Query(`SELECT id,ts,user,action,detail FROM audit_logs ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -1090,7 +1312,10 @@ func (s *Store) ListAudit(limit int) ([]AuditLog, error) {
 		}
 		out = append(out, a)
 	}
-	return out, nil
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mergeAuditLogs(out, local, limit, true), nil
 }
 
 func (s *Store) AddTraffic(siteID int64, blocked bool, bytes int64) {
@@ -1192,19 +1417,55 @@ type KV struct {
 }
 
 func (s *Store) TopIPs(limit int) ([]KV, error) {
-	return s.topKV(`SELECT client_ip, COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY client_ip ORDER BY c DESC LIMIT ?`, limit)
+	return s.topAttack(`SELECT client_ip, COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY client_ip ORDER BY c DESC LIMIT ?`, limit, attackByIP)
 }
 
 func (s *Store) TopRules(limit int) ([]KV, error) {
-	return s.topKV(`SELECT COALESCE(NULLIF(msg,''),'规则'||rule_id), COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY msg ORDER BY c DESC LIMIT ?`, limit)
+	return s.topAttack(`SELECT COALESCE(NULLIF(msg,''),'规则'||rule_id), COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY msg ORDER BY c DESC LIMIT ?`, limit, attackByRule)
 }
 
 func (s *Store) TopDomains(limit int) ([]KV, error) {
-	return s.topKV(`SELECT domain, COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY domain ORDER BY c DESC LIMIT ?`, limit)
+	return s.topAttack(`SELECT domain, COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY domain ORDER BY c DESC LIMIT ?`, limit, attackByDomain)
 }
 
 func (s *Store) TopCountries(limit int) ([]KV, error) {
-	return s.topKV(`SELECT COALESCE(NULLIF(country,''),'未知'), COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY country ORDER BY c DESC LIMIT ?`, limit)
+	return s.topAttack(`SELECT COALESCE(NULLIF(country,''),'未知'), COUNT(*) c FROM attack_logs WHERE status<>200 GROUP BY country ORDER BY c DESC LIMIT ?`, limit, attackByCountry)
+}
+
+func (s *Store) topAttack(query string, limit int, by int) ([]KV, error) {
+	if s.files == nil || limit == 0 {
+		return s.topKV(query, limit)
+	}
+	legacy, err := s.topKV(query, -1)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64, len(legacy))
+	for _, item := range legacy {
+		counts[item.Key] += item.Count
+	}
+	if err := s.files.eachSummary("", func(_ logSegment, summary *attackSummary) error {
+		for key, count := range summary.counts[by] {
+			counts[key] += count
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	result := make([]KV, 0, len(counts))
+	for key, count := range counts {
+		result = append(result, KV{Key: key, Count: count})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Count == result[j].Count {
+			return result[i].Key < result[j].Key
+		}
+		return result[i].Count > result[j].Count
+	})
+	if limit >= 0 && len(result) > limit {
+		result = result[:limit]
+	}
+	return result, nil
 }
 
 func (s *Store) topKV(q string, limit int) ([]KV, error) {
@@ -1225,8 +1486,11 @@ func (s *Store) topKV(q string, limit int) ([]KV, error) {
 }
 
 func (s *Store) CleanupLogs(days int) error {
-	before := time.Now().AddDate(0, 0, -days).Format("2006-01-02 15:04:05")
-	_, err := s.DB.Exec(`DELETE FROM attack_logs WHERE ts < ?`, before)
+	before := time.Now().AddDate(0, 0, -days)
+	_, err := s.DB.Exec(`DELETE FROM attack_logs WHERE ts < ?`, before.Format(time.DateTime))
+	if s.files != nil {
+		err = errors.Join(err, s.files.attack.cleanup(before))
+	}
 	return err
 }
 
@@ -1307,5 +1571,18 @@ func (s *Store) DeleteRule(id int64) error {
 func (s *Store) AttackCountSince(since string) int {
 	var n int
 	s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs WHERE ts >= ? AND status<>200`, since).Scan(&n)
+	if s.files != nil {
+		err := s.files.eachSummary(since, func(_ logSegment, summary *attackSummary) error {
+			for stamp, count := range summary.seconds {
+				if stamp >= since {
+					n += count
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Printf("读取本地攻击事件计数失败: %v", err)
+		}
+	}
 	return n
 }

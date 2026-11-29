@@ -20,6 +20,8 @@
 .stat .n.red{color:var(--red)}
 .stat .n.green{color:var(--green)}
 .stat .l{color:var(--dim);font-size:12px;margin-bottom:5px;font-weight:650}
+.stat-link:hover,.stat-link:focus-visible{border-color:var(--sky);text-decoration:none}
+.stat-link .l span{float:right;color:var(--sky)}
 .wall-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.1fr) minmax(0,1.1fr);grid-template-areas:"leaders map events";gap:14px}
 .wall-leaders{grid-area:leaders}
 .wall-map{grid-area:map}
@@ -29,6 +31,19 @@
 .wall-events{grid-area:events}
 .wallboard .panel{padding:15px;margin-bottom:0}
 .wall-leaders .panel+.panel{margin-top:14px}
+.wallboard .wall-sites{margin-top:14px;scroll-margin-top:14px}
+.wall-site-heading{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin-bottom:10px}
+.wall-site-heading h3{margin:0}
+.wall-site-heading small,#site-stats-message{color:var(--dim);font-size:12px}
+.wall-site-table{max-height:260px;overflow:auto}
+.wall-site-table table{width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums;font-size:13px}
+.wall-site-table th,.wall-site-table td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
+.wall-site-table thead th{position:sticky;top:0;background:var(--surface);color:var(--dim)}
+.wall-site-table th:first-child,.wall-site-table th:nth-child(2),.wall-site-table td:nth-child(2){text-align:left}
+.wall-site-table tbody th{white-space:normal;overflow-wrap:anywhere;min-width:104px;text-transform:none}
+.wall-site-table td.site-blocks{color:var(--red)}
+.site-enabled{color:var(--green)}
+.site-disabled{color:var(--dim)}
 .wallboard .chart{height:222px}
 .wallboard .chart-geo{height:165px}
 #feed{max-height:560px;overflow:auto;font-size:12px;scrollbar-width:thin}
@@ -46,6 +61,7 @@
 #c-map{pointer-events:none}
 .map-legend{position:absolute;left:9px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px 9px;max-width:calc(100% - 18px);padding:4px 7px;border-radius:7px;background:#fff;color:var(--dim);font-size:11px;pointer-events:none}
 .map-legend span{display:flex;align-items:center;gap:4px}
+.map-legend span[hidden]{display:none}
 .map-legend i{display:inline-block;width:6px;height:6px;border-radius:50%}
 .map-legend .source{background:#bc771e}
 .map-legend .target{background:#16899e}
@@ -94,10 +110,10 @@
 </header>
 <div class="wrap">
   <div class="big-stats">
-    <div class="stat"><div class="l">今日请求总量</div><div class="n" id="s-reqs">0</div></div>
-    <div class="stat"><div class="l">今日拦截攻击</div><div class="n red" id="s-blocks">0</div></div>
-    <div class="stat"><div class="l">防护站点</div><div class="n green" id="s-sites">0</div></div>
-    <div class="stat"><div class="l">累计拦截</div><div class="n" id="s-total">0</div></div>
+    <div class="stat"><div class="l">今日请求总量</div><div class="n" id="s-reqs">—</div></div>
+    <div class="stat"><div class="l">今日拦截攻击</div><div class="n red" id="s-blocks">—</div></div>
+    <a class="stat stat-link" href="#wall-sites"><div class="l">防护站点 <span aria-hidden="true">↓</span></div><div class="n green" id="s-sites">—</div></a>
+    <div class="stat"><div class="l">累计拦截</div><div class="n" id="s-total">—</div></div>
   </div>
   <div class="wall-grid">
     <div class="wall-leaders">
@@ -125,13 +141,23 @@
           <span id="map-flight-target" class="map-flight-detail"></span>
           <time id="map-flight-time" class="map-flight-detail"></time>
         </div>
-        <div class="map-legend"><span><i class="source"></i>攻击来源</span><span><i class="target"></i>站点示意落点</span><span><i class="path"></i>攻击轨迹</span></div>
+        <div class="map-legend"><span><i class="source"></i>攻击来源</span><span><i class="target"></i><span id="map-target-legend">WAF 示意落点</span></span><span><i class="path"></i>攻击轨迹</span></div>
         <div class="map-source">Natural Earth · 110m</div>
       </div>
-      <p class="map-note">来源按 IP 归属地估算。<span id="map-unlocated"></span></p>
+      <p class="map-note">来源按 IP 归属地估算。 <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>。<span id="map-unlocated"></span> <span id="map-target-status"></span> <span id="map-assets-status" role="status">正在加载地图…</span></p>
     </div>
-    <div class="panel wall-events"><h3><span class="live-dot"></span>实时攻击事件</h3><p id="feed-connection" class="feed-connection" role="status" hidden></p><div id="feed"><p class="empty">暂无攻击事件</p></div></div>
+    <div class="panel wall-events"><h3><span class="live-dot"></span>实时攻击事件</h3><p id="feed-connection" class="feed-connection" role="status" hidden></p><div id="feed"><p class="empty">正在加载攻击事件…</p></div></div>
   </div>
+  <section class="panel wall-sites" id="wall-sites" aria-labelledby="wall-sites-title">
+    <div class="wall-site-heading"><h3 id="wall-sites-title">各站点统计</h3><small>按今日请求量排序 · 每 10 秒更新</small></div>
+    <p id="site-stats-message" role="status">正在加载站点统计…</p>
+    <div class="wall-site-table" id="site-stats-table" hidden>
+      <table aria-labelledby="wall-sites-title">
+        <thead><tr><th scope="col">站点域名</th><th scope="col">状态</th><th scope="col">今日请求</th><th scope="col">今日拦截</th><th scope="col" title="最近一个完整分钟的每秒平均请求数">上分钟 QPS</th></tr></thead>
+        <tbody id="site-stats-rows"></tbody>
+      </table>
+    </div>
+  </section>
 </div>
 <footer class="wall-footer">NiuB WAF · Coraza 智能语义分析引擎 + OWASP CRS 规则集 · 数据每 10 秒刷新</footer>
 <dialog id="china-map-dialog" class="china-map-dialog" aria-labelledby="china-map-title">
@@ -148,9 +174,6 @@
     </figcaption>
   </figure>
 </dialog>
-<script src="echarts.min.js"></script>
-<script src="topojson-client.min.js"></script>
-<script src="world-110m.js"></script>
 <script src="screen-events.js"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -159,48 +182,55 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const axis = {axisLine:{lineStyle:{color:'#d7e3f0'}},axisTick:{show:false},axisLabel:{color:'#5d718d',fontSize:11},splitLine:{lineStyle:{color:'#e8eff7'}}};
 const tip = {backgroundColor:'#fff',borderColor:'rgba(148,163,184,.2)',textStyle:{color:'#172a46',fontSize:12},extraCssText:'box-shadow:0 8px 24px rgba(40,70,110,.14);border-radius:10px;'};
 const emptyTitle = data => ({show: !data.length,text:'暂无数据',left:'center',top:'center',textStyle:{color:'#5d718d',fontSize:13,fontWeight:400}});
-const ipsC = echarts.init($('#c-ips'));
-const geoC = echarts.init($('#c-geo'));
+let ipsC, geoC, mapC;
+let latestIPs, latestCountries;
 
 /* ---- 离线矢量世界地图 + 实时攻击轨迹（Natural Earth 110m，公共领域数据） ---- */
 const mapCv=$('#c-map'),mapCtx=mapCv.getContext('2d');
-const HOME={lon:104,lat:34};
+let screenTarget = null;
+const fallbackTarget = [104, 34];
 let boxW=0,boxH=0;
-const worldTopology=window.WORLD_TOPO;
-const countries=worldTopology.objects.countries;
-const worldGeo=topojson.feature(worldTopology,countries);
-const china=worldGeo.features.find(f=>f.id==='156');
-const chinaGeometries=countries.geometries.filter(g=>g.id==='156'||g.id==='158');
-if(china&&chinaGeometries.length===2){
-  // 将台湾岛及中国其他岛屿作为同一地图区域，统一底色和悬停状态。
-  china.geometry=topojson.merge(worldTopology,chinaGeometries);
-  china.properties.name='中国';
-  worldGeo.features=worldGeo.features.filter(f=>f.id!=='158');
+function initMap(){
+  if (!mapCtx) throw new Error('Canvas 2D unavailable');
+  const worldTopology=window.WORLD_TOPO;
+  const countries=worldTopology.objects.countries;
+  const worldGeo=topojson.feature(worldTopology,countries);
+  const china=worldGeo.features.find(f=>f.id==='156');
+  const chinaGeometries=countries.geometries.filter(g=>g.id==='156'||g.id==='158');
+  if(china&&chinaGeometries.length===2){
+    // 将台湾岛及中国其他岛屿作为同一地图区域，统一底色和悬停状态。
+    china.geometry=topojson.merge(worldTopology,chinaGeometries);
+    china.properties.name='中国';
+    worldGeo.features=worldGeo.features.filter(f=>f.id!=='158');
+  }
+  worldGeo.features=worldGeo.features.filter(f=>f.properties.name!=='Antarctica');
+  // 避免 ECharts 将跨日界线的短边画成横贯地图的直线。
+  for(const feature of worldGeo.features.filter(f=>['Russia','Fiji'].includes(f.properties.name))){
+    const polygons=feature.geometry.type==='Polygon'?[feature.geometry.coordinates]:feature.geometry.coordinates;
+    for(const polygon of polygons)for(const ring of polygon)for(const point of ring)if(point[0]<0)point[0]+=360;
+  }
+  echarts.registerMap('niubwaf-world',worldGeo);
+  mapC=echarts.init($('#c-vector'),null,{renderer:'canvas'});
+  mapC.setOption({
+    backgroundColor:'transparent',animation:false,tooltip:tip,
+    geo:{
+      map:'niubwaf-world',roam:false,silent:false,
+      layoutCenter:['50%','49%'],layoutSize:mapLayoutSize(),aspectScale:1,
+      itemStyle:{areaColor:'#c9e1f1',borderColor:'#93b6cf',borderWidth:.55,shadowColor:'rgba(46,109,149,.08)',shadowBlur:9},
+      regions:[{name:'中国',itemStyle:{areaColor:'#add6e6',borderColor:'#78a8c0'}}],
+      emphasis:{label:{show:false},itemStyle:{areaColor:'#9ccbe0',borderColor:'#528eac',borderWidth:.8,shadowColor:'rgba(22,137,158,.14)',shadowBlur:12}},
+      select:{disabled:true},tooltip:{show:true,formatter:p=>esc(p.name)}
+    }
+  });
+  buildMap();
+  $('#map-assets-status').textContent = '';
 }
-worldGeo.features=worldGeo.features.filter(f=>f.properties.name!=='Antarctica');
-// 避免 ECharts 将跨日界线的短边画成横贯地图的直线。
-for(const feature of worldGeo.features.filter(f=>['Russia','Fiji'].includes(f.properties.name))){
-  const polygons=feature.geometry.type==='Polygon'?[feature.geometry.coordinates]:feature.geometry.coordinates;
-  for(const polygon of polygons)for(const ring of polygon)for(const point of ring)if(point[0]<0)point[0]+=360;
-}
-echarts.registerMap('niubwaf-world',worldGeo);
-const mapC=echarts.init($('#c-vector'),null,{renderer:'canvas'});
 function mapLayoutSize(){
   return Math.min(mapCv.clientWidth - 16, mapCv.clientHeight * 2);
 }
-mapC.setOption({
-  backgroundColor:'transparent',animation:false,tooltip:tip,
-  geo:{
-    map:'niubwaf-world',roam:false,silent:false,
-    layoutCenter:['50%','49%'],layoutSize:mapLayoutSize(),aspectScale:1,
-    itemStyle:{areaColor:'#c9e1f1',borderColor:'#93b6cf',borderWidth:.55,shadowColor:'rgba(46,109,149,.08)',shadowBlur:9},
-    regions:[{name:'中国',itemStyle:{areaColor:'#add6e6',borderColor:'#78a8c0'}}],
-    emphasis:{label:{show:false},itemStyle:{areaColor:'#9ccbe0',borderColor:'#528eac',borderWidth:.8,shadowColor:'rgba(22,137,158,.14)',shadowBlur:12}},
-    select:{disabled:true},tooltip:{show:true,formatter:p=>esc(p.name)}
-  }
-});
 const project=(lon,lat)=>mapC.convertToPixel('geo',[lon,lat]);
 function buildMap(){
+  if (!mapC) return;
   const dpr=devicePixelRatio||1;
   boxW=mapCv.clientWidth;boxH=mapCv.clientHeight;
   if(!boxW||!boxH)return;
@@ -208,7 +238,7 @@ function buildMap(){
   mapC.resize();mapC.setOption({geo:{layoutSize:mapLayoutSize()}});
   mapDirty = true;
 }
-const timeline = new ScreenAttackTimeline();
+let timeline = new ScreenAttackTimeline();
 const mapCard = $('#map-flight');
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const flightTime = 1350;
@@ -278,6 +308,16 @@ function drawFlight(now, dx, dy) {
   const [sx, sy] = from;
   if (mapDirty) positionCard(sx, sy);
   const elapsed = now - started;
+  const color = mode === 'live' ? '#c53063' : '#365bd6';
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    const progress = reduceMotion.matches ? .5 : Math.min(1, elapsed / (flightTime + arrivalTime));
+    mapCtx.save();
+    mapCtx.globalAlpha = 1 - progress;
+    dot(sx, sy, 6 + progress * 18, color);
+    mapCtx.restore();
+    dot(sx, sy, 4.5, '#cb791f');
+    return;
+  }
   const progress = reduceMotion.matches ? 1 : Math.min(1, elapsed / flightTime);
   const lift = Math.max(28, Math.min(116, Math.hypot(dx - sx, dy - sy) * .27));
   const cx = (sx + dx) / 2;
@@ -286,7 +326,6 @@ function drawFlight(now, dx, dy) {
   const partialY = sy + (cy - sy) * progress;
   const px = partialX + (cx + (dx - cx) * progress - partialX) * progress;
   const py = partialY + (cy + (dy - cy) * progress - partialY) * progress;
-  const color = mode === 'live' ? '#c53063' : '#365bd6';
   const gradient = mapCtx.createLinearGradient(sx, sy, dx, dy);
   gradient.addColorStop(0, '#cb791f');
   gradient.addColorStop(1, color);
@@ -317,12 +356,12 @@ function drawMap(now) {
     const projected = project(point.lon, point.lat);
     if (projected?.every(Number.isFinite)) dot(...projected, 2.7, 'rgba(182,107,26,.55)');
   }
-  const home = project(HOME.lon, HOME.lat);
+  const home = project(...(screenTarget ?? fallbackTarget));
   if (home?.every(Number.isFinite)) {
     dot(...home, 9, 'rgba(22,137,158,.18)');
     dot(...home, 5, '#16899e');
-    if (flight) drawFlight(now, ...home);
   }
+  if (flight) drawFlight(now, home?.[0], home?.[1]);
   mapDirty = false;
 }
 
@@ -341,9 +380,8 @@ function frame(now) {
   }
   requestAnimationFrame(frame);
 }
-buildMap();
 requestAnimationFrame(frame);
-window.addEventListener('resize', () => { [ipsC, geoC].forEach(c => c.resize()); buildMap(); });
+window.addEventListener('resize', () => { ipsC?.resize(); geoC?.resize(); buildMap(); });
 
 function updateClock() { $('#clock').textContent = new Date().toLocaleString('zh-CN', {hour12: false}); }
 updateClock();
@@ -355,36 +393,79 @@ async function j(p, options) {
   return response.json();
 }
 
-async function refresh() {
-  try {
-    const [st, ips, geo, an] = await Promise.all([j('/api/stats'), j('/api/top/ips'), j('/api/top/countries'), j('/api/analytics?hours=24')]);
+function refresh() {
+  const update = (path, render, failed) => j(path, {cache:'no-store', signal:globalThis.AbortSignal?.timeout?.(8000)})
+    .then(data => {
+      if (historyStatus !== 401 && historyStatus !== 403) render(data);
+    }).catch(error => {
+      console.warn('大屏数据加载失败', path, error);
+      failed?.();
+    });
+  update('/api/stats', st => {
+    screenTarget = st.screen_target ?? null;
+    const egressCity = screenTarget && st.screen_egress_city;
+    $('#map-target-legend').textContent = egressCity ? '公网出口归属地（估算）' : screenTarget ? 'WAF 部署城市' : 'WAF 示意落点';
+    $('#map-target-status').textContent = egressCity ? '公网出口归属地（估算）：' + egressCity
+      : screenTarget ? '' : '部署城市未知，攻击轨迹终点为示意位置。';
+    mapDirty = true;
     $('#s-reqs').textContent = st.today_reqs.toLocaleString();
     $('#s-blocks').textContent = st.today_blocks.toLocaleString();
     $('#s-sites').textContent = st.sites_enabled;
     $('#s-total').textContent = st.total_blocks.toLocaleString();
+  });
+  update('/api/analytics?hours=24', an => {
     $('#m-blocked').textContent = ((an.totals && an.totals.blocked) || 0).toLocaleString();
     $('#m-srcs').textContent = an.arc_srcs || (an.arcs || []).length;
     aggregateSources = an.arcs || [];
     updateMapPoints();
-    ipsC.setOption({
-      title:emptyTitle(ips),
-      tooltip:tip, grid:{left:10,right:30,top:10,bottom:10,containLabel:true},
-      xAxis:{type:'value',...axis,show:!!ips.length},
-      yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axis,show:!!ips.length},
-      series:[{type:'bar',data:ips.map(k=>k.count),barMaxWidth:14,itemStyle:{borderRadius:[0,6,6,0],color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:'#bc771e40'},{offset:1,color:'#bc771e'}])}}]
-    });
-    geoC.setOption({
-      title:emptyTitle(geo),
-      tooltip:{trigger:'item',...tip},
-      color:['#3b71df','#5364da','#805cca','#bc771e','#d14c6b','#168a70','#16899e','#bb5a9b'],
-      series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.key,value:k.count})),
-        label:{color:'#5d718d',fontSize:11},itemStyle:{borderColor:'#fff',borderWidth:2,borderRadius:5}}]
-    });
-  } catch (e) { console.warn(e); }
+  });
+  update('/api/top/ips', ips => { latestIPs = ips; renderIPs(); });
+  update('/api/top/countries', geo => { latestCountries = geo; renderCountries(); });
+  update('/api/stats/sites', renderSiteStats, () => {
+    const message = $('#site-stats-message');
+    message.textContent = '站点统计更新失败，正在重试。';
+    message.hidden = false;
+  });
+}
+const siteQPSFormat = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
+function renderSiteStats(sites) {
+  const message = $('#site-stats-message');
+  message.textContent = sites.length ? '' : '暂无防护站点';
+  message.hidden = sites.length > 0;
+  $('#site-stats-table').hidden = sites.length === 0;
+  $('#site-stats-rows').innerHTML = sites.map(site => `<tr>
+    <th scope="row">${esc(site.domain)}</th>
+    <td class="${site.enabled ? 'site-enabled' : 'site-disabled'}">${site.enabled ? '启用' : '停用'}</td>
+    <td>${site.today_reqs.toLocaleString('zh-CN')}</td>
+    <td class="site-blocks">${site.today_blocks.toLocaleString('zh-CN')}</td>
+    <td>${siteQPSFormat.format(site.previous_minute_qps)}</td>
+  </tr>`).join('');
+}
+function renderIPs() {
+  const ips = latestIPs;
+  if (!ipsC || !ips) return;
+  ipsC.setOption({
+    title:emptyTitle(ips),
+    tooltip:tip, grid:{left:10,right:30,top:10,bottom:10,containLabel:true},
+    xAxis:{type:'value',...axis,show:!!ips.length},
+    yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axis,show:!!ips.length},
+    series:[{type:'bar',data:ips.map(k=>k.count),barMaxWidth:14,itemStyle:{borderRadius:[0,6,6,0],color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:'#bc771e40'},{offset:1,color:'#bc771e'}])}}]
+  });
+}
+function renderCountries() {
+  const geo = latestCountries;
+  if (!geoC || !geo) return;
+  geoC.setOption({
+    title:emptyTitle(geo),
+    tooltip:{trigger:'item',...tip},
+    color:['#3b71df','#5364da','#805cca','#bc771e','#d14c6b','#168a70','#16899e','#bb5a9b'],
+    series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.key,value:k.count})),
+      label:{color:'#5d718d',fontSize:11},itemStyle:{borderColor:'#fff',borderWidth:2,borderRadius:5}}]
+  });
 }
 refresh();
 setInterval(refresh, 10000);
-j('/api/qps').then(d => { $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
+j('/api/qps').then(d => { if (historyStatus === 401 || historyStatus === 403) return; $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
 
 const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
 
@@ -400,10 +481,34 @@ function renderFeed() {
       tag(event.action) + '<span class="ip">' + esc(event.ip) + '</span>' + location + unknown +
       ' → ' + esc(event.domain) + '<span class="m">' + esc(event.method) + ' ' + esc(event.url) +
       ' · ' + esc(event.msg) + '</span></div>';
-  }).join('') || '<p class="empty">暂无攻击事件</p>';
+  }).join('');
+  if (!timeline.recent.length) {
+    if (historyStatus === 200) feed.innerHTML = '<p class="empty">暂无攻击事件</p>';
+    if (!historyStatus) feed.innerHTML = '<p class="empty">正在加载攻击事件…</p>';
+  }
   feedRows = new Map([...feed.querySelectorAll('.ev')].map(row => [row.dataset.event, row]));
   highlightFeed();
   feedDirty = false;
+}
+
+function clearWallboardData() {
+  es?.close();
+  streamInterrupted = true;
+  timeline = new ScreenAttackTimeline();
+  aggregateSources = [];
+  updateMapPoints();
+  setFlight(null, performance.now());
+  evCount = 0;
+  renderFeed();
+  for (const id of ['s-reqs', 's-blocks', 's-sites', 's-total', 'm-blocked', 'm-srcs', 'm-qps', 'm-qp', 'm-events']) {
+    $('#' + id).textContent = '—';
+  }
+  latestIPs = [];
+  latestCountries = [];
+  renderIPs();
+  renderCountries();
+  renderSiteStats([]);
+  $('#site-stats-message').textContent = '请重新登录后查看站点统计';
 }
 
 let historyLoading = false;
@@ -436,7 +541,7 @@ async function refreshHistory() {
   if (historyLoading) return;
   historyLoading = true;
   try {
-    const result = await j('/api/logs?screen=1', { cache: 'no-store' });
+    const result = await j('/api/logs?screen=1', { cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(8000) });
     timeline.mergeHistory(result.list);
     updateMapPoints();
     feedDirty = true;
@@ -444,7 +549,10 @@ async function refreshHistory() {
     // EventSource does not retry a connection closed by an HTTP error.
     if (es.readyState === EventSource.CLOSED) connectFeed();
   } catch (e) {
-    historyStatus = e.status || 503;
+    const status = e.status || 503;
+    if ((status === 401 || status === 403) && historyStatus !== 401 && historyStatus !== 403) clearWallboardData();
+    historyStatus = status;
+    feedDirty = true;
     if (historyStatus !== 401 && historyStatus !== 403) console.warn('攻击日志补载失败', e);
   } finally {
     historyLoading = false;
@@ -453,6 +561,7 @@ async function refreshHistory() {
 }
 
 function handleFeedEvent(ev) {
+  if (historyStatus === 401 || historyStatus === 403) return;
   const d = JSON.parse(ev.data);
   if (d.type === 'qps') {
     $('#m-qps').textContent = d.qps;
@@ -482,6 +591,29 @@ function connectFeed() {
 connectFeed();
 refreshHistory();
 setInterval(refreshHistory, 10000);
+
+// Visual assets load independently of the clock, API requests and event stream.
+function loadVisualScript(path) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = path;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(path));
+    document.head.append(script);
+  });
+}
+const chartLibrary = loadVisualScript('echarts.min.js');
+chartLibrary.then(() => {
+  ipsC = echarts.init($('#c-ips'));
+  geoC = echarts.init($('#c-geo'));
+  renderIPs();
+  renderCountries();
+}).catch(error => console.warn('大屏图表加载失败', error));
+Promise.all([chartLibrary, loadVisualScript('topojson-client.min.js'), loadVisualScript('world-110m.js')])
+  .then(initMap).catch(error => {
+    $('#map-assets-status').textContent = '地图加载失败，攻击事件仍可查看。';
+    console.warn('地图加载失败', error);
+  });
 </script>
 </body>
 </html>

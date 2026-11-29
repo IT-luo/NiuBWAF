@@ -1,6 +1,9 @@
 services:
   niubwaf:
-    build: .
+    build:
+      context: .
+      args:
+        NIUBWAF_INSTALL_STATS_RELEASE_URL: ${NIUBWAF_INSTALL_STATS_RELEASE_URL:-}
     image: niubwaf:latest
     container_name: niubwaf
     restart: unless-stopped
@@ -17,6 +20,9 @@ services:
     #           "-admin-cert", "/app/certs/fullchain.pem", "-admin-key", "/app/certs/privkey.pem"]
     environment:
       - TZ=Asia/Shanghai
+      - NIUBWAF_LOG_STORAGE=${NIUBWAF_LOG_STORAGE:-file} # 首次启动前可在 .env 选择 file 或 sqlite
+      - NIUBWAF_INSTALL_STATS_URL
+      - NIUBWAF_INSTALL_STATS_TOKEN
       - NIUBWAF_TURNSTILE_SITE_KEY
       - NIUBWAF_TURNSTILE_SECRET_KEY
 

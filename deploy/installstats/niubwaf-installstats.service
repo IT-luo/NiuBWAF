@@ -1,0 +1,25 @@
+[Unit]
+Description=NiuB WAF installation statistics
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=niubwaf-installstats
+StateDirectoryMode=0700
+EnvironmentFile=/etc/niubwaf/installstats.env
+ExecStart=/usr/local/bin/niubwaf-installstats -listen 127.0.0.1:9462 -state /var/lib/niubwaf-installstats/aggregate.bin
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

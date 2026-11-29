@@ -66,19 +66,6 @@ type gaugeVec struct {
 	labels map[string]string
 }
 
-func (g *gaugeVec) set(vals []string, v int64) {
-	k := strings.Join(vals, "\x00")
-	g.mu.Lock()
-	p := g.series[k]
-	if p == nil {
-		p = new(int64)
-		g.series[k] = p
-		g.labels[k] = encodeLabels(g.names, vals)
-	}
-	g.mu.Unlock()
-	atomic.StoreInt64(p, v)
-}
-
 // replace 以全量样本替换整个 gauge 族，清除已消失的站点/上游旧序列。
 func (g *gaugeVec) replace(items []GaugeItem) {
 	ns := map[string]*int64{}

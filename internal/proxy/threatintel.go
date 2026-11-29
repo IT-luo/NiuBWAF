@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -17,7 +19,7 @@ import (
 // 待用户提供付费密钥后，generic provider 即插即用；后续可扩更多厂商。
 
 const (
-	threatTTL      = 24 * time.Hour // 命中缓存有效期
+	threatTTL      = 24 * time.Hour  // 命中缓存有效期
 	threatErrTTL   = 5 * time.Minute // 查询失败短缓存，避免反复打失败端点
 	threatCacheMax = 20000
 	threatBodyCap  = 64 << 10
@@ -48,13 +50,20 @@ type genericProvider struct {
 func (g *genericProvider) Name() string { return g.name }
 
 func (g *genericProvider) Lookup(ip string) (ThreatResult, error) {
-	endpoint := strings.ReplaceAll(g.url, "{ip}", ip)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return ThreatResult{}, fmt.Errorf("情报查询需要有效 IP 地址")
+	}
+	endpoint := strings.ReplaceAll(g.url, "{ip}", addr.String())
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ThreatResult{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if g.key != "" {
+		if req.URL.Scheme != "https" {
+			return ThreatResult{}, fmt.Errorf("带凭据的情报请求要求 HTTPS")
+		}
 		req.Header.Set("Authorization", "Bearer "+g.key)
 	}
 	resp, err := g.client.Do(req)
@@ -74,7 +83,9 @@ func (g *genericProvider) Lookup(ip string) (ThreatResult, error) {
 
 type threatHTTPError struct{ status int }
 
-func (e *threatHTTPError) Error() string { return "情报接口返回状态 " + http.StatusText(e.status) }
+func (e *threatHTTPError) Error() string {
+	return "情报接口返回状态 " + http.StatusText(e.status)
+}
 
 // threatBoolFlags 常见布尔威胁标记，true 即归一化为同名标签
 var threatBoolFlags = []string{"proxy", "vpn", "tor", "botnet", "malicious", "scanner", "hosting", "relay", "spam", "attack", "crawler"}
@@ -87,8 +98,7 @@ func parseThreatJSON(body []byte, provider string) ThreatResult {
 	}
 	tagSet := map[string]bool{}
 	score := 0
-	var walk func(map[string]any)
-	walk = func(o map[string]any) {
+	walk := func(o map[string]any) {
 		for _, f := range threatBoolFlags {
 			if b, ok := o[f].(bool); ok && b {
 				tagSet[f] = true
@@ -147,7 +157,7 @@ type ThreatIntel struct {
 }
 
 func NewThreatIntel(st *store.Store) *ThreatIntel {
-	return &ThreatIntel{store: st, cache: map[string]threatEntry{}, client: &http.Client{Timeout: 6 * time.Second}}
+	return &ThreatIntel{store: st, cache: map[string]threatEntry{}, client: &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 func (t *ThreatIntel) config() (provider, key, url string) {

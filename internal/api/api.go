@@ -43,12 +43,14 @@ type Inspector interface {
 }
 
 type API struct {
-	Certificates *certmgr.Manager
-	Store        *store.Store
-	Proxy        *proxy.Proxy
-	Inspector    Inspector
-	AdminTLS     bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
-	DataDir      string // 数据目录，用于数据库热备份
+	screenLocation screenLocation
+	Version        string
+	Certificates   *certmgr.Manager
+	Store          *store.Store
+	Proxy          *proxy.Proxy
+	Inspector      Inspector
+	AdminTLS       bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
+	DataDir        string // 数据目录，用于数据库热备份
 
 	ConsoleSessionScope string // non-empty for workers belonging to a running supervisor
 
@@ -588,6 +590,7 @@ func (a *API) Handler(console http.Handler) http.Handler {
 	})
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		identity, ok := a.authenticatedConsole(r)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "未登录")
@@ -656,6 +659,14 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.serveCSRF(w, r)
 	case path == "/api/stats" && r.Method == "GET":
 		a.stats(w, r)
+	case path == "/api/stats/sites" && r.Method == "GET":
+		w.Header().Set("Cache-Control", "no-store")
+		stats, err := a.Store.SiteStats(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取站点统计失败")
+			return
+		}
+		writeJSON(w, stats)
 	case path == "/api/trend" && r.Method == "GET":
 		hours, _ := strconv.Atoi(r.URL.Query().Get("hours"))
 		if hours <= 0 || hours > 168 {
@@ -805,10 +816,18 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/rules" && r.Method == "POST":
 		a.saveRule(w, r, 0)
 	case strings.HasPrefix(path, "/api/rules/") && r.Method == "PUT":
-		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/rules/"), 10, 64)
+		id, err := strconv.ParseInt(strings.TrimPrefix(path, "/api/rules/"), 10, 64)
+		if err != nil || id <= 0 {
+			writeErr(w, http.StatusBadRequest, "规则编号无效")
+			return
+		}
 		a.saveRule(w, r, id)
 	case strings.HasPrefix(path, "/api/rules/") && r.Method == "DELETE":
-		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/rules/"), 10, 64)
+		id, err := strconv.ParseInt(strings.TrimPrefix(path, "/api/rules/"), 10, 64)
+		if err != nil || id <= 0 {
+			writeErr(w, http.StatusBadRequest, "规则编号无效")
+			return
+		}
 		if err := a.Store.DeleteRule(id); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -898,6 +917,7 @@ func (a *API) runInspections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) stats(w http.ResponseWriter, r *http.Request) {
+	location := a.screenLocation.target(a.Proxy.Geo)
 	st := a.Store.Stats()
 	sites, _ := a.Store.ListSites()
 	enabled := 0
@@ -909,10 +929,14 @@ func (a *API) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"today_reqs": st.TodayReqs, "today_blocks": st.TodayBlocks,
 		"total_reqs": st.TotalReqs, "total_blocks": st.TotalBlocks,
-		"sites": len(sites), "sites_enabled": enabled,
+		"dropped_attack_logs": st.DroppedAttackLogs,
+		"sites":               len(sites), "sites_enabled": enabled,
 		"geoip_available":     a.Proxy.Geo.Available(),
 		"crs_version":         engine.CRSVersion,
+		"version":             a.Version,
 		"response_inspection": metrics.Default.ResponseInspectionCounts(),
+		"screen_target":       location.point,
+		"screen_egress_city":  location.egressCity,
 	})
 }
 
@@ -1472,8 +1496,8 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if k == "intel_api_url" && v != "" {
-			if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
-				writeErr(w, 400, "intel_api_url 必须以 http:// 或 https:// 开头")
+			if !strings.HasPrefix(v, "https://") {
+				writeErr(w, 400, "intel_api_url 必须以 https:// 开头")
 				return
 			}
 			if !strings.Contains(v, "{ip}") {
@@ -1543,22 +1567,24 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		updates[k] = v
 	}
-	if err := a.Store.SetSettings(updates); err != nil {
-		writeErr(w, http.StatusInternalServerError, "保存设置失败")
+	commit := func() error {
+		return a.Store.SetSettingsWithAudit(updates, consoleUser(r).Username, "修改设置", strings.Join(keysOf(updates), ","))
+	}
+	var err error
+	if ctChanged {
+		err = a.Proxy.Engine.SetContentTypesWithCommit(engine.ParseContentTypes(updates["allowed_content_types"]), commit)
+	} else {
+		err = commit()
+	}
+	if err != nil {
+		log.Printf("应用或保存设置失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "应用或保存设置失败")
 		return
 	}
-	a.audit(r, "修改设置", strings.Join(keysOf(updates), ","))
 	if scanChanged {
 		// 送检上限是热路径参数，同步生效（不重建引擎）
 		kb, _ := strconv.Atoi(a.Store.GetSetting("body_scan_kb"))
 		a.Proxy.Engine.SetScanLimit(kb << 10)
-	}
-	if ctChanged {
-		// 同步重建引擎，避免返回 ok 后规则尚未生效
-		if err := a.Proxy.Engine.SetContentTypes(engine.ParseContentTypes(a.Store.GetSetting("allowed_content_types"))); err != nil {
-			writeErr(w, 500, "应用允许内容类型失败: "+err.Error())
-			return
-		}
 	}
 	if repChanged {
 		go a.Proxy.RefreshReputation()
@@ -1652,38 +1678,7 @@ func (a *API) RunBackup() (name string, err error) {
 			}
 		}
 	}()
-	dir := a.backupDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	name = "niubwaf-" + time.Now().Format("20060102-150405") + ".db"
-	if err := a.Store.Backup(filepath.Join(dir, name)); err != nil {
-		return "", err
-	}
-	a.pruneBackups(dir, 7)
-	return name, nil
-}
-
-func (a *API) pruneBackups(dir string, keep int) {
-	names := a.backupNames(dir)
-	sort.Strings(names) // 时间戳命名，字典序即时间序
-	for i := 0; i < len(names)-keep; i++ {
-		os.Remove(filepath.Join(dir, names[i]))
-	}
-}
-
-func (a *API) backupNames(dir string) []string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	var names []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "niubwaf-") && strings.HasSuffix(e.Name(), ".db") {
-			names = append(names, e.Name())
-		}
-	}
-	return names
+	return a.Store.CreateBackup(a.backupDir())
 }
 
 func (a *API) backup(w http.ResponseWriter, r *http.Request) {
@@ -1698,7 +1693,12 @@ func (a *API) backup(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) listBackups(w http.ResponseWriter, r *http.Request) {
 	dir := a.backupDir()
-	names := a.backupNames(dir)
+	names, err := store.BackupNames(dir)
+	if err != nil {
+		log.Printf("读取数据库备份目录失败: %v", err)
+		writeErr(w, http.StatusInternalServerError, "读取备份列表失败")
+		return
+	}
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	out := []map[string]any{}
 	for _, n := range names {

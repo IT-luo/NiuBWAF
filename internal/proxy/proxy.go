@@ -184,7 +184,7 @@ func NewWithUpstreamLimit(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *
 // NewWithPausedBackgroundJobs initializes a worker without running global
 // reputation calculations or alerts before that worker is active.
 func NewWithPausedBackgroundJobs(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *IDCMatcher, tor *TorList, secret string, limit int) *Proxy {
-	if limit <= 0 {
+	if limit < 0 {
 		limit = DefaultUpstreamConnections
 	}
 	p := &Proxy{
@@ -404,7 +404,7 @@ func (p *Proxy) Reload() {
 	}
 	p.mu.RUnlock()
 	limit := p.upstreamLimit
-	if limit <= 0 {
+	if p.upstreamTransport == nil {
 		limit = DefaultUpstreamConnections
 	}
 	verifyCrawlers := p.Store.GetSetting("bot_verify_crawlers") == "on"
@@ -427,7 +427,7 @@ func (p *Proxy) Reload() {
 				address := upstreamAddress(u)
 				origin := u.Scheme + "://" + address
 				slots := originSlots[origin]
-				if slots == nil {
+				if slots == nil && limit > 0 {
 					slots = make(chan struct{}, limit)
 					originSlots[origin] = slots
 				}
@@ -650,6 +650,20 @@ func stripPort(host string) string {
 	return host
 }
 
+func httpsRedirectHost(host, listenAddr string) string {
+	_, service, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return ""
+	}
+	port, err := net.LookupPort("tcp", service)
+	if err != nil || port == 0 {
+		return ""
+	}
+	// Use the request host and only the port from the listener configuration.
+	target := net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
+	return strings.TrimSuffix(target, ":443")
+}
+
 const publicServerName = "NiuBWAF"
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -737,13 +751,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if site.Enabled && site.HTTPRedirect && r.TLS == nil && p.HTTPSAddr != "" {
-		sw.diagnostic.setWAFDecision("redirected", "站点配置将 HTTP 重定向至 HTTPS", "routing", 0)
-		target := "https://" + host
-		if p.HTTPSAddr != ":443" {
-			target += p.HTTPSAddr
+		if target := httpsRedirectHost(host, p.HTTPSAddr); target != "" {
+			sw.diagnostic.setWAFDecision("redirected", "站点配置将 HTTP 重定向至 HTTPS", "routing", 0)
+			http.Redirect(w, r, "https://"+target+r.URL.RequestURI(), http.StatusMovedPermanently)
+			return
 		}
-		http.Redirect(w, r, target+r.URL.RequestURI(), http.StatusMovedPermanently)
-		return
 	}
 
 	block := func(status int, action, reason string, ruleID int) {
@@ -1173,9 +1185,13 @@ func (t *upstreamTarget) recordFailure(err error) {
 	}
 }
 
-// 活跃连接与单上游空闲连接使用同一上限，避免高峰期反复新建和淘汰连接。
+// 取消活跃连接上限时仍保留有界的空闲连接池。
 // ResponseHeaderTimeout 仅约束响应头到达，不限制 SSE/WebSocket 的后续流式 body。
 func newUpstreamTransport(limit int) *http.Transport {
+	idleLimit := limit
+	if idleLimit == 0 {
+		idleLimit = DefaultUpstreamConnections
+	}
 	return &http.Transport{
 		DialContext:           dialUpstream,
 		TLSHandshakeTimeout:   5 * time.Second,
@@ -1183,7 +1199,7 @@ func newUpstreamTransport(limit int) *http.Transport {
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          max(512, limit),
-		MaxIdleConnsPerHost:   limit,
+		MaxIdleConnsPerHost:   idleLimit,
 		MaxConnsPerHost:       limit,
 	}
 }
@@ -1307,6 +1323,9 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					pr.Out.URL.Host = t.u.Host
 				}
 				pr.Out.Host = t.u.Host
+				if needDyn && site.DynamicMode == "block" {
+					pr.Out.Header.Set("Accept-Encoding", "identity")
+				}
 
 				// Rewrite 在逐跳头清理后执行。先清除所有客户端可伪造的转发身份，
 				// 再用 WAF 已解析的客户端与入站协议重建，避免 Connection 指定这些头后被剥离。
@@ -1399,7 +1418,11 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 			resp.Trailer.Del("Server")
 			w.Header().Set("Server", publicServerName)
 			if needDyn {
-				return p.injectDynamicResponse(resp, r, ip, site.ID)
+				reason, err := p.injectDynamicResponse(resp, r, ip, site.ID)
+				if sw != nil {
+					sw.diagnostic.DynamicSkipReason = reason
+				}
+				return err
 			}
 			return nil
 		}

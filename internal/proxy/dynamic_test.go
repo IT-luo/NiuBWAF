@@ -131,7 +131,7 @@ func TestDynScriptObfuscation(t *testing.T) {
 		t.Fatal("脚本应使用字符码还原 + eval")
 	}
 	core := decodeDynScript(t, script)
-	for _, want := range []string{tok, "niub_dyn_token", "X-NiuB-Dyn-Token", "XMLHttpRequest", "fetch", "MutationObserver", "getResponseHeader", "headers.get"} {
+	for _, want := range []string{tok, "niub_dyn_token", "X-NiuB-Dyn-Token", "XMLHttpRequest", "fetch", "formaction", "getResponseHeader", "headers.get"} {
 		if !strings.Contains(core, want) {
 			t.Fatalf("还原后的脚本缺少 %q", want)
 		}
@@ -141,7 +141,7 @@ func TestDynScriptObfuscation(t *testing.T) {
 func TestInjectDynamic(t *testing.T) {
 	p := dynTestProxy()
 	html := []byte("<html><body><h1>hi</h1></body></html>")
-	out := p.injectDynamic(html, "1.2.3.4", 7)
+	out := p.injectDynamic(html, "text/html", "1.2.3.4", 7)
 	s := string(out)
 	idxScript := strings.Index(s, "<script>")
 	idxBody := strings.Index(s, "</body>")
@@ -157,22 +157,37 @@ func TestInjectDynamic(t *testing.T) {
 	if m == nil {
 		t.Fatal("脚本中未找到令牌变量")
 	}
-	if !p.consumeDynTokenValue(m[1], "1.2.3.4", 7) {
-		t.Fatal("植入的令牌应能通过校验")
+	tokens := strings.Split(m[1], ",")
+	if len(tokens) != dynPageTokens {
+		t.Fatalf("页面令牌数量 = %d", len(tokens))
+	}
+	for _, token := range tokens {
+		if !p.consumeDynTokenValue(token, "1.2.3.4", 7) || p.consumeDynTokenValue(token, "1.2.3.4", 7) {
+			t.Fatal("每枚植入令牌应能且只能通过校验一次")
+		}
 	}
 }
 
 func TestInjectDynamicUppercaseAndFragment(t *testing.T) {
 	p := dynTestProxy()
-	upper := p.injectDynamic([]byte("<HTML><BODY>x</BODY></HTML>"), "1.2.3.4", 7)
+	upper := p.injectDynamic([]byte("<HTML><BODY>x</BODY></HTML>"), "text/html", "1.2.3.4", 7)
 	if strings.Index(string(upper), "<script>") > strings.Index(string(upper), "</BODY>") {
 		t.Fatal("大写 </BODY> 也应正确定位")
 	}
-	frag := p.injectDynamic([]byte("<div>fragment</div>"), "1.2.3.4", 7)
+	frag := p.injectDynamic([]byte("<div>fragment</div>"), "text/html", "1.2.3.4", 7)
 	if !strings.HasSuffix(string(frag), "</script>") {
 		t.Fatal("无 </body> 的片段应追加脚本")
 	}
 	if !strings.HasPrefix(string(frag), "<div>fragment</div>") {
 		t.Fatal("片段原内容必须保留")
+	}
+}
+
+func TestInjectDynamicPreservesSpreadsheetTemplate(t *testing.T) {
+	p := dynTestProxy()
+	page := `<html><body><script>const template = '<html><body>{table}</body></html>'; const exportSheet = () => template;</script>`
+	out := string(p.injectDynamic([]byte(page), "text/html", "1.2.3.4", 7))
+	if !strings.HasPrefix(out, page+"<script>") {
+		t.Fatal("script injection changed the original export template")
 	}
 }

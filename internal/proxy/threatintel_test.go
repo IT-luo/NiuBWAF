@@ -85,7 +85,7 @@ func threatTestStore(t *testing.T) *store.Store {
 
 func TestGenericProviderLookup(t *testing.T) {
 	var gotPath, gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
@@ -109,7 +109,7 @@ func TestGenericProviderLookup(t *testing.T) {
 }
 
 func TestGenericProviderHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer srv.Close()
@@ -158,7 +158,7 @@ func TestThreatIntelEnabledRequiresKeyAndURL(t *testing.T) {
 
 func TestThreatIntelLookupCaches(t *testing.T) {
 	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 		w.Write([]byte(`{"botnet":true,"score":70}`))
 	}))
@@ -168,7 +168,7 @@ func TestThreatIntelLookupCaches(t *testing.T) {
 	st.SetSetting("intel_api_key", "k")
 	st.SetSetting("intel_api_url", srv.URL+"/{ip}")
 	ti := NewThreatIntel(st)
-	ti.client = srv.Client()
+	ti.client.Transport = srv.Client().Transport
 
 	r1 := ti.Lookup("5.6.7.8")
 	if !reflect.DeepEqual(r1.Tags, []string{"botnet"}) || r1.Score != 70 || r1.Provider != "generic" {
@@ -188,7 +188,7 @@ func TestThreatIntelLookupCaches(t *testing.T) {
 
 func TestThreatIntelErrorShortCache(t *testing.T) {
 	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -198,7 +198,7 @@ func TestThreatIntelErrorShortCache(t *testing.T) {
 	st.SetSetting("intel_api_key", "k")
 	st.SetSetting("intel_api_url", srv.URL+"/{ip}")
 	ti := NewThreatIntel(st)
-	ti.client = srv.Client()
+	ti.client.Transport = srv.Client().Transport
 
 	r := ti.Lookup("8.8.8.8")
 	if len(r.Tags) != 0 || r.Provider != "generic" {

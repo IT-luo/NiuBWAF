@@ -51,12 +51,10 @@ func NewGeoIP(dataDir string) *GeoIP {
 	} else if x, err := loadXDB(filepath.Join(dataDir, "ip2region_v4.xdb")); err == nil {
 		g.xdb = x
 	}
-	countryPath := filepath.Join(dataDir, "geoip.mmdb")
-	cityPath := filepath.Join(dataDir, "geoip_city.mmdb")
-	asnPath := filepath.Join(dataDir, "geoip_asn.mmdb")
-	g.country, _ = openMMDB(countryPath)
-	g.city, _ = openMMDB(cityPath)
-	g.asn, _ = openMMDB(asnPath)
+	var countryPath, cityPath, asnPath string
+	g.country, countryPath = openGeoDatabase(dataDir, "dbip-country-lite.mmdb", "geoip.mmdb", "GeoLite2-Country.mmdb")
+	g.city, cityPath = openGeoDatabase(dataDir, "dbip-city-lite.mmdb", "geoip_city.mmdb", "GeoLite2-City.mmdb")
+	g.asn, asnPath = openGeoDatabase(dataDir, "dbip-asn-lite.mmdb", "geoip_asn.mmdb", "GeoLite2-ASN.mmdb")
 
 	// 元信息只在成功加载时读取并缓存；DataStatus 不再访问文件系统。
 	g.dataStatus = make([]GeoDataStatus, 0, 4)
@@ -93,11 +91,14 @@ func (g *GeoIP) DataStatus() []GeoDataStatus {
 	return out
 }
 
-func openMMDB(path string) (*maxminddb.Reader, error) {
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
+func openGeoDatabase(dataDir string, names ...string) (*maxminddb.Reader, string) {
+	for _, name := range names {
+		path := filepath.Join(dataDir, name)
+		if reader, err := maxminddb.Open(path); err == nil {
+			return reader, path
+		}
 	}
-	return maxminddb.Open(path)
+	return nil, ""
 }
 
 func (g *GeoIP) Available() bool {
@@ -110,6 +111,12 @@ func (g *GeoIP) CityAvailable() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.city != nil || g.xdb != nil
+}
+
+func (g *GeoIP) CityDatabaseAvailable() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.city != nil
 }
 
 func (g *GeoIP) XDBAvailable() bool {
@@ -171,6 +178,18 @@ func (g *GeoIP) CityInfo(ip string) GeoCity {
 			return out
 		}
 	}
+	return g.cityDatabaseInfo(ip)
+}
+
+// CityDatabaseInfo returns the city database's coordinates without substituting regional centroids.
+func (g *GeoIP) CityDatabaseInfo(ip string) GeoCity {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cityDatabaseInfo(ip)
+}
+
+func (g *GeoIP) cityDatabaseInfo(ip string) GeoCity {
+	var out GeoCity
 	if g.city == nil {
 		out.Country = g.countryOf(ip)
 		return out

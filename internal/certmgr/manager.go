@@ -58,10 +58,11 @@ type Manager struct {
 	alert   func(context.Context, string, string, map[string]any) (bool, error)
 	wake    chan struct{}
 	issue   func(context.Context, Certificate, string, credentials, []byte) ([]byte, []byte, error)
+	revoke  func(context.Context, bool, string, string) error
 }
 
 func New(db *sql.DB, dataDir string, reload func(), alert func(context.Context, string, string, map[string]any) (bool, error)) *Manager {
-	return &Manager{db: db, dataDir: dataDir, reload: reload, alert: alert, wake: make(chan struct{}, 1), issue: issueDNS}
+	return &Manager{db: db, dataDir: dataDir, reload: reload, alert: alert, wake: make(chan struct{}, 1), issue: issueDNS, revoke: revokeACME}
 }
 
 func (m *Manager) notify() {
@@ -198,8 +199,8 @@ func (m *Manager) Certificates() ([]Certificate, error) {
 
 func (m *Manager) Retry(id int64) error {
 	result, err := m.db.Exec(`UPDATE managed_certificates SET next_attempt=0,status='queued',last_error='',lease=''
-		WHERE id=? AND (lease='' OR next_attempt<=?)`, id, time.Now().Unix())
-	if err := affected(result, err, "证书不存在或签发任务正在执行"); err != nil {
+		WHERE id=? AND status NOT IN ('revoking','revoked') AND (lease='' OR next_attempt<=?)`, id, time.Now().Unix())
+	if err := affected(result, err, "证书不存在、正在签发或已进入吊销流程"); err != nil {
 		return err
 	}
 	m.notify()
@@ -223,6 +224,15 @@ func (m *Manager) Bindings() ([]Binding, error) {
 	return out, rows.Err()
 }
 
+func (m *Manager) Unbind(siteID, expectedCertID int64) error {
+	result, err := m.db.Exec("DELETE FROM managed_certificate_sites WHERE site_id=? AND certificate_id=?", siteID, expectedCertID)
+	if err := affected(result, err, "站点证书绑定已变化，请刷新后重试"); err != nil {
+		return err
+	}
+	m.reload()
+	return nil
+}
+
 func (m *Manager) Bind(siteID, certID int64) error {
 	if certID == 0 {
 		if _, err := m.db.Exec("DELETE FROM managed_certificate_sites WHERE site_id=?", siteID); err != nil {
@@ -231,7 +241,7 @@ func (m *Manager) Bind(siteID, certID int64) error {
 	} else {
 		var domain, certPEM, keyPEM string
 		err := m.db.QueryRow(`SELECT s.domain,c.cert_pem,c.key_pem FROM sites s,managed_certificates c
-			WHERE s.id=? AND c.id=? AND c.staging=0 AND c.expires_at>?`, siteID, certID, time.Now().Unix()).Scan(&domain, &certPEM, &keyPEM)
+			WHERE s.id=? AND c.id=? AND c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')`, siteID, certID, time.Now().Unix()).Scan(&domain, &certPEM, &keyPEM)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("请选择存在的站点和已签发的生产证书")
 		}
@@ -242,9 +252,10 @@ func (m *Manager) Bind(siteID, certID int64) error {
 			return err
 		}
 		result, err := m.db.Exec(`INSERT INTO managed_certificate_sites(site_id,certificate_id,domain)
-			SELECT id,?,domain FROM sites WHERE id=? AND domain=?
-			ON CONFLICT(site_id) DO UPDATE SET certificate_id=excluded.certificate_id,domain=excluded.domain`, certID, siteID, domain)
-		if err := affected(result, err, "站点信息已变化，请重新选择"); err != nil {
+			SELECT s.id,c.id,s.domain FROM sites s,managed_certificates c
+			WHERE s.id=? AND s.domain=? AND c.id=? AND c.cert_pem=? AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')
+			ON CONFLICT(site_id) DO UPDATE SET certificate_id=excluded.certificate_id,domain=excluded.domain`, siteID, domain, certID, certPEM, time.Now().Unix())
+		if err := affected(result, err, "站点或证书已变化，请重新选择"); err != nil {
 			return err
 		}
 	}
@@ -325,7 +336,7 @@ func (m *Manager) processNext(ctx context.Context) (bool, error) {
 	var domains string
 	var accountKey []byte
 	err := m.db.QueryRow(`UPDATE managed_certificates SET status='issuing',next_attempt=?,lease=?
-		WHERE id=(SELECT id FROM managed_certificates WHERE next_attempt<=? ORDER BY next_attempt,id LIMIT 1)
+		WHERE id=(SELECT id FROM managed_certificates WHERE status NOT IN ('revoking','revoked') AND next_attempt<=? ORDER BY next_attempt,id LIMIT 1)
 		RETURNING id,account_id,domains,email,staging,account_key,expires_at,last_error`, now.Add(leaseDuration).Unix(), lease, now.Unix()).
 		Scan(&c.ID, &c.AccountID, &domains, &c.Email, &c.Staging, &accountKey, &c.ExpiresAt, &c.LastError)
 	if errors.Is(err, sql.ErrNoRows) {

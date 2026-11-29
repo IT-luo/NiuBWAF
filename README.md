@@ -26,7 +26,7 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 - **API 契约**：按站点导入 OpenAPI 3.0 / 3.1，查看接口清单，校验路径、方法、参数和请求体
 - **反爬 Bot 防护**：结合 UA、Googlebot/Bingbot 来源验证与短窗口新路径访问行为，可按站点记录、拦截或触发人机验证
 - **动态防护**：向页面植入混淆令牌，拦截无令牌的自动化写操作 / 重放 / CSRF
-- **IP 治理**：黑白名单、IP 信誉库（攻击自动累积封禁、宽限与赦免）、GeoIP 归属地
+- **IP 治理**：黑白名单、IP 信誉库（攻击自动累积封禁、宽限与赦免）、IP 归属地
 - **响应防护**：响应体信息泄露检测（SQL 报错、敏感路径回显等）
 - **运营能力**：自定义规则引擎、告警通知、攻击日志检索与流式 CSV 导出、流量分析（客户端画像 / 地域与来源洞察）、安全态势（防护模块命中与攻击类型趋势）、实时安全大屏（全球攻击轨迹地图）、Prometheus `/metrics`
 - **控制台权限与审计**：管理员、操作员和只读账号，支持带游标的 NDJSON 审计采集
@@ -36,18 +36,22 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 
 ## 快速开始
 
-Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载对应平台的发布包和同一版本的 `SHA256SUMS`。以下以 Linux `v1.3.3` 为例。
+第一次接入网站，可按部署文档完成站点添加、流量接入、防护验证和误拦截排查。[首次接入一个网站](DEPLOY.md#首次接入一个网站)
+
+Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载对应平台的发布包和同一版本的 `SHA256SUMS`。以下以 Linux `v1.3.4` 为例。
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf niubwaf-v1.3.3-linux-amd64.tar.gz && \
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf niubwaf-v1.3.4-linux-amd64.tar.gz && \
   ./niubwaf -proxy :8080 -tls :8443 -admin 127.0.0.1:9443 -data ./data
 ```
+
+安装支持 `-log-storage` 的版本时，可在首次启动前选择日志存储。默认是 `file`（本地 NDJSON 文件），也可以选 `sqlite`（本地 SQLite）。[各平台配置方法](DEPLOY.md#日志存储方式)
 
 首次打开 `https://127.0.0.1:9443`，使用启动日志中的随机初始密码登录并按提示修改。控制台默认只监听本机，远程管理可使用 SSH 隧道。首次接入建议先选择一个可测试的站点，再分别验证本机路由和外部入口。[首次启动与接入](DEPLOY.md#7-首次启动与初始化)
 
 Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从版本标签交叉编译。[Windows 部署](DEPLOY.md#34-windows-x64-原生部署) · [Linux 与 Docker 部署](DEPLOY.md)
 
-> GeoIP 库 `geoip.mmdb` 因第三方地理数据许可限制不随仓库分发，需自行获取后放入 `data/` 目录；缺失时归属地功能自动降级，不影响其他能力。
+> 国内省市和运营商优先使用 ip2region，海外归属地使用 DB-IP Lite。可按部署文档安装离线数据文件。 [离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
 
 ## 界面预览
 

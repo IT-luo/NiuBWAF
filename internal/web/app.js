@@ -506,7 +506,7 @@ async function posture() {
     const s = await api('/api/analytics?hours=' + span);
     const mods = s.modules || [];
     $('#p-cards').innerHTML = mods.length
-      ? mods.slice(0, 6).map(mo => card(mo.key, fmtN(mo.count), 'red', MOD_ICON[mo.key] || 'zap', 'red')).join('')
+      ? mods.slice(0, 6).map(mo => card(mo.key === '信誉封禁' ? '信誉封禁拦截' : mo.key, fmtN(mo.count) + (mo.key === '信誉封禁' ? ' 次请求' : ''), 'red', MOD_ICON[mo.key] || 'zap', 'red')).join('')
       : card('安全事件', '0', 'green', 'shield', 'green');
     const top5 = mods.slice(0, 5).map(mo => mo.key);
     const hrs = s.hours || [];
@@ -847,19 +847,24 @@ function siteForm(s) {
   </div>
   <div class="form-row"><label>认证密码（哈希存储，不回显）</label><input id="f-authp" type="password" value="" autocomplete="new-password" placeholder="${s.auth_user ? '留空保持原密码不变' : '设置认证密码'}"></div>
   <label class="check"><input id="f-enabled" type="checkbox" ${s.enabled ? 'checked' : ''}> 启用防护</label>
-  <label class="check"><input id="f-captcha" type="checkbox" ${s.captcha ? 'checked' : ''}> CC 超限时显示人机验证（验证后仍执行限流）</label>
   <label class="check"><input id="f-resp" type="checkbox" ${s.resp_detect ? 'checked' : ''}> 响应内容检测</label>
   <p class="hint">检查响应头及支持类型的正文。部分响应只检查响应头，覆盖结果见「运行维护」。</p>
   <div class="form-row"><label>动态防护（向页面植入混淆令牌，拦截无令牌的自动化写操作 / 重放 / CSRF）</label><select id="f-dyn">
     <option value="off" ${s.dynamic_mode !== 'observe' && s.dynamic_mode !== 'block' ? 'selected' : ''}>关闭</option>
     <option value="observe" ${s.dynamic_mode === 'observe' ? 'selected' : ''}>观察（仅记录，不拦截）</option>
     <option value="block" ${s.dynamic_mode === 'block' ? 'selected' : ''}>拦截（缺失令牌即 403）</option></select></div>
-  <div class="form-row"><label>反爬 Bot 防护（内置爬虫 UA 特征库：脚本库 / 采集框架 / 下载器 / 扫描攻击工具 / SEO 外链爬虫）</label><select id="f-bot">
+  <div class="form-row"><label for="f-bot">反爬防护</label><select id="f-bot" aria-describedby="f-bot-help">
     <option value="off" ${s.bot_mode !== 'block' && s.bot_mode !== 'captcha' && s.bot_mode !== 'log' ? 'selected' : ''}>关闭</option>
-    <option value="log" ${s.bot_mode === 'log' ? 'selected' : ''}>观察（仅记录，不拦截）</option>
-    <option value="captcha" ${s.bot_mode === 'captcha' ? 'selected' : ''}>人机验证（需要配置 Turnstile）</option>
-    <option value="block" ${s.bot_mode === 'block' ? 'selected' : ''}>拦截（命中即 403）</option></select></div>
-  <label class="check"><input id="f-botstrict" type="checkbox" ${s.bot_strict ? 'checked' : ''}> 严格模式：连同搜索引擎爬虫（Googlebot / Baiduspider 等）一并处置，默认放行以免误伤 SEO 收录</label>
+    <option value="log" ${s.bot_mode === 'log' ? 'selected' : ''}>观察（首次接入推荐）</option>
+    <option value="block" ${s.bot_mode === 'block' ? 'selected' : ''}>拦截（阻止命中反爬规则的请求）</option>
+    <optgroup label="高级选项"><option value="captcha" ${s.bot_mode === 'captcha' ? 'selected' : ''}>人机验证（需先配置 Turnstile）</option></optgroup></select>
+    <p class="hint" id="f-bot-help">先观察，在「攻击日志」确认常用客户端没有误报，再切换到「拦截」。观察和拦截可直接使用。</p>
+  </div>
+  <details class="https-box" ${s.captcha || s.bot_strict ? 'open' : ''}>
+    <summary>反爬与限流高级设置</summary>
+    <label class="check"><input id="f-captcha" type="checkbox" ${s.captcha ? 'checked' : ''}> CC 超限时显示人机验证（需先配置 Turnstile，验证后仍限流）</label>
+    <label class="check"><input id="f-botstrict" type="checkbox" ${s.bot_strict ? 'checked' : ''}> 严格模式（搜索引擎爬虫也参与反爬判断）</label>
+  </details>
   <details class="https-box" ${s.tls_configured ? 'open' : ''}>
     <summary>HTTPS 证书配置（TLS 监听默认 :8443，按域名 SNI 匹配）</summary>
     <p class="hint">使用 DNS-01 自动签发和续期时，可在 <a href="#/certificates" onclick="closeModal()">证书管理</a> 中绑定此站点。</p>
@@ -1025,6 +1030,9 @@ function openRequestDiagnostic(reqID = '') {
         rejected: '拒绝', origin_error: '源站错误', upstream_error: '回源失败', unknown: '未记录'};
       const sizes = {declared: '客户端声明', read: '实际读取', at_least: '至少已读取'};
       const limits = {upload_policy: '站点上传策略', inspection: '通用完整检测设置', declared_upload: '上传声明长度'};
+      const dynamicSkips = {size: 'HTML 超过 5 MiB', encoding: '源站返回了未解码的压缩响应',
+        no_body: '响应无正文', range: '源站返回了分段响应', stream: '流式或协议升级响应',
+        read_error: '读取源站正文失败', unavailable: '当前无法生成或插入动态令牌'};
       const detail = (label, value) => value == null || value === '' ? '' : `<dt>${label}</dt><dd>${esc(value)}</dd>`;
       const bytes = value => `${fmtN(value)} 字节`;
       result.innerHTML = `<dl class="verify-details">
@@ -1034,6 +1042,7 @@ function openRequestDiagnostic(reqID = '') {
         ${detail('已发起回源', item.upstream_attempted === true ? '是' : item.historical ? '未记录' : '否')}
         ${detail('上游状态码', item.upstream_status || '')}${detail('模块', item.module)}${detail('规则 ID', item.rule_id || '')}
         ${detail('原因', item.reason)}
+        ${detail('动态防护未注入', dynamicSkips[item.dynamic_skip_reason])}
         ${detail('请求体大小', item.body_bytes == null ? '' : `${bytes(item.body_bytes)}（${sizes[item.body_bytes_kind] || '已记录'}）`)}
         ${detail('生效的请求体上限', item.body_limit_bytes ? bytes(item.body_limit_bytes) : '')}
         ${detail('上限来源', limits[item.body_limit_kind])}
@@ -1488,6 +1497,7 @@ async function reputation() {
   m.innerHTML = pageHead('IP 信誉', '本地攻击历史加权评分 · 超阈值自动封禁 · 白名单优先 · 封禁时长逐次递增',
     `<button class="btn ghost" onclick="loadRep()">${ico('refresh')}刷新</button>`) + `
   <div class="panel"><h3>信誉评分配置</h3>
+    <p class="hint">如需给正在封禁的 IP 加白，请先点击「解封」，再点击「加白」。解封后进入临时赦免期，加白后可在「黑白名单」查看。</p>
     <div class="toolbar">
       <label class="hint">状态</label>
       <select id="rep-enabled"><option value="on">启用</option><option value="off">关闭</option></select>
@@ -1506,7 +1516,7 @@ async function reputation() {
       <span id="intel-tor" class="hint"></span>
       <button class="btn ghost" onclick="intelRefresh()">${ico('refresh')}刷新情报</button>
     </div>
-    <p class="hint">中国城市/运营商优先来自 ip2region（data/ip2region.xdb，离线免费、精确到市），海外城市与 ASN 来自 mmdb 城市库（data/geoip_city.mmdb、geoip_asn.mmdb）；IDC 机房归属聚合主流云商公开 CIDR（每日刷新）；Tor 出口来自官方列表（每小时刷新）。情报仅作裁决参考标签，不参与自动封禁评分。</p>
+    <p class="hint">国内省市和运营商优先使用 ip2region。国家、海外城市坐标和可选 ASN 使用 DB-IP Lite。更换离线库后需重启 WAF。</p>
     <div class="toolbar" style="margin-top:10px">
       <label class="hint">付费情报</label>
       <select id="intel-provider"><option value="off">关闭</option><option value="generic">通用 JSON 接口</option></select>
@@ -1601,13 +1611,13 @@ async function loadRep() {
       return `<tr>
         <td class="mono">${esc(r.ip)}</td>
         <td class="mono"><b>${r.score}</b></td>
-        <td class="mono">${r.ban_count}</td>
+        <td class="mono">${r.ban_count} 次</td>
         <td>${st}</td>
         <td class="mono">${esc(r.banned_until || '-')}</td>
         <td class="url-cell" title="${esc(r.reason)}">${esc(r.reason || '-')}</td>
         <td style="white-space:nowrap">
           ${banned ? `<button class="btn ghost sm" onclick="repUnban('${esc(r.ip)}')">解封</button>` : ''}
-          <button class="btn ghost sm" onclick="repWhitelist('${esc(r.ip)}')">加白</button>
+          <button class="btn ghost sm" title="${banned ? '请先解封，再加入白名单' : '加入 IP 白名单'}" ${banned ? 'disabled' : ''} onclick="repWhitelist('${esc(r.ip)}')">加白</button>
         </td></tr>`;
     }).join('') : emptyHTML(7, '暂无评分记录');
   } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
@@ -1663,7 +1673,7 @@ async function repWhitelist(ip) {
 /* ---------------- 安全设置 ---------------- */
 async function settings() {
   const m = $('#main');
-  m.innerHTML = pageHead('安全设置', '语义检测引擎 · GeoIP 地域策略 · 拦截页定制 · 日志保留与账户安全') + `
+  m.innerHTML = pageHead('安全设置', '语义检测引擎 · IP 地域 地域策略 · 拦截页定制 · 日志保留与账户安全') + `
   <div class="panel"><h3>语义检测引擎（抗混淆绕过）</h3>
     <div class="toolbar">
       <select id="sem-mode"><option value="observe">观察模式（仅记录，不拦截）</option><option value="block">拦截模式</option><option value="off">关闭</option></select>
@@ -1671,14 +1681,14 @@ async function settings() {
     </div>
     <p class="hint">对请求做递归解码 / 全角还原 / JS 转义还原 / 注释折叠 / Base64 还原后，进行 SQL 语法级、XSS 上下文级、文件包含/SSRF 与代码注入评分，可识别双重编码、全角字符、注释分隔等 CRS 易漏报的混淆载荷。建议先以观察模式运行，在攻击日志中确认无误报后再切换拦截模式；命中规则 100200-100203 支持规则调优豁免。</p>
   </div>
-  <div class="panel"><h3>地理位置访问控制（GeoIP）</h3>
+  <div class="panel"><h3>地理位置访问控制（IP 地域）</h3>
     <div class="toolbar">
       <select id="geo-mode"><option value="off">关闭</option><option value="block">禁止指定国家/地区访问</option><option value="allow">仅允许指定国家/地区访问</option></select>
       <input id="geo-countries" placeholder="国家代码，逗号分隔，如 CN,US,JP" style="min-width:min(100%,280px)">
       <button class="btn" onclick="saveGeo()">保存</button>
       <span id="geo-status" class="hint"></span>
     </div>
-    <p class="hint">需要将 mmdb 格式的 GeoIP 数据库文件放置于 data/geoip.mmdb 后重启。ip2region.xdb 仅补充城市展示，地域限制策略仍以 mmdb 国家库（ISO 码）为准。</p>
+    <p class="hint">启用地域限制前，将 dbip-country-lite.mmdb 放到数据目录并重启 WAF。地域策略以离线库中的国家代码为准。</p>
   </div>
   <div class="panel"><h3>可信代理（真实客户端 IP 解析）</h3>
     <div class="toolbar">
@@ -1756,7 +1766,7 @@ async function settings() {
     $('#sem-mode').value = s.semantic_mode || 'observe';
     $('#geo-mode').value = s.geoip_mode || 'off';
     $('#geo-countries').value = s.geoip_countries || '';
-    $('#geo-status').textContent = s.geoip_available === 'true' ? 'GeoIP 库已加载' : 'GeoIP 库未加载，功能不可用';
+    $('#geo-status').textContent = s.geoip_available === 'true' ? 'IP 地域 库已加载' : 'IP 地域 库未加载，功能不可用';
     $('#block-page').value = s.block_page || '';
     $('#trusted-proxies').value = s.trusted_proxies || '';
     $('#retention').value = s.log_retention_days || 30;
@@ -1798,8 +1808,9 @@ async function operations() {
   <div class="panel">
     <h3>运行信息</h3>
     <dl id="ops-runtime" class="runtime-info">
+      <div><dt>NiuB WAF 版本</dt><dd id="ops-version">—</dd></div>
       <div><dt>OWASP CRS</dt><dd id="ops-crs">—</dd></div>
-      <div><dt>GeoIP 国家库</dt><dd id="ops-geo">—</dd></div>
+      <div><dt>IP 地域 国家库</dt><dd id="ops-geo">—</dd></div>
     </dl>
   </div>
   <div class="panel"><h3>运行巡检</h3>
@@ -1862,6 +1873,7 @@ async function operations() {
   try {
     const [stats, settings, auditFeed] = await Promise.all([api('/api/stats'), api('/api/settings'), api('/api/audit/feed')]);
     if (!runtime.isConnected) return;
+    $('#ops-version').textContent = stats.version === 'dev' ? '开发构建' : (stats.version || '未标记');
     $('#ops-crs').textContent = stats.crs_version || '—';
     $('#ops-geo').textContent = stats.geoip_available ? '已加载' : '未加载';
     const responseCounts = stats.response_inspection || {};
@@ -2055,7 +2067,7 @@ const INSPECT_FIELDS = [
   ['inspect_disk_free_percent', '磁盘最小可用比例', 10, 1, 90, '%'],
   ['inspect_disk_free_mb', '磁盘最小可用空间', 1024, 0, 1048576, 'MB'],
   ['inspect_backup_max_age_hours', '备份最大年龄', 26, 7, 8760, '小时'],
-  ['inspect_geoip_max_age_days', 'GeoIP 库最大年龄', 30, 1, 3650, '天'],
+  ['inspect_geoip_max_age_days', 'IP 地域 库最大年龄', 30, 1, 3650, '天'],
   ['inspect_ip2region_max_age_days', 'IP2Region 库最大年龄', 90, 1, 3650, '天'],
   ['inspect_cooldown_sec', '同一发现通知冷却', 21600, 300, 604800, '秒'],
 ];
@@ -2133,7 +2145,7 @@ async function saveSemantic() {
 async function saveGeo() {
   try {
     await api('/api/settings', {method: 'PUT', body: {geoip_mode: $('#geo-mode').value, geoip_countries: $('#geo-countries').value}});
-    toast('GeoIP 策略已保存');
+    toast('IP 地域 策略已保存');
   } catch (e) { toast(e.message, true); }
 }
 async function saveTrusted() {
@@ -2206,11 +2218,12 @@ async function certificates() {
     const [data, sites] = await Promise.all([api('/api/certificates'), api('/api/sites')]);
     if (!view.isConnected) return;
     const providerNames = {alidns: '阿里云 DNS', cloudflare: 'Cloudflare', tencentcloud: '腾讯云 DNSPod'};
-    const statusNames = {queued: '待签发', issuing: '正在验证与签发', failed: '失败，等待重试', ready: '已签发'};
+    const statusNames = {queued: '待签发', issuing: '正在验证与签发', failed: '失败，等待重试', ready: '已签发', revoking: '等待确认吊销', revoked: '已吊销'};
     const names = c => c.domains.join(', ');
     const expiry = c => c.expires_at ? new Date(c.expires_at * 1000).toLocaleString() : '—';
     const siteBindings = new Map(data.bindings.map(item => [item.site_id, item.certificate_id]));
-    const available = data.certificates.filter(c => !c.staging && c.expires_at * 1000 > Date.now());
+    const boundCertificates = new Set(siteBindings.values());
+    const available = data.certificates.filter(c => !c.staging && c.expires_at * 1000 > Date.now() && !['revoking', 'revoked'].includes(c.status));
     const accounts = data.accounts.map(item => `<option value="${item.id}">${esc(item.name)} · ${esc(providerNames[item.provider])}</option>`).join('');
     view.classList.remove('hint');
     view.innerHTML = `
@@ -2225,6 +2238,7 @@ async function certificates() {
           </div>
           <p class="hint">凭据加密保存，编辑时需重新输入。请使用仅能管理目标 DNS 区域的凭据。</p>
           <button type="submit" class="btn">保存 DNS 账号</button>
+          <button type="button" class="btn ghost" id="cert-account-delete" disabled>删除 DNS 账号</button>
         </form>
       </div>
       <div class="panel"><h3>申请托管证书</h3>
@@ -2240,12 +2254,17 @@ async function certificates() {
         </form>
       </div>
       <div class="panel"><h3>签发与续期状态</h3>
+        <p class="hint">站点正在使用的证书需先换绑或解绑。吊销会向 CA 提交请求，删除会移除本地证书和续期任务。</p>
         <div class="toolbar"><button type="button" class="btn ghost" id="cert-list-refresh">刷新状态</button></div>
         <div class="table-scroll"><table><thead><tr><th>域名</th><th>环境</th><th>状态</th><th>到期时间</th><th>操作</th></tr></thead>
           <tbody>${data.certificates.length ? data.certificates.map(c => `<tr>
             <td>${esc(names(c))}</td><td>${c.staging ? '测试' : '生产'}</td>
-            <td>${c.expires_at && c.expires_at * 1000 <= Date.now() ? '已过期 · ' : ''}${esc(statusNames[c.status] || c.status)}${c.last_error ? `<div class="hint">${esc(c.last_error)}</div>` : ''}</td>
-            <td>${esc(expiry(c))}</td><td><button type="button" class="btn ghost sm" data-cert-retry="${c.id}" ${c.status === 'issuing' ? 'disabled' : ''}>重新签发</button></td>
+            <td>${c.status !== 'revoked' && c.expires_at && c.expires_at * 1000 <= Date.now() ? '已过期 · ' : ''}${esc(statusNames[c.status] || c.status)}${c.last_error ? `<div class="hint">${esc(c.last_error)}</div>` : ''}</td>
+            <td>${esc(expiry(c))}</td><td>
+              ${['revoking', 'revoked'].includes(c.status) ? '' : `<button type="button" class="btn ghost sm" data-cert-retry="${c.id}" ${c.status === 'issuing' ? 'disabled' : ''}>重新签发</button>`}
+              ${c.expires_at && c.status !== 'revoked' ? `<button type="button" class="btn ghost sm" data-cert-revoke="${c.id}" ${boundCertificates.has(c.id) || c.status === 'issuing' ? 'disabled' : ''}>${c.status === 'revoking' ? '重试吊销' : '吊销'}</button>` : ''}
+              <button type="button" class="btn ghost sm" data-cert-delete="${c.id}" ${boundCertificates.has(c.id) || c.status === 'issuing' ? 'disabled' : ''}>删除</button>
+            </td>
           </tr>`).join('') : emptyHTML(5, '暂无托管证书')}</tbody></table></div>
       </div>
       <div class="panel"><h3>站点证书绑定</h3>
@@ -2253,9 +2272,10 @@ async function certificates() {
         <form id="cert-binding-form">
           <div class="form-grid">
             <div class="form-row"><label for="cert-binding-site">防护站点</label><select id="cert-binding-site" required><option value="">请选择</option>${sites.map(s => `<option value="${s.id}">${esc(s.domain)}${siteBindings.has(s.id) ? ' · 已绑定' : ''}</option>`).join('')}</select></div>
-            <div class="form-row"><label for="cert-binding-cert">托管证书</label><select id="cert-binding-cert"><option value="0">未绑定</option>${available.map(c => `<option value="${c.id}">${esc(names(c))}</option>`).join('')}</select></div>
+            <div class="form-row"><label for="cert-binding-cert">托管证书</label><select id="cert-binding-cert" required><option value="">请选择证书</option>${available.map(c => `<option value="${c.id}">${esc(names(c))}</option>`).join('')}</select></div>
           </div>
           <button type="submit" class="btn" ${sites.length ? '' : 'disabled'}>保存绑定</button>
+          <button type="button" class="btn ghost" id="cert-binding-unbind" disabled>解绑</button>
         </form>
       </div>`;
     const element = selector => view.querySelector(selector);
@@ -2272,6 +2292,7 @@ async function certificates() {
       element('#cert-account-name').value = account?.name || '';
       element('#cert-provider').value = account?.provider || 'alidns';
       element('#cert-provider').disabled = Boolean(account);
+      element('#cert-account-delete').disabled = !account;
       element('#cert-provider-key').value = '';
       element('#cert-provider-secret').value = '';
       credentialLabels();
@@ -2279,23 +2300,27 @@ async function certificates() {
     credentialLabels();
     element('#cert-binding-site').addEventListener('change', () => {
       const id = siteBindings.get(Number(value('#cert-binding-site'))) || 0;
+      element('#cert-binding-unbind').disabled = !id;
       const select = element('#cert-binding-cert');
       select.querySelector('option[data-current]')?.remove();
       if (id && !available.some(c => c.id === id)) {
-        const option = new Option('当前绑定的证书已过期', String(id));
+        const option = new Option('当前绑定的证书不可用', String(id));
         option.dataset.current = '';
         option.disabled = true;
         select.add(option);
       }
-      select.value = String(id);
+      select.value = id ? String(id) : '';
     });
-    async function submit(button, path, method, body, success) {
+    async function submit(button, path, method, body, success, reloadOnError = false) {
       button.disabled = true;
       try {
         await api(path, {method, body});
         toast(success);
         if (view.isConnected) certificates();
-      } catch (e) { toast(e.message, true); }
+      } catch (e) {
+        toast(e.message, true);
+        if (reloadOnError && view.isConnected) certificates();
+      }
       finally { button.disabled = false; }
     }
     element('#cert-account-form').addEventListener('submit', event => {
@@ -2304,6 +2329,11 @@ async function certificates() {
         id: Number(value('#cert-account-edit')), name: value('#cert-account-name'), provider: value('#cert-provider'),
         key: value('#cert-provider-key'), secret: value('#cert-provider-secret'),
       }, 'DNS 账号已保存');
+    });
+    element('#cert-account-delete').addEventListener('click', event => {
+      const account = data.accounts.find(a => a.id === Number(value('#cert-account-edit')));
+      if (!account || !confirm(`删除 DNS 账号「${account.name}」及其本地保存的凭据？`)) return;
+      submit(event.currentTarget, '/api/certificates/accounts', 'DELETE', {id: account.id}, 'DNS 账号已删除');
     });
     element('#cert-order-form').addEventListener('submit', event => {
       event.preventDefault();
@@ -2320,9 +2350,26 @@ async function certificates() {
         site_id: Number(value('#cert-binding-site')), certificate_id: Number(selected.value),
       }, '站点证书绑定已更新');
     });
+    element('#cert-binding-unbind').addEventListener('click', event => {
+      const site = sites.find(s => s.id === Number(value('#cert-binding-site')));
+      const expected = site && siteBindings.get(site.id);
+      if (!expected || !confirm(`解绑 ${site.domain} 的托管证书？站点将恢复原有证书策略。`)) return;
+      submit(event.currentTarget, '/api/certificates/binding', 'PUT', {site_id: site.id, certificate_id: 0, expected_certificate_id: expected}, '站点证书已解绑', true);
+    });
     element('#cert-list-refresh').addEventListener('click', () => certificates());
     view.querySelectorAll('[data-cert-retry]').forEach(button => button.addEventListener('click', () => {
       submit(button, '/api/certificates/retry', 'POST', {id: Number(button.dataset.certRetry)}, '已加入签发队列');
+    }));
+    view.querySelectorAll('[data-cert-revoke]').forEach(button => button.addEventListener('click', () => {
+      const cert = data.certificates.find(c => c.id === Number(button.dataset.certRevoke));
+      if (!confirm(`向 CA 吊销 ${names(cert)} 的${cert.staging ? '测试' : '生产'}证书？吊销后证书将失效，此操作不可撤销。`)) return;
+      submit(button, '/api/certificates/revoke', 'POST', {id: cert.id}, '证书已吊销', true);
+    }));
+    view.querySelectorAll('[data-cert-delete]').forEach(button => button.addEventListener('click', () => {
+      const cert = data.certificates.find(c => c.id === Number(button.dataset.certDelete));
+      const action = cert.expires_at ? '删除本地证书与续期任务' : '删除签发任务';
+      if (!confirm(`${action}（${names(cert)}）？${cert.expires_at && cert.status !== 'revoked' ? '若需让 CA 吊销证书，请先执行吊销。' : ''}`)) return;
+      submit(button, '/api/certificates', 'DELETE', {id: cert.id}, '证书记录已删除');
     }));
   } catch (e) {
     if (view.isConnected) view.textContent = e.message;

@@ -7,6 +7,52 @@ import (
 	"testing"
 )
 
+func TestSettingsCommitWithAudit(t *testing.T) {
+	for _, mode := range []string{LogStorageSQLite, LogStorageFile} {
+		t.Run(mode, func(t *testing.T) {
+			s, err := OpenWithLogStorage(filepath.Join(t.TempDir(), "test.db"), mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Audit("admin", "before", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetSettingsWithAudit(map[string]string{"test_atomic": "first"}, "admin", "settings", "test_atomic"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Audit("admin", "after", ""); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := s.AuditAfter(0, 100)
+			if err != nil || len(entries) != 3 || entries[0].Action != "before" || entries[1].Action != "settings" || entries[2].Action != "after" ||
+				entries[0].ID >= entries[1].ID || entries[1].ID >= entries[2].ID {
+				t.Fatalf("unexpected audit sequence: %+v, %v", entries, err)
+			}
+			if _, err := s.DB.Exec(`CREATE TRIGGER fail_settings_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit failure'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetSettingsWithAudit(map[string]string{"test_atomic": "second"}, "admin", "settings", "test_atomic"); err == nil {
+				t.Fatal("expected audit failure")
+			}
+			var value string
+			if err := s.DB.QueryRow(`SELECT value FROM settings WHERE key='test_atomic'`).Scan(&value); err != nil || value != "first" || s.GetSetting("test_atomic") != "first" {
+				t.Fatalf("failed audit changed settings: db=%q cache=%q err=%v", value, s.GetSetting("test_atomic"), err)
+			}
+		})
+	}
+}
+
+func TestAuditReportsSQLiteWriteFailure(t *testing.T) {
+	s := openLogStore(t)
+	if err := s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Audit("admin", "修改设置", "example"); err == nil {
+		t.Fatal("audit did not report the failed write")
+	}
+}
+
 func TestFlushReportsErrors(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "flush.db"))
 	if err != nil {

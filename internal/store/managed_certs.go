@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 func (s *Store) migrateManagedCertificates() error {
 	_, err := s.DB.Exec(`
@@ -33,8 +36,21 @@ func (s *Store) migrateManagedCertificates() error {
 		BEGIN INSERT OR REPLACE INTO settings(key,value) VALUES('managed_cert_revision',lower(hex(randomblob(16)))); END;
 		CREATE TRIGGER IF NOT EXISTS managed_cert_unbound AFTER DELETE ON managed_certificate_sites
 		BEGIN INSERT OR REPLACE INTO settings(key,value) VALUES('managed_cert_revision',lower(hex(randomblob(16)))); END;
+		CREATE TRIGGER IF NOT EXISTS prevent_revoked_certificate_renewal BEFORE UPDATE OF status ON managed_certificates
+		WHEN OLD.status IN ('revoking','revoked') AND NEW.status NOT IN ('revoking','revoked')
+		BEGIN SELECT RAISE(ABORT,'certificate revocation in progress or complete'); END;
+		CREATE TRIGGER IF NOT EXISTS prevent_revoked_certificate_binding BEFORE INSERT ON managed_certificate_sites
+		WHEN EXISTS (SELECT 1 FROM managed_certificates WHERE id=NEW.certificate_id AND status IN ('revoking','revoked'))
+		BEGIN SELECT RAISE(ABORT,'certificate revocation in progress or complete'); END;
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.Exec(`ALTER TABLE managed_certificates ADD COLUMN revoke_lease_until INTEGER NOT NULL DEFAULT 0`)
+	if err != nil && !strings.Contains(err.Error(), "duplicate column name: revoke_lease_until") {
+		return err
+	}
+	return nil
 }
 
 type ManagedSiteCertificate struct {
@@ -47,7 +63,7 @@ func (s *Store) ManagedSiteCertificates() ([]ManagedSiteCertificate, error) {
 	rows, err := s.DB.Query(`SELECT s.domain,c.cert_pem,c.key_pem
 		FROM managed_certificate_sites b JOIN sites s ON s.id=b.site_id AND s.domain=b.domain
 		JOIN managed_certificates c ON c.id=b.certificate_id
-		WHERE c.staging=0 AND c.expires_at>?`, time.Now().Unix())
+		WHERE c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}

@@ -28,15 +28,31 @@ func (s *Store) QueryContext(ctx context.Context, q ReplayLogQuery, fn func(*Att
 		args = append(args, q.SiteID)
 	}
 	where += " AND ts>=? AND ts<=?"
-	args = append(args, q.From, q.To, q.Limit+1)
+	args = append(args, q.From, q.To)
+	seen := 0
+	if s.files != nil {
+		truncated := false
+		match := matchFileAttacks(q.IP, q.Domain, q.Action)
+		// Replay evaluates legacy SQLite queries internally. The API redacts its samples.
+		err := s.walkMixedAttacks(ctx, where, args, q.From, false, func(item *AttackLog) bool {
+			return item.Ts <= q.To && (q.SiteID == 0 || item.SiteID == q.SiteID) && match(item)
+		}, func(item *AttackLog) error {
+			if seen == q.Limit {
+				truncated = true
+				return errStopLogScan
+			}
+			seen++
+			return fn(item)
+		})
+		return truncated, err
+	}
 	rows, err := s.DB.QueryContext(ctx, `SELECT id,ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id,query_redacted
-		FROM attack_logs`+where+` ORDER BY id DESC LIMIT ?`, args...)
+		FROM attack_logs`+where+` ORDER BY id DESC LIMIT ?`, append(args, q.Limit+1)...)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 
-	seen := 0
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return false, err

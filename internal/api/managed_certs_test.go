@@ -41,4 +41,17 @@ func TestManagedCertificateAccountAPIPrivacy(t *testing.T) {
 	if rec := request(http.MethodPost, "/api/certificates", order); rec.Code != http.StatusAccepted {
 		t.Fatalf("queue request returned %d: %s", rec.Code, rec.Body.String())
 	}
+	id := map[string]any{"id": 1}
+	if rec := request(http.MethodDelete, "/api/certificates/accounts", id); rec.Code != http.StatusConflict {
+		t.Fatalf("deleting referenced account returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPost, "/api/certificates/revoke", id); rec.Code != http.StatusConflict {
+		t.Fatalf("revoking an unsigned order returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodDelete, "/api/certificates", id); rec.Code != http.StatusOK {
+		t.Fatalf("deleting queued order returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodDelete, "/api/certificates/accounts", id); rec.Code != http.StatusOK {
+		t.Fatalf("deleting unused account returned %d: %s", rec.Code, rec.Body.String())
+	}
 }

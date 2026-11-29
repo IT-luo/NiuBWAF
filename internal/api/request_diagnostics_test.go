@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"niubwaf/internal/proxy"
+	"niubwaf/internal/store"
 )
 
 func TestHistoricalRequestDiagnosticsUseFinalEventWithoutRawData(t *testing.T) {
@@ -33,5 +35,36 @@ func TestHistoricalRequestDiagnosticsUseFinalEventWithoutRawData(t *testing.T) {
 	}
 	if !d.Historical || d.Status != 413 || d.Source != "waf" || d.Outcome != "blocked" || d.Domain != "history.test" || d.TS.IsZero() {
 		t.Fatalf("历史请求诊断数据错误: %+v", d)
+	}
+}
+
+func TestHistoricalRequestDiagnosticsReadsFileEvents(t *testing.T) {
+	const id = "0123456789ab"
+	path := filepath.Join(t.TempDir(), "niubwaf.db")
+	s, err := store.OpenWithLogStorage(path, store.LogStorageFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{413, 200} {
+		if err := s.LogAttack(&store.AttackLog{Domain: "file.test", Method: "POST", Action: "waf", Status: status, ReqID: id}); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	s, err = store.OpenWithLogStorage(path, store.LogStorageFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	a := &API{Store: s}
+	res := httptest.NewRecorder()
+	a.requestDiagnostics(res, httptest.NewRequest(http.MethodGet, "/api/request-diagnostics?id="+id, nil))
+	var d proxy.RequestDiagnostic
+	if err := json.Unmarshal(res.Body.Bytes(), &d); err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != http.StatusOK || !d.Historical || d.Status != 413 || d.Outcome != "blocked" || d.Domain != "file.test" {
+		t.Fatalf("file request diagnostic status = %d, response = %+v", res.Code, d)
 	}
 }

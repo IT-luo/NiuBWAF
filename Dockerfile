@@ -5,10 +5,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go http_services.go maintenance.go data_permissions*.go hot_upgrade*.go ./
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/niubwaf .
+ARG NIUBWAF_INSTALL_STATS_RELEASE_URL
+ARG NIUBWAF_VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${NIUBWAF_VERSION} -X niubwaf/internal/installstats.OfficialReportURL=${NIUBWAF_INSTALL_STATS_RELEASE_URL}" -o /out/niubwaf .
 
 # ---------- 运行阶段 ----------
-FROM alpine:3.21
+FROM alpine:3.23
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 niubwaf \
     && adduser -S -D -H -u 10001 -G niubwaf niubwaf

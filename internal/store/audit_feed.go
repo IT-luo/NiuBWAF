@@ -14,5 +14,12 @@ func (s *Store) AuditAfter(id int64, limit int) ([]AuditLog, error) {
 		}
 		entries = append(entries, item)
 	}
-	return entries, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	local, err := s.fileAuditAfter(id, limit)
+	if err != nil {
+		return nil, err
+	}
+	return mergeAuditLogs(entries, local, limit, false), nil
 }

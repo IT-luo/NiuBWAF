@@ -23,13 +23,18 @@ import (
 	"niubwaf/internal/api"
 	"niubwaf/internal/certmgr"
 	"niubwaf/internal/engine"
+	"niubwaf/internal/installstats"
 	"niubwaf/internal/monitor"
 	"niubwaf/internal/proxy"
 	"niubwaf/internal/store"
 	"niubwaf/internal/web"
 )
 
+// version is set by the release build with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "显示 NiuB WAF 版本")
 	proxyAddr := flag.String("proxy", ":8080", "防护代理 HTTP 监听地址")
 	tlsAddr := flag.String("tls", ":8443", "防护代理 HTTPS 监听地址")
 	certFile := flag.String("cert", "", "代理默认证书文件（PEM），留空则自动生成自签名证书")
@@ -38,17 +43,30 @@ func main() {
 	adminCert := flag.String("admin-cert", "", "管理控制台证书文件（PEM），留空自动生成自签名证书")
 	adminKey := flag.String("admin-key", "", "管理控制台私钥文件（PEM）")
 	dataDir := flag.String("data", "./data", "数据目录")
-	upstreamConnections := flag.Int("upstream-connections", proxy.DefaultUpstreamConnections, "每个上游源站的连接上限")
+	logStorageDefault := os.Getenv("NIUBWAF_LOG_STORAGE")
+	if logStorageDefault == "" {
+		logStorageDefault = store.LogStorageFile
+	}
+	logStorage := flag.String("log-storage", logStorageDefault, "攻击和审计日志存储（file 或 sqlite）")
+	upstreamConnections := flag.Int("upstream-connections", proxy.DefaultUpstreamConnections, "每个上游源站的连接和代理并发上限（0 取消该上限）")
 	// Accept the retired option so existing service units can upgrade.
 	flag.String("acme-http", "", "deprecated compatibility option")
 	hotUpgrade := flag.Bool("hot-upgrade", false, "Linux 二进制热升级（SIGHUP）")
 	flag.Parse()
-	if *upstreamConnections <= 0 {
-		log.Fatal("-upstream-connections 必须为正整数")
+	if *showVersion {
+		fmt.Println("NiuB WAF", version)
+		return
+	}
+	if *upstreamConnections < 0 {
+		log.Fatal("-upstream-connections 不能为负数")
+	}
+	if *logStorage != store.LogStorageFile && *logStorage != store.LogStorageSQLite {
+		log.Fatal("-log-storage 必须为 file 或 sqlite")
 	}
 
 	fmt.Println("==============================================")
 	fmt.Println("  NiuB WAF - 新一代智能 Web 应用防火墙")
+	fmt.Println("  版本:", version)
 	fmt.Println("  基于 Coraza 引擎 + OWASP CRS 规则集")
 	fmt.Println("==============================================")
 
@@ -72,9 +90,15 @@ func main() {
 		defer worker.Close()
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := store.OpenWithLogStorage(dbPath, *logStorage)
 	if err != nil {
-		log.Fatalf("打开数据库失败: %v", err)
+		log.Fatalf("打开数据存储失败: %v", err)
+	}
+	log.Printf("攻击和审计日志存储: %s", *logStorage)
+	installReporter, err := installstats.NewReporter(*dataDir,
+		os.Getenv("NIUBWAF_INSTALL_STATS_URL"), os.Getenv("NIUBWAF_INSTALL_STATS_TOKEN"))
+	if err != nil {
+		log.Printf("装机统计配置无效，已跳过上报: %v", err)
 	}
 
 	log.Println("正在加载检测引擎与 OWASP CRS 规则集...")
@@ -87,9 +111,12 @@ func main() {
 
 	geo := proxy.NewGeoIP(*dataDir)
 	if geo.Available() || geo.CityAvailable() {
-		log.Printf("GeoIP 已加载（ip2region=%v 城市库=%v ASN库=%v）", geo.XDBAvailable(), geo.CityAvailable(), geo.ASNAvailable())
+		log.Printf("IP 归属库已加载（城市归属可用=%v ip2region=%v 离线城市库=%v ASN库=%v）", geo.CityAvailable(), geo.XDBAvailable(), geo.CityDatabaseAvailable(), geo.ASNAvailable())
+		if !geo.ASNAvailable() {
+			log.Printf("可选 ASN 库未加载。请检查数据目录 %s 下的 dbip-asn-lite.mmdb", *dataDir)
+		}
 	} else {
-		log.Println("GeoIP 数据库未找到（data/ip2region_v4.xdb 或 data/geoip.mmdb），地理位置功能暂不可用")
+		log.Println("未找到 IP 归属库（ip2region_v4.xdb、dbip-country-lite.mmdb 或 dbip-city-lite.mmdb），地理位置功能暂不可用")
 	}
 
 	secret := st.GetSetting("cookie_secret")
@@ -112,6 +139,7 @@ func main() {
 	}
 	p.HTTPSAddr = *tlsAddr
 	a := api.New(st, p)
+	a.Version = version
 	a.DataDir = *dataDir
 	a.Certificates = certmgr.New(st.DB, *dataDir, p.Reload, p.Notify)
 	if worker != nil {
@@ -237,8 +265,9 @@ func main() {
 		upgrade = worker
 		settingsDone = watchSharedSettings(ctx, st, p)
 	}
-	var maintenanceDone, certificatesDone <-chan struct{}
+	var maintenanceDone, certificatesDone, installReportDone <-chan struct{}
 	runErr := runHTTPServices(ctx, services, upgrade, func() {
+		installReportDone = installReporter.Start(maintenanceCtx)
 		p.ResumeBackgroundJobs()
 		inspector.Start(maintenanceCtx)
 		maintenanceDone = runMaintenance(maintenanceCtx, st, a)
@@ -260,6 +289,9 @@ func main() {
 	}
 	if certificatesDone != nil {
 		<-certificatesDone
+	}
+	if installReportDone != nil {
+		<-installReportDone
 	}
 	st.Close()
 	if runErr != nil {

@@ -61,9 +61,10 @@ func writeGeoStatusTestFile(t *testing.T, path string, data []byte, modTime time
 
 func TestGeoIPDataStatusLoadedSourcesAndTimes(t *testing.T) {
 	dir := t.TempDir()
-	countryPath := filepath.Join(dir, "geoip.mmdb")
+	countryPath := filepath.Join(dir, "dbip-country-lite.mmdb")
 	cityPath := filepath.Join(dir, "geoip_city.mmdb")
 	asnPath := filepath.Join(dir, "geoip_asn.mmdb")
+	asnAlias := filepath.Join(dir, "GeoLite2-ASN.mmdb")
 	oldXDBPath := filepath.Join(dir, "ip2region.xdb")
 	xdbPath := filepath.Join(dir, "ip2region_v4.xdb")
 
@@ -72,9 +73,11 @@ func TestGeoIPDataStatusLoadedSourcesAndTimes(t *testing.T) {
 	cityModTime := time.Date(2024, 2, 3, 4, 5, 6, 0, time.UTC)
 	xdbModTime := time.Date(2025, 3, 4, 5, 6, 7, 0, time.UTC)
 	writeGeoStatusTestFile(t, countryPath, buildTestMMDB(buildEpoch), countryModTime)
+	writeGeoStatusTestFile(t, filepath.Join(dir, "geoip.mmdb"), buildTestMMDB(0), countryModTime)
 	// A zero build epoch must still expose the loaded file's modtime fallback.
 	writeGeoStatusTestFile(t, cityPath, buildTestMMDB(0), cityModTime)
 	writeGeoStatusTestFile(t, asnPath, []byte("not an mmdb"), cityModTime)
+	writeGeoStatusTestFile(t, asnAlias, buildTestMMDB(buildEpoch), cityModTime)
 	// An invalid preferred file must not hide the valid fallback or appear in status.
 	writeGeoStatusTestFile(t, oldXDBPath, []byte("not an xdb"), xdbModTime.Add(time.Hour))
 	writeGeoStatusTestFile(t, xdbPath, buildTestXDB(t, true), xdbModTime)
@@ -92,8 +95,8 @@ func TestGeoIPDataStatusLoadedSourcesAndTimes(t *testing.T) {
 		}
 	})
 	statuses := g.DataStatus()
-	if len(statuses) != 3 {
-		t.Fatalf("DataStatus returned %d sources, want country/city/xdb: %+v", len(statuses), statuses)
+	if len(statuses) != 4 {
+		t.Fatalf("DataStatus returned %d sources, want country/city/ASN/xdb: %+v", len(statuses), statuses)
 	}
 	byPath := make(map[string]GeoDataStatus, len(statuses))
 	for _, status := range statuses {
@@ -101,6 +104,9 @@ func TestGeoIPDataStatusLoadedSourcesAndTimes(t *testing.T) {
 	}
 	if _, ok := byPath[asnPath]; ok {
 		t.Fatalf("invalid ASN database appeared in DataStatus: %+v", byPath[asnPath])
+	}
+	if !g.ASNAvailable() || byPath[asnAlias].Kind != "mmdb" {
+		t.Fatalf("fallback ASN database not loaded: %+v", statuses)
 	}
 	if _, ok := byPath[oldXDBPath]; ok {
 		t.Fatalf("unloaded preferred XDB appeared in DataStatus: %+v", byPath[oldXDBPath])

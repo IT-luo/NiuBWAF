@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"niubwaf/internal/statefile"
 )
 
 const masterKeyFile = "dns-certificates.key"
@@ -33,6 +35,12 @@ func (m *Manager) keyCipher(create bool) (cipher.AEAD, error) {
 	}
 	if len(key) != 32 {
 		return nil, errors.New("托管证书密钥文件长度无效")
+	}
+	if create {
+		// A concurrent worker may have published the key before syncing its directory.
+		if err := statefile.SyncDirectory(m.dataDir); err != nil {
+			return nil, fmt.Errorf("同步托管证书密钥目录: %w", err)
+		}
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -61,7 +69,7 @@ func createMasterKey(path string) error {
 		return err
 	}
 	// Publish the complete key without replacing a key from another worker.
-	if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := statefile.Publish(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil

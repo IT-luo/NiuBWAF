@@ -4,6 +4,45 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
+test('wallboard starts data feeds before map assets and renders stats without analytics', async () => {
+  const html = readFileSync(path.join(__dirname, '../internal/web/screen.html'), 'utf8');
+  const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
+  const nodes = new Map();
+  const requested = [];
+  const node = key => {
+    if (!nodes.has(key)) nodes.set(key, {textContent: '', addEventListener() {}, getContext() { return {}; }});
+    return nodes.get(key);
+  };
+  const context = vm.createContext({
+    document: {querySelector: node, createElement: () => ({}), head: {append() {}}},
+    window: {addEventListener() {}}, matchMedia: () => ({}),
+    setInterval() {}, requestAnimationFrame() {}, console, AbortSignal,
+    EventSource: class { constructor(url) { requested.push(url); } },
+    fetch(url) {
+      requested.push(url);
+      const data = {
+        '/api/stats': {today_reqs: 69, today_blocks: 4, sites_enabled: 1, total_blocks: 4},
+        '/api/stats/sites': [{domain: 'api.example.com', enabled: true, today_reqs: 69, today_blocks: 4, previous_minute_qps: 1.25}],
+        '/api/logs?screen=1': {list: [history]},
+        '/api/qps': {qps: 0, peak: 1},
+      };
+      return url in data ? Promise.resolve({ok: true, json: async () => data[url]}) : new Promise(() => {});
+    }
+  });
+  vm.runInContext(readFileSync(path.join(__dirname, '../internal/web/screen-events.js'), 'utf8'), context);
+  vm.runInContext(script, context);
+  await new Promise(setImmediate);
+  assert.equal(node('#s-sites').textContent, 1);
+  assert.equal(node('#s-reqs').textContent, '69');
+  assert.equal(node('#site-stats-table').hidden, false);
+  assert.match(node('#site-stats-rows').innerHTML, /api\.example\.com/);
+  assert.match(node('#site-stats-rows').innerHTML, />1\.25</);
+  assert.ok(node('#clock').textContent);
+  assert.ok(requested.includes('/api/events'));
+  assert.ok(requested.includes('/api/logs?screen=1'));
+  assert.equal(vm.runInContext('timeline.recent.length', context), 1);
+});
+
 function timeline() {
   const script = path.join(__dirname, '../internal/web/screen-events.js');
   assert.ok(existsSync(script), 'the wallboard needs a playback queue for both feeds');
@@ -114,10 +153,11 @@ test('history reports expired login and reconnects the wallboard after login', a
     },
     timeline: { mergeHistory() {} },
     updateMapPoints() {},
+    clearWallboardData() {},
     feedDirty: false,
   });
   const start = page.indexOf('let historyLoading = false;');
-  vm.runInContext(page.slice(start, page.indexOf('</script>', start)), context);
+  vm.runInContext(page.slice(start, page.indexOf('function loadVisualScript(', start)), context);
   streams[0].readyState = EventSource.CLOSED;
   streams[0].onerror();
   await new Promise(setImmediate);
