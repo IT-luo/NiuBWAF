@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"container/list"
 	"sync"
 	"time"
 )
@@ -14,8 +15,11 @@ type bucket struct {
 }
 
 type limiterShard struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu            sync.Mutex
+	buckets       map[string]*bucket
+	shields       map[string]*list.Element
+	observing     list.List
+	activeShields list.List
 }
 
 // Limiter 分片令牌桶限流器：key 按 FNV-1a 哈希散列到独立分片，各自持锁，
@@ -59,6 +63,10 @@ func (l *Limiter) Allow(key string, rate, burst int) bool {
 		b = &bucket{tokens: float64(burst), last: now}
 		sh.buckets[key] = b
 	}
+	return b.allow(now, rate, burst)
+}
+
+func (b *bucket) allow(now time.Time, rate, burst int) bool {
 	b.tokens += now.Sub(b.last).Seconds() * float64(rate)
 	b.last = now
 	if b.tokens > float64(burst) {
@@ -72,14 +80,20 @@ func (l *Limiter) Allow(key string, rate, burst int) bool {
 }
 
 func (l *Limiter) gc() {
-	for range time.Tick(5 * time.Minute) {
-		cutoff := time.Now().Add(-10 * time.Minute)
+	for now := range time.Tick(5 * time.Minute) {
+		cutoff := now.Add(-10 * time.Minute)
 		for i := range l.shards {
 			sh := &l.shards[i]
 			sh.mu.Lock()
 			for k, b := range sh.buckets {
 				if b.last.Before(cutoff) {
 					delete(sh.buckets, k)
+				}
+			}
+			for _, item := range sh.shields {
+				state := item.Value.(*autoShieldState)
+				if state.last.Before(cutoff) && state.canEvict(now) {
+					sh.removeShield(item)
 				}
 			}
 			sh.mu.Unlock()

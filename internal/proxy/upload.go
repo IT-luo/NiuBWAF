@@ -55,6 +55,33 @@ func (b *uploadBudget) release(key uploadRouteKey, size int64) {
 	}
 }
 
+func readRequestBody(reader io.Reader, size int64, largeUpload bool) ([]byte, error) {
+	if largeUpload {
+		return readUploadBody(reader, size)
+	}
+	if size < 1<<10 || size > 4<<10 {
+		return io.ReadAll(reader)
+	}
+	// Small requests with a declared size can avoid repeated buffer growth.
+	// Wait for actual bytes and keep reading through the caller's limit to EOF.
+	var prefix [bytes.MinRead]byte
+	n, err := reader.Read(prefix[:])
+	if err == io.EOF {
+		return prefix[:n], nil
+	}
+	if err != nil {
+		return prefix[:n], err
+	}
+	if n == 0 {
+		return io.ReadAll(reader)
+	}
+	var buffer bytes.Buffer
+	buffer.Grow(int(size) + bytes.MinRead)
+	buffer.Write(prefix[:n])
+	_, err = buffer.ReadFrom(reader)
+	return buffer.Bytes(), err
+}
+
 func readUploadBody(reader io.Reader, size int64) ([]byte, error) {
 	if size < 0 {
 		return io.ReadAll(reader)

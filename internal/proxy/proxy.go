@@ -47,6 +47,8 @@ type cachedSite struct {
 	excl           []engine.Exclusion
 	rules          []engine.CompiledRule
 	rateRules      []engine.CompiledRule
+	shieldRules    []engine.CompiledRule
+	shieldVersions map[int64]*shieldRuleVersion
 	shadowRules    []cachedShadowRule
 	apiPolicy      *apispec.Policy
 	apiDigest      [sha256.Size]byte
@@ -389,6 +391,7 @@ func (p *Proxy) Reload() {
 	oldTargets := map[targetKey]*upstreamTarget{}
 	originSlots := map[string]chan struct{}{}
 	oldShadow := map[shadowRuleKey]cachedShadowRule{}
+	oldShields := map[shadowRuleKey]*shieldRuleVersion{}
 	oldPolicies := map[int64]*cachedSite{}
 	for _, os := range p.sites {
 		if os.apiPolicy != nil {
@@ -400,6 +403,9 @@ func (p *Proxy) Reload() {
 		}
 		for _, sr := range os.shadowRules {
 			oldShadow[shadowRuleKey{siteID: os.ID, ruleID: sr.rule.ID}] = sr
+		}
+		for id, version := range os.shieldVersions {
+			oldShields[shadowRuleKey{siteID: os.ID, ruleID: id}] = version
 		}
 	}
 	p.mu.RUnlock()
@@ -475,9 +481,26 @@ func (p *Proxy) Reload() {
 			return rules[i].ID < rules[j].ID
 		})
 		for _, rule := range rules {
-			if rule.Action == engine.RuleActionRateLimit {
+			switch {
+			case rule.AutoShield != nil:
+				if !s.Enabled {
+					continue
+				}
+				if cs.shieldVersions == nil {
+					cs.shieldVersions = make(map[int64]*shieldRuleVersion)
+				}
+				key := shadowRuleKey{siteID: s.ID, ruleID: rule.ID}
+				version := oldShields[key]
+				if version != nil && version.policy == *rule.AutoShield {
+					delete(oldShields, key)
+				} else {
+					version = &shieldRuleVersion{policy: *rule.AutoShield}
+				}
+				cs.shieldVersions[rule.ID] = version
+				cs.shieldRules = append(cs.shieldRules, rule)
+			case rule.Action == engine.RuleActionRateLimit:
 				cs.rateRules = append(cs.rateRules, rule)
-			} else {
+			default:
 				cs.rules = append(cs.rules, rule)
 			}
 		}
@@ -572,6 +595,13 @@ func (p *Proxy) Reload() {
 	}
 	p.Engine.SetScanLimit(p.bodyScanLimit())
 	p.mu.Lock()
+	for _, version := range oldShields {
+		version.retired.Store(true)
+	}
+	if len(oldShields) != 0 {
+		// Drain retired mutations and free their slots before publishing new snapshots.
+		p.Limiter.purgeRetiredShields()
+	}
 	p.initIngressTraffic(m)
 	p.sites, p.blackNet, p.whiteNet, p.blackIP, p.whiteIP = m, bn, wn, bi, wi
 	p.trustedNet = engine.ParseTrustedProxies(p.Store.GetSetting("trusted_proxies"))
@@ -761,7 +791,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	block := func(status int, action, reason string, ruleID int) {
 		metricBlocked = true
 		sw.diagnostic.setWAFDecision("blocked", DiagnosticRuleReason(action, status), action, ruleID)
+		sw.diagnostic.SetAttackDescription(action, ruleID, reason)
 		p.logAttack(site, ip, r, action, reason, ruleID, status, reqID)
+		if action == "waf" || action == "semantic" {
+			reason = AttackDescription(action, ruleID, reason)
+		}
 		WriteBlock(w, status, RenderBlockPage(p.Store.GetSetting("block_page"), map[string]string{
 			"REQ_ID": reqID, "REASON": reason, "CLIENT_IP": ip,
 			"DOMAIN": host, "TIME": nowStr(), "RULE_ID": fmt.Sprintf("%d", ruleID),
@@ -797,10 +831,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var rateRule *engine.CompiledRule
-	if len(site.rules) > 0 || len(site.shadowRules) > 0 || len(site.rateRules) > 0 {
+	var rateRule, shieldRule *engine.CompiledRule
+	if len(site.rules) > 0 || len(site.shadowRules) > 0 || len(site.rateRules) > 0 || len(site.shieldRules) > 0 {
 		in := &engine.RuleInput{
-			ClientIP: ip, Method: r.Method, Path: r.URL.Path, URL: r.URL.RequestURI(),
+			ClientIP: ip, Method: r.Method, Path: r.URL.Path, EscapedPath: r.URL.EscapedPath(), URL: r.URL.RequestURI(),
 			Header: r.Header, Query: r.URL.Query(), Country: p.Geo.Country(ip),
 		}
 		// 全部影子规则独立评估完成后，才进入原有真实规则动作链。
@@ -838,6 +872,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rateRule = engine.MatchRule(site.rateRules, in)
+		shieldRule = engine.MatchRule(site.shieldRules, in)
 	}
 
 	// 反爬 Bot 防护：内置爬虫 UA 特征库，命中恶意/自动化客户端按站点动作处置。
@@ -885,6 +920,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					logEvent("observed", "bot", "Bot 防护观察："+sig, botRuleID, http.StatusOK)
 				}
 			}
+		}
+	}
+
+	if shieldRule != nil {
+		key := ip + "|" + strconv.FormatInt(site.ID, 10) + "|" + strconv.FormatInt(shieldRule.ID, 10)
+		if !p.Limiter.allowAutoShield(key, site.shieldVersions[shieldRule.ID], time.Now()) {
+			metricBlocked = true
+			metrics.Default.IncRateLimited("rule")
+			p.Store.AddTraffic(site.ID, true, 0)
+			logEvent("blocked", "auto_shield", "接口自动加盾限流："+shieldRule.Name, customRuleIDBase+int(shieldRule.ID), http.StatusTooManyRequests)
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-NiuB-WAF", "blocked")
+			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+			return
 		}
 	}
 
@@ -964,13 +1014,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// 已知长度时按实际长度限制读取，分块上传按策略上限预留。
 			limit = reserve
 		}
-		var err error
 		boundedBody := http.MaxBytesReader(sw.ResponseWriter, r.Body, limit)
-		if largeUpload {
-			body, err = readUploadBody(boundedBody, r.ContentLength)
-		} else {
-			body, err = io.ReadAll(boundedBody)
-		}
+		var err error
+		body, err = readRequestBody(boundedBody, r.ContentLength, largeUpload)
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -1035,7 +1081,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.LogOnly {
-		logEvent("observed", "waf", res.Msg+"（语义复核未确认，放行）", res.RuleID, http.StatusOK)
+		logEvent("observed", "waf", res.Msg+semanticReviewAllowed, res.RuleID, http.StatusOK)
 	}
 
 	if diagnostic := site.apiPolicy.Check(r, body); diagnostic != "" {
@@ -1359,7 +1405,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 				// ReverseProxy clears the header map after forwarding a 1xx.
 				w.Header().Set("Server", publicServerName)
 				if errors.Is(err, errResponseInspectionBlocked) {
-					msg := "响应内容检测：" + responseBlock.Msg
+					msg := AttackDescription("resp", responseBlock.RuleID, responseBlock.Msg)
 					WriteBlock(w, responseBlock.Status, RenderBlockPage(p.Store.GetSetting("block_page"), map[string]string{
 						"REQ_ID": reqID, "REASON": msg, "CLIENT_IP": ip,
 						"DOMAIN": site.Domain, "TIME": nowStr(), "RULE_ID": strconv.Itoa(responseBlock.RuleID),
@@ -1650,7 +1696,8 @@ func (p *Proxy) logAttack(site *cachedSite, ip string, r *http.Request, action, 
 	p.Hub.Broadcast(map[string]any{
 		"type": eventType, "ts": nowStr(), "domain": site.Domain, "ip": ip,
 		"country": geo.Country, "city": geo.City, "method": r.Method, "url": l.URL,
-		"action": action, "msg": msg, "status": status, "lat": lat, "lon": lon, "req_id": reqID,
+		"action": action, "rule_id": ruleID, "msg": msg, "description": AttackDescription(action, ruleID, msg),
+		"status": status, "lat": lat, "lon": lon, "req_id": reqID,
 	})
 }
 
@@ -1658,7 +1705,7 @@ func severityOf(action string) string {
 	switch action {
 	case "waf", "resp":
 		return "CRITICAL"
-	case "cc", "semantic", "reputation", "custom", "dynamic", "bot":
+	case "cc", "auto_shield", "semantic", "reputation", "custom", "dynamic", "bot":
 		return "WARNING"
 	default:
 		return "NOTICE"

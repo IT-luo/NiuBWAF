@@ -12,8 +12,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+// DefaultReportURL is the public collector for installations without an override.
+const DefaultReportURL = "https://stats.niubwaf.com" + ReportPath
+
+// ReleaseReportURLPrefix distinguishes the link-time value from the default URL
+// present in all binaries. It is stripped before the URL is used.
+const ReleaseReportURLPrefix = "niubwaf-official-installstats:"
 
 const (
 	identityName        = ".installstats-id"
@@ -36,19 +44,20 @@ type Reporter struct {
 
 func NewReporter(dir, endpoint, token string) (*Reporter, error) {
 	receipt := receiptName
-	if OfficialReportURL != "" {
-		endpoint, token = OfficialReportURL, ""
-		receipt = officialReceiptName
+	officialURL := OfficialReportURL
+	if officialURL == "" && endpoint == "" && token == "" {
+		officialURL = DefaultReportURL
 	}
-	if endpoint == "" && token == "" {
-		return nil, nil
+	if officialURL != "" {
+		endpoint, token = strings.TrimPrefix(officialURL, ReleaseReportURLPrefix), ""
+		receipt = officialReceiptName
 	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
 		u.Path == "" || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
 		return nil, errors.New("装机统计地址必须为完整 HTTPS 地址，且不含认证信息、查询或片段")
 	}
-	if OfficialReportURL == "" && !validToken(token) {
+	if officialURL == "" && !validToken(token) {
 		return nil, errors.New("装机统计令牌须为 32–512 个无空格的可打印 ASCII 字符")
 	}
 	return &Reporter{dir: dir, endpoint: u.String(), token: token, receipt: receipt, client: http.Client{

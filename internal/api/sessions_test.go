@@ -1,11 +1,139 @@
 package api
 
 import (
+	"bufio"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestRenewalKeepsConsoleEventStreamOpenPastOriginalDeadline(t *testing.T) {
+	a := fullTestAPI(t)
+	setTestAdminPass(a, "TestPassword123")
+	h := a.Handler(http.NotFoundHandler())
+	cookie, _ := loginCookie(t, h, "TestPassword123")
+	csrf := csrfToken(t, h, cookie)
+	deadline := time.Now().Add(time.Second)
+	a.mu.Lock()
+	a.sessions[cookie.Value] = deadline
+	a.mu.Unlock()
+	server := httptest.NewServer(h)
+	defer server.Close()
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(cookie)
+	res, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	scanner := bufio.NewScanner(res.Body)
+	if !scanner.Scan() || !strings.Contains(scanner.Text(), "hello") {
+		t.Fatal("missing stream handshake")
+	}
+	activity := testJSONRequest(http.MethodPost, "/api/session/activity", "")
+	activity.AddCookie(cookie)
+	activity.Header.Set("X-NiuB-CSRF", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, activity)
+	if rec.Code != 200 {
+		t.Fatalf("renewal failed: %d", rec.Code)
+	}
+	time.Sleep(time.Until(deadline) + 25*time.Millisecond)
+	a.Proxy.Hub.Broadcast(map[string]string{"type": "after-renewal"})
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), "after-renewal") {
+			return
+		}
+	}
+	t.Fatalf("renewed stream did not deliver the event: %v", scanner.Err())
+}
+
+func TestConsoleSessionExpiresAfterTenMinutesWithoutActivity(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		name := "local"
+		if shared {
+			name = "shared"
+		}
+		t.Run(name, func(t *testing.T) {
+			var first, second *API
+			if shared {
+				first, second = sharedSessionWorkers(t)
+			} else {
+				first = hardenAPI(t)
+				setTestAdminPass(first, "TestPassword123")
+				second = first
+			}
+			h := first.Handler(http.NotFoundHandler())
+			cookie, _ := loginCookie(t, h, "TestPassword123")
+			if cookie.MaxAge != 600 {
+				t.Errorf("login cookie max age = %d, want 600", cookie.MaxAge)
+			}
+			csrf := csrfToken(t, h, cookie)
+			setExpiry := func(expires time.Time) {
+				if shared {
+					if _, err := first.Store.DB.Exec("UPDATE console_sessions SET expires=?", expires.Unix()); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				first.mu.Lock()
+				first.sessions[cookie.Value] = expires
+				first.mu.Unlock()
+			}
+			request := func(h http.Handler, method, path, csrf string) *httptest.ResponseRecorder {
+				r := testJSONRequest(method, path, "")
+				r.AddCookie(cookie)
+				if csrf != "" {
+					r.Header.Set("X-NiuB-CSRF", csrf)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				return w
+			}
+			remaining := func(rec *httptest.ResponseRecorder) int64 {
+				t.Helper()
+				var body struct {
+					IdleRemainingMS int64 `json:"idle_remaining_ms"`
+				}
+				if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
+					t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+				}
+				return body.IdleRemainingMS
+			}
+			setExpiry(time.Now().Add(2 * time.Minute))
+			if got := remaining(request(h, "GET", "/api/me", "")); got < 115000 || got > 120000 {
+				t.Errorf("a read should not renew the session, remaining %d ms", got)
+			}
+			other := second.Handler(http.NotFoundHandler())
+			if got := request(other, "POST", "/api/session/activity", "").Code; got != http.StatusForbidden {
+				t.Errorf("activity without CSRF gave %d, want 403", got)
+			}
+			renewed := request(other, "POST", "/api/session/activity", csrf)
+			if got := remaining(renewed); got < 598000 || got > 600000 {
+				t.Errorf("activity should renew for ten minutes, remaining %d ms", got)
+			}
+			if got := adminCookie(t, renewed); got.Value != cookie.Value || got.MaxAge != 600 {
+				t.Errorf("unexpected renewed cookie: max age %d", got.MaxAge)
+			}
+			if got := remaining(request(h, "GET", "/api/me", "")); got < 598000 {
+				t.Error("the first worker did not see the renewed expiry")
+			}
+			setExpiry(time.Now().Add(-time.Second))
+			if got := request(other, "POST", "/api/session/activity", csrf).Code; got != 401 {
+				t.Errorf("expired session accepted renewal: %d", got)
+			}
+			if got := request(h, "GET", "/api/me", "").Code; got != 401 {
+				t.Errorf("expired session is still authorized: %d", got)
+			}
+		})
+	}
+}
 
 func TestPurgeExpiredSessions(t *testing.T) {
 	a := hardenAPI(t)

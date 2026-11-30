@@ -66,5 +66,8 @@ func (a *API) historicalRequestDiagnostic(r *http.Request, id string) (proxy.Req
 	if d.Module == "resp" {
 		d.UpstreamAttempted = true
 	}
+	if d.Outcome != "observed" {
+		d.SetAttackDescription(item.Action, item.RuleID, item.Msg)
+	}
 	return d, nil
 }

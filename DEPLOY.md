@@ -1,6 +1,6 @@
 # NiuB WAF（NiuBWAF）部署文档
 
-本指南介绍当前源码的部署方式。预编译包命令以公开版 `v1.3.4` 为例。该版本内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建 Linux AMD64 和 Windows x64 二进制。[发布页](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.3.4)
+本指南介绍当前源码的部署方式。预编译包命令以公开版 `v1.4.0` 为例。该版本内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建 Linux AMD64 和 Windows x64 二进制。[发布页](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.4.0)
 
 本地文件日志、各站点统计及证书删除、吊销和解绑适用于包含这些功能的构建。给现有服务配置 `-log-storage` 前，先用目标二进制的 `-h` 确认参数可用。使用旧版二进制时，沿用该版本的启动参数。
 
@@ -83,10 +83,10 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\niubwaf-offline-ip-data-2026-11
 
 ### 3.1 下载发布包（Linux x86_64）
 
-从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载同一版本的 `niubwaf-<版本>-linux-amd64.tar.gz` 和 `SHA256SUMS`。以下以 `v1.3.4` 为例，在下载目录运行。成功时会报告压缩包 `OK`，并解压得到 `niubwaf`。
+从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载同一版本的 `niubwaf-<版本>-linux-amd64.tar.gz` 和 `SHA256SUMS`。以下以 `v1.4.0` 为例，在下载目录运行。成功时会报告压缩包 `OK`，并解压得到 `niubwaf`。
 
 ```bash
-package=niubwaf-v1.3.4-linux-amd64.tar.gz
+package=niubwaf-v1.4.0-linux-amd64.tar.gz
 checksum=$(awk -v name="$package" '$2 == name {print}' SHA256SUMS)
 test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$package"
 ```
@@ -96,7 +96,7 @@ test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$
 进入仓库，在 Bash 中执行以下命令。Windows PowerShell 可用 `$env:CGO_ENABLED='0'`、`$env:GOOS='linux'` 和 `$env:GOARCH='amd64'` 设置环境变量，再执行其中的 `go build`。
 
 ```bash
-git checkout v1.3.4
+git checkout v1.4.0
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o niubwaf .
 # arm64 目标：GOARCH=arm64
 ```
@@ -115,18 +115,18 @@ git rev-parse HEAD
 
 ### 3.4 Windows x64 原生部署
 
-从发布页下载同一版本的 `niubwaf-v1.3.4-windows-amd64.zip` 和 `SHA256SUMS`，在下载目录的 PowerShell 中执行。管理台默认仅绑定本机 HTTPS `9443`。
+从发布页下载同一版本的 `niubwaf-v1.4.0-windows-amd64.zip` 和 `SHA256SUMS`，在下载目录的 PowerShell 中执行。管理台默认仅绑定本机 HTTPS `9443`。
 
 安装支持日志存储配置的版本时，先选择本地文件或 SQLite，再启动程序。[Windows 日志配置步骤](#windows-配置日志存储)
 
 ```powershell
-$package = 'niubwaf-v1.3.4-windows-amd64.zip'
+$package = 'niubwaf-v1.4.0-windows-amd64.zip'
 $expected = (Select-String -LiteralPath SHA256SUMS -Pattern ('^[0-9a-f]{64}  ' + [regex]::Escape($package) + '$')).Line -split '  '
 if (-not $expected -or (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $expected[0]) {
     throw 'SHA-256 校验失败'
 }
-Expand-Archive -LiteralPath $package -DestinationPath '.\niubwaf-v1.3.4'
-Set-Location '.\niubwaf-v1.3.4'
+Expand-Archive -LiteralPath $package -DestinationPath '.\niubwaf-v1.4.0'
+Set-Location '.\niubwaf-v1.4.0'
 .\niubwaf.exe -proxy ':8080' -tls ':8443' -admin '127.0.0.1:9443' -data 'C:\NiuBWAF\data'
 ```
 
@@ -666,7 +666,17 @@ hey -z 60s -c 32 -disable-redirects -host perf.example.test http://127.0.0.1:808
 
 ### 每次发布前核对
 
-- 从目标提交运行 `go test ./...`、`go vet ./...` 和 `node --test test/*.test.cjs`。构建对应架构的二进制，按 Release 约定打包并生成 `SHA256SUMS`，再从下载后的发布包复验哈希。
+正式的 Linux 和 Windows 发行包使用同一个命令生成。在仓库根目录执行，输出目录须为新目录。
+
+```bash
+go run ./cmd/release -version v1.3.6 -out release-v1.3.6
+```
+
+该命令为两个 amd64 产物写入并验证官方 HTTPS 装机上报地址，再生成原格式压缩包及 `SHA256SUMS`。任何一个产物缺少地址或平台不符都会停止出包。正式发行构建和普通源码构建均默认在服务启动后自动登记，只发送用于去重的摘要。普通源码构建也可通过 `NIUBWAF_INSTALL_STATS_URL` 和 `NIUBWAF_INSTALL_STATS_TOKEN` 配置自定义接收端。
+
+如果本次发布附带离线 IP 数据包，将它复制到输出目录，再在该目录执行 `sha256sum niubwaf-offline-ip-data-<年月>.tar.gz >> SHA256SUMS`，将文件名替换为实际名称。发布前用完整的 `SHA256SUMS` 核对所有附件。
+
+- 从目标提交运行 `go test ./...`、`go vet ./...` 和 `node --test test/*.test.cjs`。使用本节的打包命令生成正式发行包，再从下载后的发布包复验哈希。
 - 在干净环境完成安装、首次登录、首站接入和外部验收，记录测试了哪些架构和部署方式。
 - 使用已有数据完成一次升级、回滚和快照恢复。检查业务访问、站点证书、规则、各站点统计，以及切换日志模式后的历史读取。
 - 发布说明标明支持范围、兼容性变化、恢复步骤，以及实际验证过的性能条件；未完成的场景标明待验证。

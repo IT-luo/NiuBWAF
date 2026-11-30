@@ -17,6 +17,7 @@ const RuleActionRateLimit = "rate_limit"
 type RuleDef struct {
 	ID          int64
 	SiteID      int64
+	SiteDomain  string // Used by portable configuration before site IDs are assigned.
 	Name        string
 	Priority    int
 	Logic       string
@@ -36,6 +37,8 @@ type RuleCondition struct {
 
 type compiledCond struct {
 	field, op, value, name string
+	caseSensitive          bool
+	escapedPath            bool
 	re                     *regexp.Regexp
 	nets                   []*net.IPNet
 	set                    map[string]bool
@@ -53,6 +56,7 @@ type CompiledRule struct {
 	Shadow      bool
 	Rate        int
 	Burst       int
+	AutoShield  *AutoShieldPolicy
 	Conditions  []compiledCond
 }
 
@@ -62,6 +66,7 @@ type RuleInput struct {
 	ClientIP      string
 	Method        string
 	Path          string
+	EscapedPath   string
 	URL           string
 	Header        http.Header
 	Query         url.Values
@@ -76,7 +81,8 @@ const maxCondValueScan = 16384
 // CompileRule 解析并预编译规则；条件非法（正则/CIDR/字段/操作符）时返回错误，供 API 拒绝保存
 func CompileRule(d RuleDef) (CompiledRule, error) {
 	cr := CompiledRule{ID: d.ID, SiteID: d.SiteID, Name: d.Name, Priority: d.Priority, Action: d.Action, ActionParam: d.ActionParam, Shadow: d.Shadow}
-	if d.Action == RuleActionRateLimit {
+	autoShield := d.Action == RuleActionRateLimit && strings.HasPrefix(strings.TrimSpace(d.ActionParam), "{")
+	if d.Action == RuleActionRateLimit && !autoShield {
 		rate, burst, err := parseRateLimit(d.ActionParam)
 		if err != nil {
 			return cr, err
@@ -102,7 +108,16 @@ func CompileRule(d RuleDef) (CompiledRule, error) {
 		if err != nil {
 			return cr, err
 		}
+		cc.caseSensitive = autoShield && cc.field == "method"
+		cc.escapedPath = autoShield && cc.field == "path"
 		cr.Conditions = append(cr.Conditions, cc)
+	}
+	if autoShield {
+		policy, err := compileAutoShield(d, &cr)
+		if err != nil {
+			return cr, err
+		}
+		cr.AutoShield = policy
 	}
 	return cr, nil
 }
@@ -206,10 +221,16 @@ func (c *compiledCond) match(in *RuleInput) bool {
 		val = in.ClientIP
 	case "path":
 		val = in.Path
+		if c.escapedPath {
+			val = in.EscapedPath
+		}
 	case "url":
 		val = in.URL
 	case "method":
-		val = strings.ToUpper(in.Method)
+		val = in.Method
+		if !c.caseSensitive {
+			val = strings.ToUpper(val)
+		}
 	case "country":
 		val = strings.ToUpper(in.Country)
 	case "header":

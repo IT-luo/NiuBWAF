@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"niubwaf/internal/store"
 )
@@ -19,9 +20,10 @@ const (
 )
 
 type consoleIdentity struct {
-	Username   string `json:"username"`
-	Role       string `json:"role"`
-	MustChange bool   `json:"must_change"`
+	Username   string    `json:"username"`
+	Role       string    `json:"role"`
+	MustChange bool      `json:"must_change"`
+	Expires    time.Time `json:"-"`
 }
 
 type consoleContextKey struct{}
@@ -65,6 +67,9 @@ func permitConsoleRequest(role, method, path string) bool {
 	}
 	if role != roleOperator && role != roleViewer {
 		return false
+	}
+	if method == http.MethodPost && path == "/api/session/activity" {
+		return true
 	}
 	if method == http.MethodGet {
 		switch path {

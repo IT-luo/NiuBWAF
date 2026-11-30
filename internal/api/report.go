@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"niubwaf/internal/proxy"
 	"niubwaf/internal/store"
 )
 
@@ -62,7 +63,12 @@ th{background:#eef3fb}
 		b.WriteString(`</table>`)
 	}
 	kvTable("三、攻击源 IP Top10", topIPs)
-	kvTable("四、攻击类型 Top10", topRules)
+	b.WriteString(`<h2>四、攻击类型 Top10</h2><table><tr><th>#</th><th>说明</th><th>次数</th></tr>`)
+	for i, item := range topRules {
+		description := proxy.AttackRuleTitle(item.Key)
+		fmt.Fprintf(&b, `<tr><td>%d</td><td>%s</td><td>%d</td></tr>`, i+1, reportAttackDescription(description, item.Key), item.Count)
+	}
+	b.WriteString(`</table>`)
 	kvTable("五、受攻击站点 Top10", topDomains)
 	kvTable("六、攻击来源国家/地区 Top10", topCountries)
 
@@ -70,7 +76,8 @@ th{background:#eef3fb}
 	b.WriteString(`<table><tr><th>时间</th><th>站点</th><th>IP</th><th>动作</th><th>描述</th><th>状态码</th></tr>`)
 	for _, l := range logs {
 		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>`,
-			html.EscapeString(l.Ts), html.EscapeString(l.Domain), html.EscapeString(l.ClientIP), html.EscapeString(l.Action), html.EscapeString(l.Msg), l.Status)
+			html.EscapeString(l.Ts), html.EscapeString(l.Domain), html.EscapeString(l.ClientIP), html.EscapeString(l.Action),
+			reportAttackDescription(proxy.AttackDescription(l.Action, l.RuleID, l.Msg), l.Msg), l.Status)
 	}
 	b.WriteString(`</table>`)
 	b.WriteString(`<p class="meta" style="margin-top:40px">—— 报告结束 · NiuB WAF ——</p></body></html>`)
@@ -79,4 +86,11 @@ th{background:#eef3fb}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	w.Header().Set("Content-Disposition", "attachment; filename=niubwaf-report.html")
 	w.Write([]byte(b.String()))
+}
+
+func reportAttackDescription(description, original string) string {
+	if original == "" || original == description {
+		return html.EscapeString(description)
+	}
+	return "<details><summary>" + html.EscapeString(description) + "</summary>" + html.EscapeString(original) + "</details>"
 }

@@ -1,0 +1,172 @@
+// Command release builds the official Windows and Linux archives from the repository root.
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"debug/buildinfo"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+
+	"niubwaf/internal/installstats"
+)
+
+const officialReportURL = installstats.DefaultReportURL
+const officialReportLinkValue = installstats.ReleaseReportURLPrefix + officialReportURL
+
+var releaseVersion = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$`)
+
+func main() {
+	version := flag.String("version", "", "version to embed in both official builds")
+	out := flag.String("out", "", "new directory for both archives and SHA256SUMS")
+	flag.Parse()
+	if err := packageRelease(*version, *out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func packageRelease(version, output string) error {
+	if !releaseVersion.MatchString(version) || output == "" {
+		return errors.New("请指定有效的 -version 和用于存放发行包的新目录 -out")
+	}
+	output = filepath.Clean(output)
+	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+		return err
+	}
+	lock := output + ".lock"
+	if err := os.Mkdir(lock, 0700); err != nil {
+		return fmt.Errorf("无法锁定发行目录 %s: %w", output, err)
+	}
+	defer os.Remove(lock)
+	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("发行目录已存在：%s", output)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(output), ".niubwaf-release-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage)
+
+	flags := "-s -w -X main.version=" + version +
+		" -X niubwaf/internal/installstats.OfficialReportURL=" + officialReportLinkValue
+	targets := []struct {
+		os, executable, extension string
+	}{
+		{"linux", "niubwaf", ".tar.gz"},
+		{"windows", "niubwaf.exe", ".zip"},
+	}
+	var sums bytes.Buffer
+	for _, target := range targets {
+		binary := filepath.Join(stage, target.executable)
+		defer os.Remove(binary)
+		build := exec.Command("go", "build", "-trimpath", "-ldflags", flags, "-o", binary, ".")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+target.os, "GOARCH=amd64", "GOAMD64=v1")
+		build.Stdout, build.Stderr = os.Stdout, os.Stderr
+		if err := build.Run(); err != nil {
+			return fmt.Errorf("%s/amd64 构建失败: %w", target.os, err)
+		}
+		if err := verifyTarget(binary, target.os); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(binary)
+		if err != nil {
+			return err
+		}
+		if err := verifyReportURL(binary, data); err != nil {
+			return err
+		}
+		name := "niubwaf-" + version + "-" + target.os + "-amd64" + target.extension
+		archive := filepath.Join(stage, name)
+		defer os.Remove(archive)
+		if err := writeArchive(archive, target.executable, data, target.os == "windows"); err != nil {
+			return err
+		}
+		if err := os.Remove(binary); err != nil {
+			return err
+		}
+		packed, err := os.ReadFile(archive)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(packed), name)
+		fmt.Printf("%s 已验证装机上报地址\n", name)
+	}
+	checksums := filepath.Join(stage, "SHA256SUMS")
+	defer os.Remove(checksums)
+	if err := os.WriteFile(checksums, sums.Bytes(), 0644); err != nil {
+		return err
+	}
+	if err := os.Chmod(stage, 0755); err != nil {
+		return err
+	}
+	return os.Rename(stage, output)
+}
+
+func verifyTarget(path, osName string) error {
+	info, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("读取构建信息 %s: %w", path, err)
+	}
+	var goos, goarch, goamd64 string
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "GOOS":
+			goos = setting.Value
+		case "GOARCH":
+			goarch = setting.Value
+		case "GOAMD64":
+			goamd64 = setting.Value
+		}
+	}
+	if goos != osName || goarch != "amd64" || goamd64 != "v1" {
+		return fmt.Errorf("发行产物 %s 平台不符：%s/%s %s", path, goos, goarch, goamd64)
+	}
+	return nil
+}
+
+func verifyReportURL(path string, binary []byte) error {
+	if !bytes.Contains(binary, []byte(officialReportLinkValue+"\x00")) {
+		return fmt.Errorf("发行产物 %s 缺少链接时写入的官方装机上报地址", path)
+	}
+	return nil
+}
+
+func writeArchive(path, executable string, payload []byte, windows bool) (err error) {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+
+	if windows {
+		archive := zip.NewWriter(file)
+		defer func() { err = errors.Join(err, archive.Close()) }()
+		entry, err := archive.Create(executable)
+		if err != nil {
+			return err
+		}
+		_, err = entry.Write(payload)
+		return err
+	}
+	compressed := gzip.NewWriter(file)
+	defer func() { err = errors.Join(err, compressed.Close()) }()
+	archive := tar.NewWriter(compressed)
+	defer func() { err = errors.Join(err, archive.Close()) }()
+	if err := archive.WriteHeader(&tar.Header{Name: executable, Mode: 0755, Size: int64(len(payload))}); err != nil {
+		return err
+	}
+	_, err = archive.Write(payload)
+	return err
+}

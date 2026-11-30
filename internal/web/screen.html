@@ -4,10 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NiuB WAF 实时安全大屏</title>
-<link rel="stylesheet" href="style.css">
+<script src="theme.js?v=2"></script>
+<link rel="stylesheet" href="style.css?v=theme">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 <style>
-.wallboard{background:radial-gradient(ellipse at 85% 0%,#e0f5ee 0%,transparent 55%),var(--bg)}
+.wallboard{--wall-glow:#e0f5ee;--map-center:#f8fcff;--map-edge:#eaf4fa;--map-source-dot:#bc771e;--map-target-dot:#16899e;--map-path:#d14c6b;
+  background:radial-gradient(ellipse at 85% 0%,var(--wall-glow) 0%,transparent 55%),var(--bg)}
+[data-theme="dark"] .wallboard{--wall-glow:#122d3c;--map-center:#162e49;--map-edge:#101e32;--map-source-dot:#f5b665;--map-target-dot:#62e2dc;--map-path:#ff87ac}
 .wall-header,.wallboard .wrap,.wall-footer{width:min(100%,1760px);margin:auto;padding-inline:28px}
 .wall-header{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-block:19px}
 .wall-header .title{display:flex;align-items:center;gap:12px;font-size:clamp(19px,2.5vw,25px);font-weight:800;line-height:1.2}
@@ -54,18 +57,19 @@
 .ev .ip{color:var(--amber);font-family:var(--mono)}
 .ev .unlocated{color:var(--faint)}
 .ev .m{color:var(--dim);display:block;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev summary.m{display:list-item;list-style-position:inside}
 .ev .tag{margin:3px 5px;padding:1px 6px}
 .feed-connection{color:var(--faint);font-size:11px;margin:0 0 8px}
-#map-box{position:relative;height:clamp(270px,34vw,425px);margin-bottom:14px;border-radius:14px;overflow:hidden;background:radial-gradient(ellipse at center,#f8fcff,#eaf4fa)}
+#map-box{position:relative;height:clamp(270px,34vw,425px);margin-bottom:14px;border-radius:14px;overflow:hidden;background:radial-gradient(ellipse at center,var(--map-center),var(--map-edge))}
 #c-vector,#c-map{position:absolute;inset:0;width:100%;height:100%}
 #c-map{pointer-events:none}
-.map-legend{position:absolute;left:9px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px 9px;max-width:calc(100% - 18px);padding:4px 7px;border-radius:7px;background:#fff;color:var(--dim);font-size:11px;pointer-events:none}
+.map-legend{position:absolute;left:9px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px 9px;max-width:calc(100% - 18px);padding:4px 7px;border-radius:7px;background:var(--panel);color:var(--dim);font-size:11px;pointer-events:none}
 .map-legend span{display:flex;align-items:center;gap:4px}
 .map-legend span[hidden]{display:none}
 .map-legend i{display:inline-block;width:6px;height:6px;border-radius:50%}
-.map-legend .source{background:#bc771e}
-.map-legend .target{background:#16899e}
-.map-legend .path{width:13px;height:2px;border-radius:2px;background:linear-gradient(90deg,#bc771e,#d14c6b)}
+.map-legend .source{background:var(--map-source-dot)}
+.map-legend .target{background:var(--map-target-dot)}
+.map-legend .path{width:13px;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--map-source-dot),var(--map-path))}
 .map-source{position:absolute;right:9px;top:8px;color:var(--faint);font-size:9px;pointer-events:none}
 .map-flight{position:absolute;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:2px 7px;width:max-content;max-width:min(220px,calc(100% - 16px));padding:4px 7px;border:1px solid var(--border);border-radius:7px;background:var(--panel);box-shadow:var(--shadow);color:var(--text);font-size:12px;line-height:1.35;pointer-events:none;overflow-wrap:anywhere}
 .map-flight[hidden]{display:none}
@@ -73,7 +77,7 @@
 .map-flight-ip{font-family:var(--mono)}
 .map-note{margin-top:-6px;color:var(--faint);font-size:11px}
 .china-map-dialog{width:min(820px,calc(100% - 24px));max-height:calc(100% - 24px);margin:auto;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:var(--shadow-raised)}
-.china-map-dialog::backdrop{background:rgba(23,42,70,.38)}
+.china-map-dialog::backdrop{background:var(--overlay)}
 .china-map-dialog h2{margin:0;font-size:17px}
 .china-map-dialog figure{margin:0}
 .china-map-dialog img{display:block;width:100%;height:auto;max-height:calc(100dvh - 168px);object-fit:contain;background:#fff}
@@ -104,7 +108,13 @@
     <span class="logo-mark" aria-hidden="true"><img src="brand-icon.svg" alt=""></span>
     <span>NiuB WAF 实时安全大屏</span>
   </h1>
-  <div class="wall-actions"><time id="clock"></time><a class="btn ghost sm" href="./">返回控制台</a></div>
+  <div class="wall-actions">
+    <time id="clock"></time>
+    <label class="theme-control">主题
+      <select data-theme-picker><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select>
+    </label>
+    <a class="btn ghost sm" href="./">返回控制台</a>
+  </div>
 </header>
 <div class="wrap">
   <div class="big-stats">
@@ -141,9 +151,9 @@
         <div class="map-legend"><span><i class="source"></i>攻击来源</span><span><i class="target"></i><span id="map-target-legend">WAF 示意落点</span></span><span><i class="path"></i>攻击轨迹</span></div>
         <div class="map-source">Natural Earth · 110m</div>
       </div>
-      <p class="map-note">来源按 IP 归属地估算。 <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>。<span id="map-unlocated"></span> <span id="map-target-status"></span> <span id="map-assets-status" role="status">正在加载地图…</span></p>
+      <p class="map-note">来源按 IP 归属地估算。 <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>。<span id="map-unlocated"></span> <span id="map-target-status"></span> <span id="map-assets-status" role="status">正在加载地图…</span> <span id="map-history-status" role="status"></span></p>
     </div>
-    <div class="panel wall-events"><h3><span class="live-dot"></span>实时攻击事件</h3><p id="feed-connection" class="feed-connection" role="status" hidden></p><div id="feed"><p class="empty">正在加载攻击事件…</p></div></div>
+    <div class="panel wall-events"><h3><span class="live-dot"></span>实时攻击事件</h3><p id="feed-connection" class="feed-connection" role="status" hidden></p><div id="feed"><p class="empty">等待实时攻击事件…</p></div></div>
   </div>
   <section class="panel wall-sites" id="wall-sites" aria-labelledby="wall-sites-title">
     <div class="wall-site-heading"><h3 id="wall-sites-title">各站点统计</h3><small>按今日请求量排序 · 每 10 秒更新</small></div>
@@ -171,14 +181,29 @@
     </figcaption>
   </figure>
 </dialog>
-<script src="screen-events.js?v=routes"></script>
+<script src="screen-events.js?v=live-feed"></script>
 <script>
 const $ = s => document.querySelector(s);
 $('#open-china-map').addEventListener('click', () => $('#china-map-dialog').showModal());
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const axis = {axisLine:{lineStyle:{color:'#d7e3f0'}},axisTick:{show:false},axisLabel:{color:'#5d718d',fontSize:11},splitLine:{lineStyle:{color:'#e8eff7'}}};
-const tip = {backgroundColor:'#fff',borderColor:'rgba(148,163,184,.2)',textStyle:{color:'#172a46',fontSize:12},extraCssText:'box-shadow:0 8px 24px rgba(40,70,110,.14);border-radius:10px;'};
-const emptyTitle = data => ({show: !data.length,text:'暂无数据',left:'center',top:'center',textStyle:{color:'#5d718d',fontSize:13,fontWeight:400}});
+const mapPalettes = {
+  light:{land:'#c9e1f1',border:'#93b6cf',china:'#add6e6',chinaBorder:'#78a8c0',hover:'#9ccbe0',hoverBorder:'#528eac',
+    source:'#cb791f',sourceDim:'#b66b1a8c',target:'#16899e',halo:'#16899e2e',live:'#c53063',replay:['#365bd6','#8144bb','#ad3f7f','#087c88']},
+  dark:{land:'#294967',border:'#517491',china:'#356985',chinaBorder:'#75a9c2',hover:'#427693',hoverBorder:'#82b8d3',
+    source:'#f5b665',sourceDim:'#f5b665a6',target:'#62e2dc',halo:'#62e2dc40',live:'#ff87ac',replay:['#83acff','#bb9dff','#ee9fde','#5ee0d6']},
+};
+const activeMapPalette = () => mapPalettes[document.documentElement?.dataset.theme === 'dark' ? 'dark' : 'light'];
+let mapPalette = activeMapPalette();
+const axis = color => ({axisLine:{lineStyle:{color:color('--chart-axis')}},axisTick:{show:false},
+  axisLabel:{color:color('--faint'),fontSize:11},splitLine:{lineStyle:{color:color('--chart-grid')}}});
+const tip = color => ({backgroundColor:color('--panel'),borderColor:color('--border-strong'),
+  textStyle:{color:color('--text'),fontSize:12},extraCssText:'border-radius:10px;'});
+const emptyTitle = (data, color) => ({show:!data.length,text:'暂无数据',left:'center',top:'center',
+  textStyle:{color:color('--faint'),fontSize:13,fontWeight:400}});
+function chartColorReader() {
+  const style = getComputedStyle(document.documentElement);
+  return property => style.getPropertyValue(property).trim();
+}
 let ipsC, geoC, mapC;
 let latestIPs, latestCountries;
 
@@ -208,19 +233,25 @@ function initMap(){
   }
   echarts.registerMap('niubwaf-world',worldGeo);
   mapC=echarts.init($('#c-vector'),null,{renderer:'canvas'});
+  renderBaseMap();
+  buildMap();
+  $('#map-assets-status').textContent = '';
+}
+function renderBaseMap(){
+  if (!mapC) return;
+  const color = chartColorReader();
+  const palette = mapPalette;
   mapC.setOption({
-    backgroundColor:'transparent',animation:false,tooltip:tip,
+    backgroundColor:'transparent',animation:false,tooltip:tip(color),
     geo:{
       map:'niubwaf-world',roam:false,silent:false,
       layoutCenter:['50%','49%'],layoutSize:mapLayoutSize(),aspectScale:1,
-      itemStyle:{areaColor:'#c9e1f1',borderColor:'#93b6cf',borderWidth:.55,shadowColor:'rgba(46,109,149,.08)',shadowBlur:9},
-      regions:[{name:'中国',itemStyle:{areaColor:'#add6e6',borderColor:'#78a8c0'}}],
-      emphasis:{label:{show:false},itemStyle:{areaColor:'#9ccbe0',borderColor:'#528eac',borderWidth:.8,shadowColor:'rgba(22,137,158,.14)',shadowBlur:12}},
+      itemStyle:{areaColor:palette.land,borderColor:palette.border,borderWidth:.55,shadowColor:'rgba(46,109,149,.08)',shadowBlur:9},
+      regions:[{name:'中国',itemStyle:{areaColor:palette.china,borderColor:palette.chinaBorder}}],
+      emphasis:{label:{show:false},itemStyle:{areaColor:palette.hover,borderColor:palette.hoverBorder,borderWidth:.8,shadowColor:'rgba(22,137,158,.14)',shadowBlur:12}},
       select:{disabled:true},tooltip:{show:true,formatter:p=>esc(p.name)}
     }
   });
-  buildMap();
-  $('#map-assets-status').textContent = '';
 }
 function mapLayoutSize(){
   return Math.min(mapCv.clientWidth - 16, mapCv.clientHeight * 2);
@@ -241,7 +272,6 @@ const flightTime = 680;
 const arrivalTime = 650;
 const launchGap = 240;
 const maxFlights = 4;
-const replayColors = ['#365bd6', '#8144bb', '#ad3f7f', '#087c88'];
 let flights = [], evCount = 0, mapDirty = true, feedDirty = true;
 let aggregateSources = [], mapPoints = [], feedRows = new Map();
 
@@ -252,11 +282,13 @@ function updateMapPoints() {
     places.set(point.lon.toFixed(3) + ',' + point.lat.toFixed(3), point);
   }
   mapPoints = [...places.values()];
+  const unlocated = timeline.recent.filter(event => !event.located).length;
+  $('#map-unlocated').textContent = unlocated ? '近期 ' + unlocated + ' 条日志未定位。' : '';
   mapDirty = true;
 }
 
 function highlightFeed(revealKey) {
-  const activeKeys = new Set(flights.filter(flight => flight.launched).map(({event}) => event.key));
+  const activeKeys = new Set(flights.filter(flight => flight.launched && flight.mode === 'live').map(({event}) => event.key));
   for (const [key, row] of feedRows) row.classList.toggle('is-active', activeKeys.has(key));
   const active = feedRows.get(revealKey);
   if (!active) return;
@@ -320,14 +352,14 @@ function dot(x, y, radius, color) {
 
 function drawFlight({ mode, lane, started }, now, sx, sy, dx, dy) {
   const elapsed = now - started;
-  const color = mode === 'live' ? '#c53063' : replayColors[lane];
+  const color = mode === 'live' ? mapPalette.live : mapPalette.replay[lane];
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
     const progress = reduceMotion.matches ? .5 : Math.min(1, elapsed / (flightTime + arrivalTime));
     mapCtx.save();
     mapCtx.globalAlpha = 1 - progress;
     dot(sx, sy, 6 + progress * 18, color);
     mapCtx.restore();
-    dot(sx, sy, 4.5, '#cb791f');
+    dot(sx, sy, 4.5, mapPalette.source);
     return;
   }
   const progress = reduceMotion.matches ? 1 : Math.min(1, elapsed / flightTime);
@@ -339,7 +371,7 @@ function drawFlight({ mode, lane, started }, now, sx, sy, dx, dy) {
   const px = partialX + (cx + (dx - cx) * progress - partialX) * progress;
   const py = partialY + (cy + (dy - cy) * progress - partialY) * progress;
   const gradient = mapCtx.createLinearGradient(sx, sy, dx, dy);
-  gradient.addColorStop(0, '#cb791f');
+  gradient.addColorStop(0, mapPalette.source);
   gradient.addColorStop(.4, color);
   gradient.addColorStop(1, color);
   mapCtx.save();
@@ -350,7 +382,7 @@ function drawFlight({ mode, lane, started }, now, sx, sy, dx, dy) {
   mapCtx.strokeStyle = gradient;
   mapCtx.lineWidth = mode === 'live' ? 2.8 : 2;
   mapCtx.stroke();
-  dot(sx, sy, 4.5, '#cb791f');
+  dot(sx, sy, 4.5, mapPalette.source);
   dot(px, py, 4, color);
   mapCtx.restore();
   if (progress === 1) {
@@ -370,12 +402,12 @@ function drawMap(now) {
   mapCtx.clearRect(0, 0, boxW, boxH);
   for (const point of mapPoints) {
     const projected = project(point.lon, point.lat);
-    if (projected?.every(Number.isFinite)) dot(...projected, 2.7, 'rgba(182,107,26,.55)');
+    if (projected?.every(Number.isFinite)) dot(...projected, 2.7, mapPalette.sourceDim);
   }
   const home = project(...(screenTarget ?? fallbackTarget));
   if (home?.every(Number.isFinite)) {
-    dot(...home, 9, 'rgba(22,137,158,.18)');
-    dot(...home, 5, '#16899e');
+    dot(...home, 9, mapPalette.halo);
+    dot(...home, 5, mapPalette.target);
   }
   const occupied = [];
   for (const flight of flights) {
@@ -395,19 +427,20 @@ function frame(now) {
     const liveWaiting = timeline.hasLive(now);
     const previousCount = flights.length;
     flights = flights.filter(flight => {
-      if (now - flight.started < flightTime + arrivalTime && feedRows.has(flight.event.key) &&
+      if (now - flight.started < flightTime + arrivalTime &&
         (flight.mode === 'live' || !liveWaiting)) return true;
       flight.card.remove();
       return false;
     });
-    const cues = timeline.take(now, maxFlights - flights.length);
+    const cues = timeline.take(now, maxFlights - flights.length, flights.map(flight => flight.event.source));
     const removed = flights.length !== previousCount;
     for (const cue of cues) scheduleFlight(cue, now);
     const launched = flights.filter(flight => !flight.launched && now >= flight.started);
     for (const flight of launched) flight.launched = true;
     if (removed || launched.length) {
       mapDirty = true;
-      highlightFeed(launched.at(-1)?.event.key);
+      const last = launched.at(-1);
+      highlightFeed(last?.mode === 'live' ? last.event.key : undefined);
     }
     if (mapDirty || (flights.length && !reduceMotion.matches)) drawMap(now);
   }
@@ -477,48 +510,62 @@ function renderSiteStats(sites) {
 function renderIPs() {
   const ips = latestIPs;
   if (!ipsC || !ips) return;
+  const color = chartColorReader();
+  const axisStyle = axis(color);
   ipsC.setOption({
-    title:emptyTitle(ips),
-    tooltip:tip, grid:{left:10,right:30,top:10,bottom:10,containLabel:true},
-    xAxis:{type:'value',...axis,show:!!ips.length},
-    yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axis,show:!!ips.length},
-    series:[{type:'bar',data:ips.map(k=>k.count),barMaxWidth:14,itemStyle:{borderRadius:[0,6,6,0],color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:'#bc771e40'},{offset:1,color:'#bc771e'}])}}]
+    title:emptyTitle(ips,color),
+    tooltip:tip(color), grid:{left:10,right:30,top:10,bottom:10,containLabel:true},
+    xAxis:{type:'value',...axisStyle,show:!!ips.length},
+    yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axisStyle,show:!!ips.length},
+    series:[{type:'bar',data:ips.map(k=>k.count),barMaxWidth:14,itemStyle:{borderRadius:[0,6,6,0],color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:mapPalette.source+'40'},{offset:1,color:mapPalette.source}])}}]
   });
 }
 function renderCountries() {
   const geo = latestCountries;
   if (!geoC || !geo) return;
+  const color = chartColorReader();
   geoC.setOption({
-    title:emptyTitle(geo),
-    tooltip:{trigger:'item',...tip},
+    title:emptyTitle(geo,color),
+    tooltip:{trigger:'item',...tip(color)},
     color:['#3b71df','#5364da','#805cca','#bc771e','#d14c6b','#168a70','#16899e','#bb5a9b'],
     series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.key,value:k.count})),
-      label:{color:'#5d718d',fontSize:11},itemStyle:{borderColor:'#fff',borderWidth:2,borderRadius:5}}]
+      label:{color:color('--faint'),fontSize:11},itemStyle:{borderColor:color('--panel'),borderWidth:2,borderRadius:5}}]
   });
 }
+window.addEventListener('niub-theme-change', () => {
+  mapPalette = activeMapPalette();
+  renderBaseMap();
+  renderIPs();
+  renderCountries();
+  mapDirty = true;
+});
 refresh();
 setInterval(refresh, 10000);
 j('/api/qps').then(d => { if (historyStatus === 401 || historyStatus === 403) return; $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
 
-const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
+const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',auto_shield:'<span class="tag orange">自动加盾</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
 
 function renderFeed() {
   const feed = $('#feed');
-  const unlocated = timeline.recent.filter(event => !event.located).length;
-  $('#map-unlocated').textContent = unlocated ? '近期 ' + unlocated + ' 条日志未定位。' : '';
-  feed.innerHTML = timeline.recent.map(event => {
+  const openEvents = new Set([...feed.querySelectorAll('details[open]')].map(detail => detail.closest('.ev').dataset.event));
+  feed.innerHTML = timeline.liveRecent.map(event => {
     const place = event.city || event.country;
     const location = place ? ' · ' + esc(place) : '';
     const unknown = event.located ? '' : '<span class="unlocated"> · 未定位</span>';
+    const summary = event.description || event.msg || '—';
+    const original = event.msg && event.msg !== summary ? event.msg : '';
+    const ruleID = event.rule_id > 0 ? event.rule_id : '';
+    const reason = esc(event.method) + ' ' + esc(event.url) + ' · ' + esc(summary);
+    const details = original || ruleID
+      ? '<details class="attack-description"' + (openEvents.has(event.key) ? ' open' : '') +
+        '><summary class="m">' + reason + '</summary>' +
+        (ruleID ? '<div class="hint">规则编号 ' + esc(ruleID) + '</div>' : '') +
+        (original ? '<div class="hint">原始说明 ' + esc(original) + '</div>' : '') + '</details>'
+      : '<span class="m">' + reason + '</span>';
     return '<div class="ev" data-event="' + esc(event.key) + '"><span class="t">' + esc(event.ts) + '</span>' +
       tag(event.action) + '<span class="ip">' + esc(event.ip) + '</span>' + location + unknown +
-      ' → ' + esc(event.domain) + '<span class="m">' + esc(event.method) + ' ' + esc(event.url) +
-      ' · ' + esc(event.msg) + '</span></div>';
-  }).join('');
-  if (!timeline.recent.length) {
-    if (historyStatus === 200) feed.innerHTML = '<p class="empty">暂无攻击事件</p>';
-    if (!historyStatus) feed.innerHTML = '<p class="empty">正在加载攻击事件…</p>';
-  }
+      ' → ' + esc(event.domain) + details + '</div>';
+  }).join('') || '<p class="empty">等待实时攻击事件…</p>';
   feedRows = new Map([...feed.querySelectorAll('.ev')].map(row => [row.dataset.event, row]));
   highlightFeed();
   feedDirty = false;
@@ -557,14 +604,8 @@ function showFeedStatus() {
     message = '登录已失效，请通过管理控制台重新登录。';
   } else if (historyStatus === 403) {
     message = '当前登录无法查看攻击日志，请检查管理控制台。';
-  } else if (historyStatus && historyStatus !== 200) {
-    message = streamInterrupted
-      ? '实时连接暂不可用，攻击日志补载失败，正在重试。'
-      : '攻击日志补载失败，正在重试。';
   } else if (streamInterrupted) {
-    message = historyStatus === 200
-      ? '实时连接暂不可用，当前显示攻击日志。'
-      : '实时连接暂不可用，正在尝试补载攻击日志。';
+    message = '实时连接暂不可用，正在重连。';
   }
   if (feedConnection.textContent === message) return;
   feedConnection.textContent = message;
@@ -578,7 +619,8 @@ async function refreshHistory() {
     const result = await j('/api/logs?screen=1', { cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(8000) });
     timeline.mergeHistory(result.list);
     updateMapPoints();
-    feedDirty = true;
+    if (historyStatus === 401 || historyStatus === 403) $('#m-events').textContent = evCount;
+    $('#map-history-status').textContent = '';
     historyStatus = 200;
     // EventSource does not retry a connection closed by an HTTP error.
     if (es.readyState === EventSource.CLOSED) connectFeed();
@@ -586,8 +628,9 @@ async function refreshHistory() {
     const status = e.status || 503;
     if ((status === 401 || status === 403) && historyStatus !== 401 && historyStatus !== 403) clearWallboardData();
     historyStatus = status;
-    feedDirty = true;
-    if (historyStatus !== 401 && historyStatus !== 403) console.warn('攻击日志补载失败', e);
+    const unavailable = status !== 401 && status !== 403;
+    $('#map-history-status').textContent = unavailable ? '地图回放日志暂不可用，正在重试。' : '';
+    if (unavailable) console.warn('地图回放日志加载失败', e);
   } finally {
     historyLoading = false;
     showFeedStatus();
