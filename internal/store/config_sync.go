@@ -781,7 +781,7 @@ func normalizeConfigRule(v ConfigRule) (ConfigRule, error) {
 		return v, configInvalid("规则 %s 的 conditions 无效或含未知字段", v.Name)
 	}
 	v.Conditions = conds
-	if _, err := engine.CompileRule(engine.RuleDef{Name: v.Name, Priority: v.Priority, Logic: v.Logic, Conditions: v.Conditions, Action: v.Action, ActionParam: v.ActionParam, Shadow: v.Shadow}); err != nil {
+	if _, err := engine.CompileRule(engine.RuleDef{SiteDomain: v.SiteDomain, Name: v.Name, Priority: v.Priority, Logic: v.Logic, Conditions: v.Conditions, Action: v.Action, ActionParam: v.ActionParam, Shadow: v.Shadow}); err != nil {
 		return v, configInvalid("规则 %s 未通过编译校验: %v", v.Name, err)
 	}
 	return v, nil

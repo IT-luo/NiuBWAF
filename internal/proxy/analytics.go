@@ -454,7 +454,7 @@ func moduleOf(action string) string {
 		return "IP 黑名单"
 	case "reputation":
 		return "信誉封禁"
-	case "cc":
+	case "cc", "auto_shield":
 		return "CC 限流"
 	case "bot":
 		return "Bot 防护"
@@ -476,6 +476,8 @@ func categoryOf(action string, ruleID int, msg string) string {
 		return "Bot 爬虫"
 	case "cc":
 		return "CC 攻击"
+	case "auto_shield":
+		return "接口自动加盾"
 	case "blacklist", "reputation", "geo":
 		return "访问控制"
 	case "dynamic":

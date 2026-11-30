@@ -204,11 +204,20 @@ func TestConcurrentReportersSharePersistentIdentity(t *testing.T) {
 	}
 }
 
-func TestReporterRequiresOptInAndRejectsInsecureURL(t *testing.T) {
+func TestReporterUsesOfficialDefaultWithoutRuntimeConfiguration(t *testing.T) {
 	dir := t.TempDir()
-	if reporter, err := NewReporter(dir, "", ""); reporter != nil || err != nil {
-		t.Fatalf("empty config enabled reporting: %v", err)
+	reporter, err := NewReporter(dir, "", "")
+	if err != nil || reporter == nil || reporter.endpoint != DefaultReportURL ||
+		reporter.receipt != officialReceiptName || reporter.token != "" {
+		t.Fatalf("default official reporter was not configured: %v", err)
 	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("creating a reporter must not write state before service startup: %v", err)
+	}
+}
+
+func TestReporterRejectsInsecureCustomSettings(t *testing.T) {
+	dir := t.TempDir()
 	for _, endpoint := range []string{"http://example.test" + ReportPath, "https://example.test" + ReportPath + "?x=1"} {
 		if _, err := NewReporter(dir, endpoint, testToken); err == nil {
 			t.Fatalf("accepted endpoint %s", endpoint)
@@ -217,8 +226,11 @@ func TestReporterRequiresOptInAndRejectsInsecureURL(t *testing.T) {
 	if _, err := NewReporter(dir, "https://example.test"+ReportPath, strings.Repeat("s", 10)); err == nil {
 		t.Fatal("short write token accepted")
 	}
+	if _, err := NewReporter(dir, "", testToken); err == nil {
+		t.Fatal("custom token without an endpoint should be rejected")
+	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("disabled/invalid reporter wrote data: %v", err)
+		t.Fatalf("invalid reporter wrote data: %v", err)
 	}
 }
 
@@ -242,7 +254,7 @@ func TestOfficialBuildRegistersWithoutLocalSettingsOrClientToken(t *testing.T) {
 	}))
 	defer server.Close()
 	previous := OfficialReportURL
-	OfficialReportURL = server.URL + ReportPath
+	OfficialReportURL = ReleaseReportURLPrefix + server.URL + ReportPath
 	t.Cleanup(func() { OfficialReportURL = previous })
 
 	dir := t.TempDir()

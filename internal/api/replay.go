@@ -39,8 +39,8 @@ type replayRuleRequest struct {
 }
 
 type replaySample struct {
-	Result string          `json:"result"`
-	Log    store.AttackLog `json:"log"`
+	Result string             `json:"result"`
+	Log    describedAttackLog `json:"log"`
 }
 
 type replayRuleResponse struct {
@@ -166,7 +166,7 @@ func (a *API) replayRule(w http.ResponseWriter, r *http.Request) {
 		u, parseErr := url.ParseRequestURI(l.URL)
 		if parseErr == nil && u.Path != "" {
 			in := &engine.RuleInput{
-				ClientIP: l.ClientIP, Method: l.Method, Path: u.Path, URL: l.URL,
+				ClientIP: l.ClientIP, Method: l.Method, Path: u.Path, EscapedPath: u.EscapedPath(), URL: l.URL,
 				Query: u.Query(), Country: l.Country, QueryRedacted: l.QueryRedacted,
 			}
 			switch compiled.MatchReplay(in) {
@@ -185,7 +185,7 @@ func (a *API) replayRule(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(resp.Samples) < req.SampleLimit {
 			l.RedactQuery()
-			resp.Samples = append(resp.Samples, replaySample{Result: result, Log: *l})
+			resp.Samples = append(resp.Samples, replaySample{Result: result, Log: describeAttackLog(*l)})
 		}
 		return nil
 	})

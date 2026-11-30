@@ -24,6 +24,9 @@ const emptyHTML = (cols, msg) => `<tr><td colspan="${cols}" class="empty">${ico(
 let csrfToken = '';
 let csrfRequest = null;
 let currentAccount = null;
+let idleTimer = null;
+let activityTimer = null;
+let nextActivityAt = 0;
 const roleNames = {admin: '管理员', operator: '操作员', viewer: '只读'};
 function canOpen(view) {
   if (currentAccount?.role === 'admin') return true;
@@ -33,14 +36,18 @@ function canOpen(view) {
 async function getCSRFToken() {
   if (csrfToken) return csrfToken;
   if (!csrfRequest) {
-    csrfRequest = api('/api/csrf').then(d => {
+    const account = currentAccount;
+    const request = api('/api/csrf').then(d => {
+      if (currentAccount !== account) throw new Error('未登录');
       csrfToken = d.token;
       return csrfToken;
-    }).finally(() => { csrfRequest = null; });
+    }).finally(() => { if (csrfRequest === request) csrfRequest = null; });
+    csrfRequest = request;
   }
   return csrfRequest;
 }
 async function api(path, opts = {}) {
+  const account = currentAccount;
   const method = (opts.method || 'GET').toUpperCase();
   const headers = {'Content-Type': 'application/json', ...opts.headers};
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && path !== '/api/login') {
@@ -51,7 +58,10 @@ async function api(path, opts = {}) {
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
-  if (res.status === 401 && !path.includes('/login')) { showLogin(); throw new Error('未登录'); }
+  if (res.status === 401 && path !== '/api/login') {
+    if (currentAccount === account) showLogin(account ? '会话已结束，请重新登录。' : '');
+    throw new Error('未登录');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || ('请求失败 ' + res.status));
@@ -59,6 +69,37 @@ async function api(path, opts = {}) {
     throw err;
   }
   return data;
+}
+
+function watchConsoleExpiry(data) {
+  if (!Number.isFinite(data.idle_remaining_ms)) return;
+  clearTimeout(idleTimer);
+  const account = currentAccount;
+  idleTimer = setTimeout(async () => {
+    try {
+      const session = await api('/api/me', {signal: globalThis.AbortSignal?.timeout?.(5000)});
+      if (currentAccount === account) watchConsoleExpiry(session);
+    } catch {
+      if (currentAccount === account) showLogin('会话已结束，请重新登录。');
+    }
+  }, Math.max(25, data.idle_remaining_ms));
+}
+
+function recordConsoleActivity(event) {
+  if (!currentAccount || !event.isTrusted || event.repeat || document.visibilityState !== 'visible' || activityTimer !== null) return;
+  const account = currentAccount;
+  activityTimer = setTimeout(async () => {
+    activityTimer = null;
+    if (currentAccount !== account) return;
+    nextActivityAt = Date.now() + 1000;
+    try {
+      const session = await api('/api/session/activity', {method: 'POST', signal: globalThis.AbortSignal?.timeout?.(5000)});
+      if (currentAccount === account) watchConsoleExpiry(session);
+    } catch { /* The server expiry remains in force when the activity request fails. */ }
+  }, Math.max(0, nextActivityAt - Date.now()));
+}
+for (const event of ['pointerdown', 'keydown', 'wheel']) {
+  document.addEventListener(event, recordConsoleActivity, {capture: true, passive: true});
 }
 
 function toast(msg, isErr) {
@@ -69,11 +110,24 @@ function toast(msg, isErr) {
   setTimeout(() => el.remove(), 3200);
 }
 
-function showLogin() {
+function showLogin(message = '') {
+  clearTimeout(idleTimer);
+  clearTimeout(activityTimer);
+  idleTimer = activityTimer = null;
+  nextActivityAt = 0;
+  if (repTimer) { clearInterval(repTimer); repTimer = null; }
+  if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
+  lastLoginPass = '';
   csrfToken = '';
+  csrfRequest = null;
   currentAccount = null;
   closeLive();
   closeModal();
+  disposeCharts();
+  $('#main').replaceChildren();
+  $('#login-err').textContent = message;
+  $('#fc-new').value = '';
+  $('#fc-confirm').value = '';
   $('#login').classList.remove('hidden');
   $('#app').classList.add('hidden');
   $('#force-change').classList.add('hidden');
@@ -88,6 +142,7 @@ async function doLogin() {
     const pass = $('#login-pass').value;
     const d = await api('/api/login', {method: 'POST', body: {username: $('#login-user').value.trim(), password: pass}});
     currentAccount = d;
+    watchConsoleExpiry(d);
     $('#login-pass').value = '';
     $('#login-err').textContent = '';
     if (d.must_change) { lastLoginPass = pass; showForceChange(); }
@@ -101,9 +156,10 @@ async function doForceChange() {
   if (!/[0-9]/.test(nw) || !/[a-zA-Z]/.test(nw)) return err('新密码需同时包含字母和数字');
   if (nw !== cf) return err('两次输入的新密码不一致');
   try {
-    await api('/api/password', {method: 'PUT', body: {old: lastLoginPass, new: nw}});
+    const session = await api('/api/password', {method: 'PUT', body: {old: lastLoginPass, new: nw}});
     csrfToken = '';
     currentAccount.must_change = false;
+    watchConsoleExpiry(session);
     lastLoginPass = ''; $('#fc-new').value = ''; $('#fc-confirm').value = '';
     toast('密码已修改');
     showApp();
@@ -117,7 +173,38 @@ $('#fc-new').addEventListener('keydown', e => { if (e.key === 'Enter') $('#fc-co
 
 const charts = [];
 function disposeCharts() { charts.forEach(c => c.dispose()); charts.length = 0; }
-function mkChart(el, opt) { const c = echarts.init(el); c.setOption(opt); charts.push(c); return c; }
+function setChartOption(chart, option, notMerge) {
+  const styles = getComputedStyle(document.documentElement);
+  const color = name => styles.getPropertyValue(name).trim();
+  const text = color('--text'), faint = color('--faint'), panel = color('--panel');
+  const axis = value => ({
+    ...value,
+    axisLine: {...value.axisLine, lineStyle: {...value.axisLine?.lineStyle, color: color('--chart-axis')}},
+    axisLabel: {...value.axisLabel, color: faint},
+    splitLine: {...value.splitLine, lineStyle: {...value.splitLine?.lineStyle, color: color('--chart-grid')}},
+  });
+  const themed = {...option};
+  const stylePart = (key, apply) => {
+    if (option[key]) themed[key] = Array.isArray(option[key]) ? option[key].map(apply) : apply(option[key]);
+  };
+  stylePart('xAxis', axis);
+  stylePart('yAxis', axis);
+  stylePart('legend', value => ({...value, textStyle: {...value.textStyle, color: faint}}));
+  stylePart('title', value => ({
+    ...value,
+    textStyle: {...value.textStyle, color: value.subtext ? text : faint},
+    subtextStyle: {...value.subtextStyle, color: faint},
+  }));
+  stylePart('tooltip', value => ({
+    ...value, backgroundColor: panel, borderColor: color('--border-strong'),
+    textStyle: {...value.textStyle, color: text},
+  }));
+  stylePart('series', value => value.type !== 'pie' ? value : ({
+    ...value, label: {...value.label, color: faint}, itemStyle: {...value.itemStyle, borderColor: panel},
+  }));
+  chart.setOption(themed, notMerge);
+}
+function mkChart(el, opt) { const c = echarts.init(el); setChartOption(c, opt); charts.push(c); return c; }
 const axisStyle = {
   axisLine: {lineStyle: {color: '#d7e3f0'}}, axisTick: {show: false},
   axisLabel: {color: '#5d718d', fontSize: 11}, splitLine: {lineStyle: {color: '#e8eff7'}},
@@ -208,7 +295,7 @@ async function dashboard() {
         {name: '请求', type: 'line', smooth: true, showSymbol: false, data: trend.map(p => p.reqs), lineStyle: {width: 2, color: '#3b71df'}, itemStyle: {color: '#3b71df'}, areaStyle: {color: areaGrad('59,113,223')}},
         {name: '拦截', type: 'line', smooth: true, showSymbol: false, data: trend.map(p => p.blocks), lineStyle: {width: 2, color: '#d14c6b'}, itemStyle: {color: '#d14c6b'}, areaStyle: {color: areaGrad('209,76,107')}}]
     };
-    if (first) trendChart = mkChart(trendEl, trendOpt); else trendChart.setOption(trendOpt);
+    if (first) trendChart = mkChart(trendEl, trendOpt); else setChartOption(trendChart, trendOpt);
   };
   try {
     await paint(true);
@@ -271,11 +358,21 @@ function barOpt(kvs, color) {
       itemStyle: {borderRadius: [0, 6, 6, 0], color: new echarts.graphic.LinearGradient(0, 0, 1, 0, [{offset: 0, color: color + '40'}, {offset: 1, color}])}}]
   };
 }
-const actionTag = a => ({waf: '<span class="tag red">WAF拦截</span>', resp: '<span class="tag red">响应拦截</span>', cc: '<span class="tag orange">CC限频</span>', blacklist: '<span class="tag red">黑名单</span>', geo: '<span class="tag blue">地区限制</span>', semantic: '<span class="tag blue">语义检测</span>', reputation: '<span class="tag orange">信誉封禁</span>', custom: '<span class="tag violet">自定义</span>', dynamic: '<span class="tag cyan">动态防护</span>', bot: '<span class="tag violet">Bot防护</span>', api_schema: '<span class="tag cyan">API 契约</span>'}[a] || esc(a));
+const actionTag = a => ({waf: '<span class="tag red">WAF拦截</span>', resp: '<span class="tag red">响应拦截</span>', cc: '<span class="tag orange">CC限频</span>', auto_shield: '<span class="tag orange">自动加盾</span>', blacklist: '<span class="tag red">黑名单</span>', geo: '<span class="tag blue">地区限制</span>', semantic: '<span class="tag blue">语义检测</span>', reputation: '<span class="tag orange">信誉封禁</span>', custom: '<span class="tag violet">自定义</span>', dynamic: '<span class="tag cyan">动态防护</span>', bot: '<span class="tag violet">Bot防护</span>', api_schema: '<span class="tag cyan">API 契约</span>'}[a] || esc(a));
+function attackDescriptionCell(event) {
+  const summary = event.description || event.msg || '—';
+  const original = event.msg && event.msg !== summary ? event.msg : '';
+  const ruleID = event.rule_id > 0 ? event.rule_id : '';
+  if (!original && !ruleID) return esc(summary);
+  return `<details class="attack-description"><summary>${esc(summary)}</summary>
+    ${ruleID ? `<div class="hint">规则编号 ${esc(ruleID)}</div>` : ''}
+    ${original ? `<div class="hint">原始说明 ${esc(original)}</div>` : ''}
+    </details>`;
+}
 function liveRow(d) {
   const ip = d.ip || d.client_ip;
   const geo = [d.city, d.country].filter(Boolean).map(esc).join(' / ');
-  return `<tr><td class="mono">${esc(d.ts)}</td><td>${esc(d.domain)}</td><td class="mono">${esc(ip)}${geo ? `<div class="hint">${geo}</div>` : ''}</td><td>${actionTag(d.action)}</td><td class="url-cell" title="${esc(d.msg)}">${esc(d.msg)}</td></tr>`;
+  return `<tr><td class="mono">${esc(d.ts)}</td><td>${esc(d.domain)}</td><td class="mono">${esc(ip)}${geo ? `<div class="hint">${geo}</div>` : ''}</td><td>${actionTag(d.action)}</td><td class="attack-description-cell">${attackDescriptionCell(d)}</td></tr>`;
 }
 function renderLiveRows(list) {
   const tb = $('#live-body');
@@ -446,9 +543,9 @@ async function traffic() {
         {name: '拦截', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.blocked), lineStyle: {width: 2, color: '#d14c6b'}, itemStyle: {color: '#d14c6b'}, areaStyle: {color: areaGrad('209,76,107')}},
         {name: '独立IP', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.uv), lineStyle: {width: 1.5, color: '#168a70', type: 'dashed'}, itemStyle: {color: '#168a70'}}]
     };
-    if (trendC) trendC.setOption(trendOpt, true); else trendC = mkChart($('#t-trend'), trendOpt);
+    if (trendC) setChartOption(trendC, trendOpt, true); else trendC = mkChart($('#t-trend'), trendOpt);
     const stOpt = donutOpt((s.status || []).slice(0, 9).map(k => ({key: k.key + ' ' + (STATUS_NAME[k.key] || ''), count: k.count})), {num: fmtN(t.req), label: '总请求'});
-    if (statusC) statusC.setOption(stOpt, true); else statusC = mkChart($('#t-status'), stOpt);
+    if (statusC) setChartOption(statusC, stOpt, true); else statusC = mkChart($('#t-status'), stOpt);
     paintGeo();
     $('#t-os').innerHTML = rankList((s.os || []).slice(0, 5));
     $('#t-br').innerHTML = rankList((s.browser || []).slice(0, 5));
@@ -536,25 +633,25 @@ async function posture() {
         lineStyle: {width: 1.5}, areaStyle: {opacity: .22},
         data: hrs.map(p => (p.modules || {})[name] || 0)}))
     };
-    if (mtC) mtC.setOption(mtOpt, true); else mtC = mkChart($('#p-modtrend'), mtOpt);
+    if (mtC) setChartOption(mtC, mtOpt, true); else mtC = mkChart($('#p-modtrend'), mtOpt);
     const cats = s.categories || [];
     const catOpt = donutOpt(cats, {num: fmtN(cats.reduce((a, c) => a + c.count, 0)), label: '安全事件'});
-    if (catC) catC.setOption(catOpt, true); else catC = mkChart($('#p-cat'), catOpt);
+    if (catC) setChartOption(catC, catOpt, true); else catC = mkChart($('#p-cat'), catOpt);
     const ipsOpt = barOpt((s.attack_ips || []).map(k => ({key: k.key, count: k.count})), '#d14c6b');
-    if (ipsC) ipsC.setOption(ipsOpt, true); else ipsC = mkChart($('#p-ips'), ipsOpt);
+    if (ipsC) setChartOption(ipsC, ipsOpt, true); else ipsC = mkChart($('#p-ips'), ipsOpt);
     modIPs = s.module_ips || {};
     const names = Object.keys(modIPs);
     if (!curMod || !names.includes(curMod)) curMod = names[0] || '';
     const sel = $('#p-modsel');
     sel.innerHTML = names.length ? names.map(k => `<option value="${esc(k)}"${k === curMod ? ' selected' : ''}>${esc(k)}</option>`).join('') : '<option value="">暂无数据</option>';
     const mipOpt = curMod ? barOpt(modIPs[curMod] || [], '#bc771e') : {title: {text: '暂无数据', left: 'center', top: 'center', textStyle: {color: '#5a6b8c', fontSize: 13, fontWeight: 400}}};
-    if (mipC) mipC.setOption(mipOpt, true); else mipC = mkChart($('#p-modip'), mipOpt);
+    if (mipC) setChartOption(mipC, mipOpt, true); else mipC = mkChart($('#p-modip'), mipOpt);
     $('#p-path').innerHTML = rankList((s.attack_paths || []).slice(0, 10));
     $('#p-host').innerHTML = rankList((s.attack_hosts || []).slice(0, 10));
   };
   $('#p-modsel').addEventListener('change', () => {
     curMod = $('#p-modsel').value;
-    if (mipC) mipC.setOption(barOpt(modIPs[curMod] || [], '#bc771e'), true);
+    if (mipC) setChartOption(mipC, barOpt(modIPs[curMod] || [], '#bc771e'), true);
   });
   $('#p-span').addEventListener('click', e => {
     const b = e.target.closest('button[data-h]'); if (!b) return;
@@ -979,7 +1076,7 @@ async function logs() {
   <div class="toolbar">
     <input id="q-ip" placeholder="客户端 IP">
     <input id="q-domain" placeholder="站点域名">
-    <select id="q-action"><option value="">全部动作</option><option value="waf">WAF拦截</option><option value="semantic">语义检测</option><option value="reputation">信誉封禁</option><option value="cc">CC限频</option><option value="blacklist">黑名单</option><option value="geo">地区限制</option><option value="resp">响应拦截</option><option value="custom">自定义规则</option><option value="dynamic">动态防护</option><option value="bot">Bot防护</option><option value="api_schema">API 契约</option></select>
+    <select id="q-action"><option value="">全部动作</option><option value="waf">WAF拦截</option><option value="semantic">语义检测</option><option value="reputation">信誉封禁</option><option value="cc">CC限频</option><option value="auto_shield">自动加盾</option><option value="blacklist">黑名单</option><option value="geo">地区限制</option><option value="resp">响应拦截</option><option value="custom">自定义规则</option><option value="dynamic">动态防护</option><option value="bot">Bot防护</option><option value="api_schema">API 契约</option></select>
     <button class="btn" onclick="logPage=1;loadLogs()">${ico('search')}查询</button>
     <button class="btn ghost" onclick="exportCSV()">${ico('download')}导出 CSV</button>
     ${currentAccount.role === 'admin' ? `<details class="toolbar-more">
@@ -1013,7 +1110,7 @@ async function loadLogs() {
       <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td class="mono">${esc(l.client_ip)}</td>
       <td>${esc(l.country || '-')}</td><td>${esc(l.city || '-')}</td><td>${esc(l.method)}</td>
       <td class="mono url-cell" title="${esc(l.url)}">${esc(l.url)}</td>
-      <td>${actionTag(l.action)}</td><td class="url-cell" title="${esc(l.msg)}">${esc(l.msg)}</td>
+      <td>${actionTag(l.action)}</td><td class="attack-description-cell">${attackDescriptionCell(l)}</td>
       <td class="mono">${l.status}</td>
       <td>${l.req_id ? `<button class="btn ghost sm" onclick="openRequestDiagnostic(logRows[${i}].req_id)">诊断</button>` : ''}
         ${l.rule_id > 0 && (l.action === 'waf' || l.action === 'resp' || l.action === 'semantic') ? `<button class="btn ghost sm" onclick="exclFromLog(${i})">豁免</button>` : ''}</td></tr>`).join('')
@@ -1065,7 +1162,7 @@ function openRequestDiagnostic(reqID = '') {
         ${detail('响应来源', sources[item.source] || '未记录')}${detail('客户端状态码', item.status || '')}
         ${detail('已发起回源', item.upstream_attempted === true ? '是' : item.historical ? '未记录' : '否')}
         ${detail('上游状态码', item.upstream_status || '')}${detail('模块', item.module)}${detail('规则 ID', item.rule_id || '')}
-        ${detail('原因', item.reason)}
+        ${detail('原因', item.description || item.reason)}
         ${detail('动态防护未注入', dynamicSkips[item.dynamic_skip_reason])}
         ${detail('请求体大小', item.body_bytes == null ? '' : `${bytes(item.body_bytes)}（${sizes[item.body_bytes_kind] || '已记录'}）`)}
         ${detail('生效的请求体上限', item.body_limit_bytes ? bytes(item.body_limit_bytes) : '')}
@@ -1244,7 +1341,7 @@ function renderRuleRows() {
     return `<tr>
       <td>${esc(r.name)}</td><td>${nameOf(r.site_id)}</td><td class="mono">${r.priority}</td>
       <td class="url-cell" title="${esc(condSummary(r))}">${esc(condSummary(r))}</td>
-      <td>${ruleActionTag(r.action)}${r.action === 'rate_limit' ? `<div class="hint">${esc(r.action_param.split(',')[0].trim())} 请求/秒</div>` : ''}</td><td>${state}</td><td>${shadowText}</td>
+      <td>${ruleActionTag(r.action)}${r.action === 'rate_limit' ? `<div class="hint">${esc(rateRuleSummary(r.action_param))}</div>` : ''}</td><td>${state}</td><td>${shadowText}</td>
       <td><button class="btn ghost sm" onclick="editRule(${r.id})">编辑</button>
           <button class="btn ghost sm" onclick="openRuleReplay(${r.id})">回放</button>
           <button class="btn danger sm" onclick="delRule(${r.id})">删除</button></td></tr>`;
@@ -1280,16 +1377,44 @@ function condFieldChange(sel) {
   const show = sel.value === 'header' || sel.value === 'param';
   sel.closest('.cond-row').querySelector('.c-name').style.display = show ? '' : 'none';
 }
+function autoShieldParams(param) {
+  if (!param?.trimStart().startsWith('{')) return null;
+  try {
+    const config = JSON.parse(param);
+    return config.mode === 'auto' ? config : null;
+  } catch { return null; }
+}
+function rateRuleSummary(param) {
+  const auto = autoShieldParams(param);
+  if (auto) return `自动加盾 · ${auto.trigger} 请求 / 10 秒`;
+  return `${(param || '').split(',')[0].trim()} 请求/秒`;
+}
 function toggleActionParam() {
   const a = $('#r-action').value, row = $('#r-param-row'), label = $('#r-param-label');
   $('#r-rate-row').classList.toggle('hidden', a !== 'rate_limit');
+  $('#r-rate-mode-row').classList.toggle('hidden', a !== 'rate_limit');
+  $('#r-auto-shield').classList.toggle('hidden', a !== 'rate_limit' || $('#r-rate-mode').value !== 'auto');
   if (a === 'redirect') { row.style.display = ''; label.textContent = '重定向目标（/ 站内路径或 http(s) 地址）'; }
   else if (a === 'block') { row.style.display = ''; label.textContent = '拦截原因（可选）'; }
   else { row.style.display = 'none'; }
 }
+function changeRateMode() {
+  if ($('#r-rate-mode').value === 'auto') {
+    const rows = $('#r-conds').querySelectorAll('.cond-row');
+    if (rows.length === 1 && rows[0].querySelector('.c-field').value === 'path' &&
+        rows[0].querySelector('.c-op').value === 'prefix' && !rows[0].querySelector('.c-value').value) {
+      rows[0].querySelector('.c-op').value = 'eq';
+      rows[0].querySelector('.c-value').placeholder = '/api/login';
+      $('#r-conds').insertAdjacentHTML('beforeend', condRowHTML({field: 'method', op: 'eq', value: 'POST'}));
+    }
+  }
+  toggleActionParam();
+}
 function ruleForm(r) {
   r = r || {name: '', site_id: 0, priority: 100, logic: 'and', conditions: '[]', action: 'block', action_param: '', enabled: true, shadow: true, note: ''};
-  const [rate, burst] = r.action === 'rate_limit' ? r.action_param.split(',').map(s => s.trim()) : [];
+  const auto = r.action === 'rate_limit' ? autoShieldParams(r.action_param) : null;
+  const [rate, burst] = auto ? [auto.rate, auto.burst || ''] :
+    (r.action === 'rate_limit' ? (r.action_param || '').split(',').map(s => s.trim()) : []);
   let cs = []; try { cs = JSON.parse(r.conditions || '[]'); } catch {}
   if (!cs.length) cs = [{field: 'path', op: 'prefix', value: '', name: ''}];
   const opts = ['<option value="0">全局（所有站点）</option>'].concat(
@@ -1318,9 +1443,21 @@ function ruleForm(r) {
       <option value="redirect" ${r.action === 'redirect' ? 'selected' : ''}>重定向（302）</option></select></div>
     <div class="form-row" id="r-param-row"><label id="r-param-label">拦截原因（可选）</label><input id="r-param" value="${esc(r.action === 'rate_limit' ? '' : r.action_param || '')}"></div>
   </div>
+  <div class="form-row hidden" id="r-rate-mode-row"><label for="r-rate-mode">限流模式</label><select id="r-rate-mode" onchange="changeRateMode()">
+    <option value="fixed">固定限流</option><option value="auto" ${auto ? 'selected' : ''}>自动加盾</option>
+  </select></div>
   <div class="form-grid hidden" id="r-rate-row">
     <div class="form-row"><label for="r-rate">每个客户端每秒请求数</label><input id="r-rate" type="number" min="1" max="1000000" step="1" value="${esc(rate ?? 10)}"></div>
     <div class="form-row"><label for="r-burst">突发容量（留空时同速率）</label><input id="r-burst" type="number" min="0" max="1000000" step="1" value="${esc(burst ?? '')}"></div>
+  </div>
+  <div class="hidden" id="r-auto-shield">
+    <div class="hint">请选择一个站点，并设置「路径等于」和「请求方法等于」两个条件（AND）。按客户端 IP 分别统计，连续 3 个 10 秒窗口达到触发阈值时开启限流。关闭影子模式后执行。</div>
+    <div class="form-grid">
+      <div class="form-row"><label for="r-shield-trigger">触发阈值（每 10 秒请求数）</label><input id="r-shield-trigger" type="number" min="1" max="10000000" required value="${esc(auto?.trigger ?? 100)}"></div>
+      <div class="form-row"><label for="r-shield-recover">恢复阈值（每 10 秒最多请求数）</label><input id="r-shield-recover" type="number" min="0" max="9999999" required value="${esc(auto?.recover ?? 30)}"></div>
+      <div class="form-row"><label for="r-shield-hold">最短加盾时间（秒）</label><input id="r-shield-hold" type="number" min="10" max="3600" required value="${esc(auto?.hold_seconds ?? 120)}"></div>
+      <div class="form-row"><label for="r-shield-quiet">持续低于或等于恢复阈值的时间（秒）</label><input id="r-shield-quiet" type="number" min="10" max="3600" step="10" required value="${esc(auto?.quiet_seconds ?? 60)}"></div>
+    </div>
   </div>
   <label class="check"><input id="r-enabled" type="checkbox" ${r.enabled ? 'checked' : ''}> 启用规则</label>
   <label class="check"><input id="r-shadow" type="checkbox" ${r.shadow ? 'checked' : ''}> 影子模式（仅匹配统计，不执行动作；新建规则默认启用）</label>
@@ -1346,6 +1483,25 @@ function readRuleForm(id = 0) {
       return null;
     }
     actionParam = burst.value ? rate.valueAsNumber + ',' + burst.valueAsNumber : String(rate.valueAsNumber);
+    if ($('#r-rate-mode').value === 'auto') {
+      if (!+$('#r-site').value || $('#r-logic').value !== 'and' || conds.length !== 2 ||
+          !conds.some(c => c.field === 'path' && c.op === 'eq' && c.value.startsWith('/') && !/[?#]/.test(c.value)) ||
+          !conds.some(c => c.field === 'method' && c.op === 'eq' && /^[A-Z][A-Z0-9_-]*$/i.test(c.value.trim()))) {
+        toast('请选择一个站点，并设置精确路径和请求方法（AND）', true);
+        return null;
+      }
+      const trigger = $('#r-shield-trigger'), recover = $('#r-shield-recover');
+      const hold = $('#r-shield-hold'), quiet = $('#r-shield-quiet');
+      if (![trigger, recover, hold, quiet].every(input => input.checkValidity()) || recover.valueAsNumber >= trigger.valueAsNumber) {
+        toast('请检查加盾参数，恢复阈值须低于触发阈值，恢复时间须为 10 秒的倍数', true);
+        return null;
+      }
+      actionParam = JSON.stringify({
+        mode: 'auto', rate: rate.valueAsNumber, burst: burst.value ? burst.valueAsNumber : 0,
+        trigger: trigger.valueAsNumber, recover: recover.valueAsNumber,
+        hold_seconds: hold.valueAsNumber, quiet_seconds: quiet.valueAsNumber,
+      });
+    }
   }
   const body = {
     id, name: $('#r-name').value.trim(), site_id: +$('#r-site').value || 0,
@@ -1459,27 +1615,27 @@ function renderReplayResult(d) {
   if (!box) return;
   const resultTag = value => {
     const item = {
-      matched: ['red', 'matched 命中'], not_matched: ['green', 'not_matched 未命中'],
-      indeterminate: ['orange', 'indeterminate 无法确定'], invalid: ['off', 'invalid 无效'],
+      matched: ['red', '命中'], not_matched: ['green', '未命中'],
+      indeterminate: ['orange', '无法确定'], invalid: ['off', '无效'],
     }[value];
     return item ? `<span class="tag ${item[0]}">${item[1]}</span>` : `<span class="tag">${esc(value)}</span>`;
   };
   const samples = Array.isArray(d.samples) ? d.samples : [];
   box.innerHTML = `<div class="panel" style="padding:12px;overflow:auto">
     <div class="toolbar" style="margin-bottom:10px">
-      <span class="tag red">matched ${fmtN(d.matched)}</span><span class="tag green">not_matched ${fmtN(d.not_matched)}</span>
-      <span class="tag orange">indeterminate ${fmtN(d.indeterminate)}</span><span class="tag off">invalid ${fmtN(d.invalid)}</span>
-      <span class="tag ${d.truncated ? 'orange' : 'blue'}">truncated ${d.truncated ? 'true' : 'false'}</span>
+      <span class="tag red">命中 ${fmtN(d.matched)}</span><span class="tag green">未命中 ${fmtN(d.not_matched)}</span>
+      <span class="tag orange">无法确定 ${fmtN(d.indeterminate)}</span><span class="tag off">无效 ${fmtN(d.invalid)}</span>
+      ${d.truncated ? '<span class="tag orange">已达到扫描上限</span>' : ''}
       <span class="hint">扫描 ${fmtN(d.scanned)} 条</span></div>
     <p class="hint">时间 ${esc(d.from || '-')} 至 ${esc(d.to || '-')} · 域名 ${esc(d.domain || '全部')} · IP ${esc(d.ip || '全部')} · 动作 ${esc(d.action || '全部')}</p>
-    <p class="hint">仅攻击日志，不含 header/body，不是全量正常流量。${d.truncated ? '结果已达到扫描上限，可缩小范围后重试。' : ''}</p>
+    <p class="hint">回放使用已留存的攻击日志，请求头和请求体不可用。${d.truncated ? '可缩小范围后重试。' : ''}</p>
     <table><thead><tr><th>回放结果</th><th>时间</th><th>站点 / IP</th><th>方法 / URI</th><th>原动作 / 描述</th></tr></thead><tbody>
     ${samples.length ? samples.map(s => {
       const l = s.log || {};
       return `<tr><td>${resultTag(s.result)}</td><td class="mono">${esc(l.ts)}</td>
         <td>${esc(l.domain)}<div class="hint mono">${esc(l.client_ip)}</div></td>
         <td>${esc(l.method)}<div class="url-cell mono" title="${esc(l.url)}">${esc(l.url)}</div></td>
-        <td>${actionTag(l.action)}<div class="hint">${esc(l.msg)}</div></td></tr>`;
+        <td class="attack-description-cell">${actionTag(l.action)}${attackDescriptionCell(l)}</td></tr>`;
     }).join('') : emptyHTML(5, '暂无回放样本')}
     </tbody></table></div>`;
 }
@@ -2546,6 +2702,9 @@ async function audit() {
   } catch (e) { if (body.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
 
+window.addEventListener('niub-theme-change', () => {
+  charts.forEach(chart => setChartOption(chart, chart.getOption()));
+});
 window.addEventListener('resize', () => {
   charts.forEach(c => c.resize());
   Object.keys(qpsState).forEach(qpsDraw);
@@ -2556,7 +2715,10 @@ window.addEventListener('resize', () => {
     if (currentAccount.must_change) {
       $('#login-user').value = currentAccount.username;
       showLogin();
-    } else showApp();
+    } else {
+      watchConsoleExpiry(currentAccount);
+      showApp();
+    }
   }
   catch { showLogin(); }
 })();

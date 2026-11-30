@@ -31,8 +31,10 @@ function consolePages() {
     rankList: () => '', card: (_, amount) => String(amount), fmtN: String,
     tipStyle: {}, axisStyle: {}, areaGrad: () => ({}), DONUT_COLORS: [],
     secretField: () => '',
+    window: {addEventListener() {}},
     donutOpt: () => ({}), barOpt: () => ({}), setInterval: () => 1, dashTimer: null,
     mkChart() { const chart = {setOption() {}}; charts.push(chart); return chart; },
+    setChartOption(chart, options, notMerge) { chart.setOption(options, notMerge); },
   });
   vm.runInContext(source.slice(source.indexOf('let logPage ='), source.indexOf('function openRequestDiagnostic(')), context);
   vm.runInContext(source.slice(source.indexOf('async function audit()'), source.indexOf("window.addEventListener('resize'")), context);
@@ -95,4 +97,46 @@ test('security settings ignores data after navigation removes the form', async (
   pending[1]([]);
   await Promise.all([settings, audit]);
   assert.deepEqual(toasts, []);
+});
+
+test('idle monitoring renews only on trusted foreground activity and returns to login on expiry', async () => {
+  const timers = new Map();
+  const requests = [];
+  const messages = [];
+  let id = 0, now = 0;
+  const document = {visibilityState:'visible', addEventListener() {}};
+  const context = vm.createContext({
+    document, Date:{now:() => now}, currentAccount:{role:'admin'}, idleTimer:null, activityTimer:null, nextActivityAt:0,
+    setTimeout(fn, wait) { timers.set(++id,{fn, at:now + wait}); return id; },
+    clearTimeout(timer) { timers.delete(timer); },
+    async api(path, options) {
+      requests.push([path,options?.method || 'GET']);
+      if (path === '/api/me') throw new Error('未登录');
+      return {idle_remaining_ms:600000};
+    },
+    showLogin: message => messages.push(message),
+  });
+  vm.runInContext(source.slice(source.indexOf('function watchConsoleExpiry('), source.indexOf('function toast(')), context);
+  const run = code => vm.runInContext(code,context);
+  const advance = async to => {
+    now = to;
+    for (const [timer, entry] of timers) {
+      if (entry.at <= now) { timers.delete(timer); await entry.fn(); }
+    }
+  };
+  run('watchConsoleExpiry({idle_remaining_ms:600000})');
+  run('recordConsoleActivity({isTrusted:false})');
+  document.visibilityState = 'hidden';
+  run('recordConsoleActivity({isTrusted:true})');
+  await advance(1000);
+  assert.deepEqual(requests,[]);
+  document.visibilityState = 'visible';
+  run('recordConsoleActivity({isTrusted:true})');
+  await advance(1000);
+  assert.deepEqual(requests,[['/api/session/activity','POST']]);
+  await advance(600000);
+  assert.equal(messages.length,0);
+  await advance(601000);
+  assert.deepEqual(requests,[['/api/session/activity','POST'],['/api/me','GET']]);
+  assert.deepEqual(messages,['会话已结束，请重新登录。']);
 });

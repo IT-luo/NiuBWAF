@@ -30,6 +30,7 @@ type RequestDiagnostic struct {
 	Source            string                  `json:"source"`
 	Outcome           string                  `json:"outcome"`
 	Reason            string                  `json:"reason"`
+	Description       string                  `json:"description,omitempty"`
 	Module            string                  `json:"module,omitempty"`
 	RuleID            int                     `json:"rule_id,omitempty"`
 	Observations      []DiagnosticObservation `json:"observations,omitempty"`
@@ -82,6 +83,8 @@ func DiagnosticRuleReason(module string, status int) string {
 		return "命中 Bot 防护规则"
 	case "cc":
 		return "超过站点或接口的访问频率限制"
+	case "auto_shield":
+		return "超过自动加盾的接口访问频率限制"
 	case "api_schema":
 		return "请求未通过 API 契约校验"
 	case "semantic":
@@ -99,6 +102,10 @@ func (d *RequestDiagnostic) setWAFDecision(outcome, reason, module string, ruleI
 	d.Reason = reason
 	d.Module = module
 	d.RuleID = ruleID
+}
+
+func (d *RequestDiagnostic) SetAttackDescription(action string, ruleID int, message string) {
+	d.Description = attackRuleDescription(action, ruleID, message)
 }
 
 func (d *RequestDiagnostic) observe(module string, ruleID int) {

@@ -44,6 +44,13 @@ func (s *Store) DeleteConsoleSession(scope, token string) error {
 	return err
 }
 
+func (s *Store) RenewConsoleSession(scope, token string, now, expires time.Time) error {
+	digest := consoleSessionDigest(scope, token)
+	result, err := s.DB.Exec(`UPDATE console_sessions SET expires=MAX(expires, ?) WHERE token=? AND expires>?`,
+		expires.Unix(), digest[:], now.Unix())
+	return requireConsoleRow(result, err)
+}
+
 func (s *Store) PurgeConsoleSessions() error {
 	_, err := s.DB.Exec(`DELETE FROM console_sessions WHERE expires<=?`, time.Now().Unix())
 	return err
@@ -52,5 +59,6 @@ func (s *Store) PurgeConsoleSessions() error {
 // A cold start gets a new random scope, so restoring an older database cannot
 // resurrect login cookies cached before the restore.
 func consoleSessionDigest(scope, token string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(scope + "\x00" + token))
+	// Prior versions issued 12-hour sessions. Require a fresh login when the idle policy is introduced.
+	return sha256.Sum256([]byte("idle-v1\x00" + scope + "\x00" + token))
 }

@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NiuB WAF 管理控制台</title>
-<link rel="stylesheet" href="style.css">
+<script src="theme.js?v=2"></script>
+<link rel="stylesheet" href="style.css?v=theme">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 </head>
 <body>
@@ -67,7 +68,7 @@
       <a href="#/dashboard" data-view="dashboard" aria-label="仪表盘" title="仪表盘"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>仪表盘</span></a>
       <a href="#/traffic" data-view="traffic" aria-label="流量分析" title="流量分析"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15v3M12 9v9M17 5v13"/></svg><span>流量分析</span></a>
       <a href="#/posture" data-view="posture" aria-label="安全态势" title="安全态势"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/></svg><span>安全态势</span></a>
-      <a href="screen.html?v=routes" target="_blank" rel="noopener" aria-label="实时大屏" title="实时大屏"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span>实时大屏</span></a>
+      <a href="screen.html?v=live-feed" target="_blank" rel="noopener" aria-label="实时大屏" title="实时大屏"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span>实时大屏</span></a>
       <div class="nav-label">防护</div>
       <a href="#/sites" data-view="sites" aria-label="防护站点" title="防护站点"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>防护站点</span></a>
       <a href="#/logs" data-view="logs" aria-label="攻击日志" title="攻击日志"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4M12 17h.01"/></svg><span>攻击日志</span></a>
@@ -88,12 +89,19 @@
       <button class="link" onclick="doLogout()" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/></svg><span>退出登录</span></button>
     </div>
   </aside>
-  <main id="main"></main>
+  <div class="console-content">
+    <div class="console-theme-bar">
+      <label class="theme-control">主题
+        <select data-theme-picker><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select>
+      </label>
+    </div>
+    <main id="main"></main>
+  </div>
 </div>
 
 <div id="modal-root"></div>
 <div id="toast" role="status"></div>
 <script src="echarts.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=theme"></script>
 </body>
 </html>

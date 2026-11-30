@@ -59,16 +59,13 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 			return false
 		default:
 		}
-		now := time.Now()
-		if !now.Before(expires) {
+		_, currentExpiry, valid := a.eventSession(r)
+		if !valid {
 			return false
 		}
-		if a.ConsoleSessionScope != "" && !a.authed(r) {
-			return false
-		}
-		deadline := now.Add(5 * time.Second)
-		if expires.Before(deadline) {
-			deadline = expires
+		deadline := time.Now().Add(5 * time.Second)
+		if currentExpiry.Before(deadline) {
+			deadline = currentExpiry
 		}
 		if err := controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return false
@@ -90,7 +87,11 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		case <-revoked:
 			return
 		case <-expiry.C:
-			return
+			_, currentExpiry, valid := a.eventSession(r)
+			if !valid {
+				return
+			}
+			expiry.Reset(time.Until(currentExpiry))
 		case <-r.Context().Done():
 			return
 		case data := <-ch:

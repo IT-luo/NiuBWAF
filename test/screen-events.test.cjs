@@ -9,15 +9,16 @@ test('wallboard starts data feeds before map assets and renders stats without an
   const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   const nodes = new Map();
   const requested = [];
+  const streams = [];
   const node = key => {
-    if (!nodes.has(key)) nodes.set(key, {textContent: '', addEventListener() {}, getContext() { return {}; }});
+    if (!nodes.has(key)) nodes.set(key, {textContent: '', addEventListener() {}, getContext() { return {}; }, querySelectorAll() { return []; }});
     return nodes.get(key);
   };
   const context = vm.createContext({
     document: {querySelector: node, createElement: () => ({}), head: {append() {}}},
     window: {addEventListener() {}}, matchMedia: () => ({}),
-    setInterval() {}, requestAnimationFrame() {}, console, AbortSignal,
-    EventSource: class { constructor(url) { requested.push(url); } },
+    setInterval() {}, requestAnimationFrame() {}, console, AbortSignal, performance,
+    EventSource: class { constructor(url) { requested.push(url); streams.push(this); } },
     fetch(url) {
       requested.push(url);
       const data = {
@@ -41,6 +42,24 @@ test('wallboard starts data feeds before map assets and renders stats without an
   assert.ok(requested.includes('/api/events'));
   assert.ok(requested.includes('/api/logs?screen=1'));
   assert.equal(vm.runInContext('timeline.recent.length', context), 1);
+  vm.runInContext('renderFeed()', context);
+  assert.match(node('#feed').innerHTML, /等待实时攻击事件/);
+  assert.doesNotMatch(node('#feed').innerHTML, /203\.0\.113\.5/);
+  streams[0].onmessage({data: JSON.stringify(live)});
+  streams[0].onmessage({data: JSON.stringify(live)});
+  streams[0].onmessage({data: JSON.stringify({...live, req_id:'different-request', url:'/checkout', msg:'规则示例 <sample>'})});
+  await vm.runInContext('refreshHistory()', context);
+  vm.runInContext('renderFeed()', context);
+  assert.equal(node('#m-events').textContent, 2);
+  assert.equal(Array.from(node('#feed').innerHTML.matchAll(/198\.51\.100\.5/g)).length, 2);
+  assert.match(node('#feed').innerHTML, /\/cart/);
+  assert.match(node('#feed').innerHTML, /\/checkout/);
+  assert.match(node('#feed').innerHTML, /检测到 SQL 注入特征/);
+  assert.match(node('#feed').innerHTML, /<details[\s\S]*SQL Comment Sequence Detected/);
+  assert.match(node('#feed').innerHTML, /942440/);
+  assert.match(node('#feed').innerHTML, /&lt;sample&gt;/);
+  assert.doesNotMatch(node('#feed').innerHTML, /<sample>/);
+  assert.doesNotMatch(node('#feed').innerHTML, /203\.0\.113\.5/);
 });
 
 function timeline() {
@@ -61,7 +80,8 @@ const live = {
   req_id: '123456789abc', ts: '2026-11-27 07:10:00', type: 'attack',
   ip: '198.51.100.5', city: '新加坡', country: 'SG',
   domain: 'shop.example.com', method: 'POST', url: '/cart',
-  status: 403, action: 'waf', msg: 'sample block', lat: 1.35, lon: 103.82
+  status: 403, action: 'waf', description: '检测到 SQL 注入特征（SQL 注释符）',
+  rule_id: 942440, msg: 'SQL Comment Sequence Detected', lat: 1.35, lon: 103.82
 };
 
 test('recovered history keeps coordinates and plays only as historical replay', () => {
@@ -134,17 +154,18 @@ test('wallboard staggers four trajectories and keeps them visible together', () 
     draw: flight => rendered.push(flight.started),
     records:[
       {...history, client_ip:'45.138.12.88', city:'香港上环', country:'HK', lat:22.32, lon:114.17},
-      ...Array.from({length:3}, (_, i) => ({...history, req_id:String(i)})),
+      ...Array.from({length:3}, (_, i) => ({...history, req_id:String(i), client_ip:'203.0.113.' + (10+i)})),
     ],
   });
   vm.runInContext(readFileSync(path.join(__dirname, '../internal/web/screen-events.js'), 'utf8'), context);
+  context.document = {documentElement: {dataset: {theme: 'light'}}};
+  vm.runInContext(html.slice(html.indexOf('const mapPalettes ='), html.indexOf('const axis = color')), context);
   vm.runInContext(html.slice(start,end), context);
   vm.runInContext(`
     dot = () => {};
     drawFlight = ((paint) => (...args) => { draw(args[0]); paint(...args); })(drawFlight);
     timeline.mergeHistory(records);
     feedDirty = false;
-    for (const event of timeline.recent) feedRows.set(event.key, {classList:{toggle() {}}, getBoundingClientRect:()=>({})});
   `, context);
   for (const [at, wanted] of [[2100,[2100]], [2340,[2100,2340]], [2580,[2100,2340,2580]], [2820,[2100,2340,2580,2820]]]) {
     vm.runInContext(`frame(${at})`, context);
@@ -198,7 +219,7 @@ test('latest arrivals remain visible when a burst shares the same timestamp', ()
 
 test('replay fills four slots and rotates through distinct history', () => {
   const screen = timeline();
-  const records = Array.from({length: 5}, (_, index) => ({...history, req_id: String(index)}));
+  const records = Array.from({length: 5}, (_, index) => ({...history, req_id: String(index), client_ip:'203.0.113.' + (10+index)}));
   screen.mergeHistory(records);
   const ids = cues => Array.from(cues, cue => cue.event.req_id);
   assert.deepEqual(ids(screen.take(2100, 4)), ['0', '1', '2', '3']);
@@ -208,7 +229,7 @@ test('replay fills four slots and rotates through distinct history', () => {
 test('live bursts fill free slots in arrival order and defer replay', () => {
   const screen = timeline();
   screen.mergeHistory([history]);
-  for (let i = 0; i < 5; i++) screen.addLive({...live, req_id: String(i)}, 1600 + i);
+  for (let i = 0; i < 5; i++) screen.addLive({...live, req_id: String(i), ip:'198.51.100.' + (10+i)}, 1600 + i);
   assert.equal(screen.take(1650, 0).length, 0);
   const batch = screen.take(1650, 4);
   assert.deepEqual(Array.from(batch, cue => cue.event.req_id), ['0', '1', '2', '3']);
@@ -220,9 +241,33 @@ test('live bursts fill free slots in arrival order and defer replay', () => {
   assert.equal(screen.take(4100, 4)[0]?.mode, 'replay');
 });
 
+test('replay fills available routes with different IPs without consuming live list slots', () => {
+  const screen = timeline();
+  screen.mergeHistory([
+    history, {...history, req_id:'same-ip', url:'/another-url'},
+    {...history, req_id:'other-ip', client_ip:'203.0.113.6'},
+  ]);
+  const ips = Array.from(screen.take(2100,4), cue => cue.event.ip);
+  assert.deepEqual(ips, ['203.0.113.5','203.0.113.6']);
+  assert.equal(screen.liveRecent.length, 0);
+});
+
+test('distinct live requests share a map route while preserving both list rows', () => {
+  const screen = timeline();
+  screen.addLive(live, 100);
+  screen.addLive({...live, req_id:'second', url:'/checkout'}, 101);
+  assert.equal(screen.take(125,4).length, 1);
+  assert.equal(screen.liveRecent.length, 2);
+  screen.addLive({...live, req_id:'third'}, 140);
+  screen.addLive({...live, req_id:'other-ip', ip:'198.51.100.6'}, 141);
+  assert.deepEqual(Array.from(screen.take(145,3,[live.ip]), cue => cue.event.ip), ['198.51.100.6']);
+});
+
 test('history reports expired login and reconnects the wallboard after login', async () => {
   const page = readFileSync(path.join(__dirname, '../internal/web/screen.html'), 'utf8');
   const connection = { hidden: true, textContent: '' };
+  const mapStatus = { textContent: '' };
+  const count = { textContent: '—' };
   const streams = [];
   const polls = [];
   let status = 401;
@@ -234,7 +279,7 @@ test('history reports expired login and reconnects the wallboard after login', a
     }
   }
   const context = vm.createContext({
-    $: () => connection,
+    $: id => ({'#feed-connection':connection, '#map-history-status':mapStatus, '#m-events':count})[id],
     EventSource,
     console: { warn() {} },
     setInterval: poll => polls.push(poll),
@@ -245,7 +290,7 @@ test('history reports expired login and reconnects the wallboard after login', a
     timeline: { mergeHistory() {} },
     updateMapPoints() {},
     clearWallboardData() {},
-    feedDirty: false,
+    evCount: 0,
   });
   const start = page.indexOf('let historyLoading = false;');
   vm.runInContext(page.slice(start, page.indexOf('function loadVisualScript(', start)), context);
@@ -258,7 +303,14 @@ test('history reports expired login and reconnects the wallboard after login', a
   status = 200;
   await polls[0]();
   assert.equal(streams.length, 2);
-  assert.match(connection.textContent, /攻击日志/);
+  assert.equal(count.textContent, 0);
+  assert.match(connection.textContent, /正在重连/);
   streams[1].onopen();
   assert.equal(connection.hidden, true);
+  await new Promise(setImmediate);
+
+  status = 503;
+  await polls[0]();
+  assert.equal(connection.hidden, true);
+  assert.match(mapStatus.textContent, /地图回放日志暂不可用/);
 });

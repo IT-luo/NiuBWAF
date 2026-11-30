@@ -1,11 +1,59 @@
 package proxy
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"net/http"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	"niubwaf/internal/store"
 )
+
+func TestReadRequestBodyPreservesBytesAndErrors(t *testing.T) {
+	content := bytes.Repeat([]byte("a"), 2435)
+	for _, declared := range []int64{-1, 1024, 2435, 4096, 16 << 10} {
+		body, err := readRequestBody(bytes.NewReader(content), declared, false)
+		if err != nil || !bytes.Equal(body, content) {
+			t.Fatalf("declared=%d, bytes=%d, err=%v", declared, len(body), err)
+		}
+	}
+	bounded := http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(content)), 2048)
+	_, err := readRequestBody(bounded, 2048, false)
+	var tooLarge *http.MaxBytesError
+	if !errors.As(err, &tooLarge) || tooLarge.Limit != 2048 {
+		t.Fatalf("expected original size limit error, got %v", err)
+	}
+	truncated := io.MultiReader(bytes.NewReader(content[:800]), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if _, err := readRequestBody(truncated, 2435, false); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected the truncated input error, got %v", err)
+	}
+}
+
+func BenchmarkReadSmallRequestBody(b *testing.B) {
+	body := bytes.Repeat([]byte("a"), 2435)
+	for _, method := range []struct {
+		name string
+		read func(io.Reader) ([]byte, error)
+	}{
+		{"ReadAll", io.ReadAll},
+		{"Sized", func(r io.Reader) ([]byte, error) { return readRequestBody(r, int64(len(body)), false) }},
+	} {
+		b.Run(method.name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				reader := http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(body)), 16<<10)
+				buf, err := method.read(reader)
+				if err != nil || len(buf) != len(body) {
+					b.Fatalf("bytes=%d, err=%v", len(buf), err)
+				}
+			}
+		})
+	}
+}
 
 func TestBodyInspectLimit(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "body.db"))

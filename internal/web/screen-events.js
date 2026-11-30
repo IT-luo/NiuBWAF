@@ -7,6 +7,7 @@ const SCREEN_REPLAY_INTERVAL = 2100;
 class ScreenAttackTimeline {
   constructor() {
     this.recent = [];
+    this.liveRecent = [];
     this.history = [];
     this.unconfirmed = new Map();
     this.liveKeys = new Set();
@@ -27,7 +28,7 @@ class ScreenAttackTimeline {
     const { lat, lon } = raw;
     const located = Number.isFinite(lat) && Number.isFinite(lon) &&
       Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat !== 0 || lon !== 0);
-    return { ...raw, id, key, ts: String(raw.ts || ''), ip, status, located };
+    return { ...raw, id, key, ts: String(raw.ts || ''), ip, source: ip || key, status, located };
   }
 
   addLive(raw, now) {
@@ -37,6 +38,8 @@ class ScreenAttackTimeline {
     if (this.liveKeys.size > SCREEN_EVENT_LIMIT * 2) {
       this.liveKeys.delete(this.liveKeys.values().next().value);
     }
+    this.liveRecent.unshift(event);
+    if (this.liveRecent.length > SCREEN_EVENT_LIMIT) this.liveRecent.pop();
 
     this.unconfirmed.set(event.key, event);
     if (this.unconfirmed.size > SCREEN_EVENT_LIMIT) {
@@ -44,8 +47,14 @@ class ScreenAttackTimeline {
     }
     if (event.located) {
       this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
-      this.pending.push({ event, received: now });
-      if (this.pending.length > SCREEN_EVENT_LIMIT) this.pending.shift();
+      const queued = this.pending.find(cue => cue.event.source === event.source);
+      if (queued) {
+        queued.event = event;
+        queued.received = now;
+      } else {
+        this.pending.push({ event, received: now });
+        if (this.pending.length > SCREEN_EVENT_LIMIT) this.pending.shift();
+      }
     }
     this.updateRecent();
     return true;
@@ -82,19 +91,23 @@ class ScreenAttackTimeline {
   hasLive(now) {
     while (this.pending.length) {
       const {event, received} = this.pending[0];
-      if (now - received <= SCREEN_LIVE_MAX_AGE && this.recent.some(row => row.key === event.key)) return true;
+      if (now - received <= SCREEN_LIVE_MAX_AGE && this.liveRecent.some(row => row.key === event.key)) return true;
       this.pending.shift();
     }
     return false;
   }
 
-  take(now, slots) {
+  take(now, slots, activeSources = []) {
     if (slots <= 0) return [];
     const cues = [];
-    while (cues.length < slots && this.hasLive(now)) {
-      cues.push({ mode: 'live', event: this.pending.shift().event });
-    }
-    if (cues.length) {
+    const sources = new Set(activeSources);
+    if (this.hasLive(now)) {
+      while (cues.length < slots && this.hasLive(now)) {
+        const {event} = this.pending.shift();
+        if (sources.has(event.source)) continue;
+        sources.add(event.source);
+        cues.push({ mode: 'live', event });
+      }
       this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
       return cues;
     }
@@ -103,8 +116,10 @@ class ScreenAttackTimeline {
     if (!located.length) return cues;
     this.replayAfter = now + SCREEN_REPLAY_INTERVAL;
     const previous = located.findIndex(event => event.key === this.lastReplayed);
-    for (let i = 0; i < Math.min(slots, located.length); i++) {
+    for (let i = 0; i < located.length && cues.length < slots; i++) {
       const event = located[(previous + 1 + i) % located.length];
+      if (sources.has(event.source)) continue;
+      sources.add(event.source);
       cues.push({ mode: 'replay', event });
       this.lastReplayed = event.key;
     }

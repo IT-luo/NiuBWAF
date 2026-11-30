@@ -129,6 +129,9 @@ func (a *API) authed(r *http.Request) bool {
 	return ok
 }
 
+const consoleIdleTimeout = 10 * time.Minute
+const consoleIdleSeconds = int(consoleIdleTimeout / time.Second)
+
 func (a *API) authenticatedConsole(r *http.Request) (consoleIdentity, bool) {
 	ck, err := r.Cookie("niub_admin")
 	if err != nil {
@@ -136,7 +139,7 @@ func (a *API) authenticatedConsole(r *http.Request) (consoleIdentity, bool) {
 	}
 	if a.ConsoleSessionScope != "" {
 		session, err := a.Store.ConsoleSession(a.ConsoleSessionScope, ck.Value)
-		return consoleIdentity{Username: session.Username, Role: session.Role, MustChange: session.MustChange}, err == nil
+		return consoleIdentity{Username: session.Username, Role: session.Role, MustChange: session.MustChange, Expires: session.Expires}, err == nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -149,6 +152,7 @@ func (a *API) authenticatedConsole(r *http.Request) (consoleIdentity, bool) {
 		if !ok {
 			identity = consoleIdentity{Username: rootAccount, Role: roleAdmin}
 		}
+		identity.Expires = exp
 		return identity, true
 	}
 	a.deleteSessionLocked(ck.Value)
@@ -333,7 +337,7 @@ func (a *API) issueConsoleSession(identity consoleIdentity) (string, string) {
 	if a.identities == nil {
 		a.identities = map[string]consoleIdentity{}
 	}
-	a.sessions[session] = time.Now().Add(12 * time.Hour)
+	a.sessions[session] = time.Now().Add(consoleIdleTimeout)
 	a.csrfTokens[session] = csrf
 	a.identities[session] = identity
 	a.purgeExpiredSessionsLocked()
@@ -348,12 +352,48 @@ func (a *API) createConsoleSession(identity consoleIdentity, hash string) (strin
 	token := store.RandToken()
 	session := store.ConsoleSession{
 		Username: identity.Username, Role: identity.Role, MustChange: identity.MustChange,
-		CSRF: store.RandToken(), Expires: time.Now().Add(12 * time.Hour),
+		CSRF: store.RandToken(), Expires: time.Now().Add(consoleIdleTimeout),
 	}
 	if err := a.Store.SaveConsoleSession(a.ConsoleSessionScope, token, session, hash); err != nil {
 		return "", err
 	}
 	return token, nil
+}
+
+func (a *API) renewConsoleSession(w http.ResponseWriter, r *http.Request) {
+	cookie, err := r.Cookie("niub_admin")
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+	now := time.Now()
+	expires := now.Add(consoleIdleTimeout)
+	if a.ConsoleSessionScope != "" {
+		err := a.Store.RenewConsoleSession(a.ConsoleSessionScope, cookie.Value, now, expires)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusUnauthorized, "未登录")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "刷新登录会话失败")
+			return
+		}
+	} else {
+		a.mu.Lock()
+		previous := a.sessions[cookie.Value]
+		if !time.Now().Before(previous) {
+			a.deleteSessionLocked(cookie.Value)
+			a.mu.Unlock()
+			writeErr(w, http.StatusUnauthorized, "未登录")
+			return
+		}
+		if expires.After(previous) {
+			a.sessions[cookie.Value] = expires
+		}
+		a.mu.Unlock()
+	}
+	http.SetCookie(w, a.sessionCookie(cookie.Value, consoleIdleSeconds))
+	writeJSON(w, map[string]int64{"idle_remaining_ms": consoleIdleTimeout.Milliseconds()})
 }
 
 func (a *API) revokeConsoleSessions(username string) {
@@ -561,9 +601,9 @@ func (a *API) Handler(console http.Handler) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "创建登录会话失败")
 			return
 		}
-		http.SetCookie(w, a.sessionCookie(token, 43200))
+		http.SetCookie(w, a.sessionCookie(token, consoleIdleSeconds))
 		a.Store.Audit(name, "登录成功", key)
-		writeJSON(w, map[string]any{"ok": "true", "must_change": identity.MustChange, "username": name, "role": identity.Role})
+		writeJSON(w, map[string]any{"ok": "true", "must_change": identity.MustChange, "username": name, "role": identity.Role, "idle_remaining_ms": consoleIdleTimeout.Milliseconds()})
 	})
 
 	mux.HandleFunc("POST /api/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -602,7 +642,7 @@ func (a *API) Handler(console http.Handler) http.Handler {
 		if identity.Username == rootAccount && a.ConsoleSessionScope == "" {
 			identity.MustChange = a.Store.GetSetting("must_change_pass") == "on"
 		}
-		if identity.MustChange && r.URL.Path != "/api/csrf" && r.URL.Path != "/api/password" && r.URL.Path != "/api/me" {
+		if identity.MustChange && r.URL.Path != "/api/csrf" && r.URL.Path != "/api/password" && r.URL.Path != "/api/me" && r.URL.Path != "/api/session/activity" {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(403)
 			writeJSON(w, map[string]string{"error": "请先修改默认管理密码", "must_change": "true"})
@@ -656,7 +696,13 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case path == "/api/me" && r.Method == "GET":
-		writeJSON(w, consoleUser(r))
+		identity := consoleUser(r)
+		writeJSON(w, struct {
+			consoleIdentity
+			IdleRemainingMS int64 `json:"idle_remaining_ms"`
+		}{identity, max(0, time.Until(identity.Expires).Milliseconds())})
+	case path == "/api/session/activity" && r.Method == "POST":
+		a.renewConsoleSession(w, r)
 	case path == "/api/accounts" && (r.Method == "GET" || r.Method == "POST"):
 		a.listOrCreateAccount(w, r)
 	case strings.HasPrefix(path, "/api/accounts/") && (r.Method == "PUT" || r.Method == "DELETE"):
@@ -1192,14 +1238,23 @@ func (a *API) saveRule(w http.ResponseWriter, r *http.Request, id int64) {
 		writeErr(w, 400, "重定向地址无效（需 / 开头的站内路径或 http(s) 绝对地址，禁止 // 与 javascript:）")
 		return
 	}
-	if _, err := engine.CompileRule(engine.RuleDef{
+	compiled, err := engine.CompileRule(engine.RuleDef{
 		ID: cr.ID, SiteID: cr.SiteID, Name: cr.Name, Priority: cr.Priority,
 		Logic: cr.Logic, Conditions: cr.Conditions, Action: cr.Action, ActionParam: cr.ActionParam,
-	}); err != nil {
+	})
+	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	var err error
+	if compiled.AutoShield != nil {
+		if _, err := a.Store.GetSite(cr.SiteID); errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 400, "规则所属站点不存在")
+			return
+		} else if err != nil {
+			writeErr(w, 500, "读取规则所属站点失败")
+			return
+		}
+	}
 	if id == 0 {
 		err = a.Store.CreateRule(&cr)
 		a.audit(r, "新增自定义规则", fmt.Sprintf("%s action=%s site=%d", cr.Name, cr.Action, cr.SiteID))
@@ -1253,11 +1308,24 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 			entry.City = (proxy.GeoCity{Country: entry.Country, City: entry.City}).LocalizedCity()
 		}
 	}
-	writeJSON(w, map[string]any{"list": list, "total": total, "page": page, "size": size})
+	described := make([]describedAttackLog, 0, len(list))
+	for _, entry := range list {
+		described = append(described, describeAttackLog(entry))
+	}
+	writeJSON(w, map[string]any{"list": described, "total": total, "page": page, "size": size})
+}
+
+type describedAttackLog struct {
+	store.AttackLog
+	Description string `json:"description"`
+}
+
+func describeAttackLog(entry store.AttackLog) describedAttackLog {
+	return describedAttackLog{entry, proxy.AttackDescription(entry.Action, entry.RuleID, entry.Msg)}
 }
 
 type locatedAttackLog struct {
-	store.AttackLog
+	describedAttackLog
 	Lat *float64 `json:"lat,omitempty"`
 	Lon *float64 `json:"lon,omitempty"`
 }
@@ -1289,7 +1357,7 @@ func locateAttackLog(entry store.AttackLog, geo proxy.GeoCity) locatedAttackLog 
 		entry.City = geo.LocalizedCity()
 	}
 	lat, lon := geo.Coordinates()
-	located := locatedAttackLog{AttackLog: entry}
+	located := locatedAttackLog{describedAttackLog: describeAttackLog(entry)}
 	if (lat != 0 || lon != 0) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 {
 		located.Lat, located.Lon = &lat, &lon
 	}
@@ -1318,7 +1386,7 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writer := csv.NewWriter(bw)
-	if err := writer.Write([]string{"时间", "站点域名", "客户端IP", "国家", "城市", "方法", "URL", "动作", "规则ID", "描述", "严重级别", "状态码", "请求ID"}); err != nil {
+	if err := writer.Write([]string{"时间", "站点域名", "客户端IP", "国家", "城市", "方法", "URL", "动作", "规则ID", "描述", "严重级别", "状态码", "请求ID", "原始说明"}); err != nil {
 		return
 	}
 	cityOn := a.Proxy.Geo.CityAvailable()
@@ -1330,8 +1398,9 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 		}
 		return writer.Write([]string{
 			csvText(l.Ts), csvText(l.Domain), csvText(l.ClientIP), csvText(l.Country), csvText(l.City),
-			csvText(l.Method), csvText(l.URL), csvText(l.Action), strconv.Itoa(l.RuleID), csvText(l.Msg),
-			csvText(l.Severity), strconv.Itoa(l.Status), csvText(l.ReqID),
+			csvText(l.Method), csvText(l.URL), csvText(l.Action), strconv.Itoa(l.RuleID),
+			csvText(proxy.AttackDescription(l.Action, l.RuleID, l.Msg)), csvText(l.Severity),
+			strconv.Itoa(l.Status), csvText(l.ReqID), csvText(l.Msg),
 		})
 	})
 	writer.Flush()
@@ -1671,9 +1740,9 @@ func (a *API) changePass(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "密码已更新，请重新登录")
 		return
 	}
-	http.SetCookie(w, a.sessionCookie(token, 43200))
+	http.SetCookie(w, a.sessionCookie(token, consoleIdleSeconds))
 	a.audit(r, "修改控制台密码", "")
-	writeJSON(w, map[string]any{"ok": "true", "must_change": false})
+	writeJSON(w, map[string]any{"ok": "true", "must_change": false, "idle_remaining_ms": consoleIdleTimeout.Milliseconds()})
 }
 
 func (a *API) backupDir() string {
