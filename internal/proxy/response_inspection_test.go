@@ -19,6 +19,64 @@ import (
 	"niubwaf/internal/store"
 )
 
+func TestResponseBudgetReleasesPrefixBeforeTail(t *testing.T) {
+	p := &Proxy{}
+	budget, err := p.reserveResponseBuffer(512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := &bufferedResponseBody{
+		tail: io.NopCloser(strings.NewReader("tail")), budget: budget, prefix: []byte("prefix"),
+	}
+	t.Cleanup(func() { body.Close() })
+	prefix := make([]byte, len("prefix"))
+	if _, err := io.ReadFull(body, prefix); err != nil || string(prefix) != "prefix" || p.responseBytes.Load() != 0 {
+		t.Fatalf("prefix = %q, reserved = %d, read = %v", prefix, p.responseBytes.Load(), err)
+	}
+	if rest, err := io.ReadAll(body); err != nil || string(rest) != "tail" {
+		t.Fatalf("tail = %q, %v", rest, err)
+	}
+}
+
+func TestResponseBudgetRejectsOnlyBufferedResponsesAndRecovers(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: ready\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html><body>fixture</body></html>")
+	}))
+	defer origin.Close()
+	for _, site := range []store.Site{
+		{Name: "response inspection", Domain: "site.test", Upstream: origin.URL, Enabled: true, RespDetect: true},
+		{Name: "dynamic injection", Domain: "site.test", Upstream: origin.URL, Enabled: true, DynamicMode: "block"},
+		{Name: "inspection and injection", Domain: "site.test", Upstream: origin.URL, Enabled: true, RespDetect: true, DynamicMode: "block"},
+	} {
+		t.Run(site.Name, func(t *testing.T) {
+			p := newSecurityTestProxy(t, site, nil)
+			p.responseBytes.Store(responseBufferBudget)
+			busy := httptest.NewRecorder()
+			p.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "http://site.test/", nil))
+			if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") == "" || p.responseBytes.Load() != responseBufferBudget {
+				t.Fatalf("response budget exhausted: HTTP %d, reserved %d", busy.Code, p.responseBytes.Load())
+			}
+			stream := httptest.NewRecorder()
+			p.ServeHTTP(stream, httptest.NewRequest(http.MethodGet, "http://site.test/stream", nil))
+			if stream.Code != http.StatusOK || stream.Body.String() != "data: ready\n\n" {
+				t.Fatalf("budget blocked an unbuffered stream: HTTP %d", stream.Code)
+			}
+			p.responseBytes.Store(0)
+			ok := httptest.NewRecorder()
+			p.ServeHTTP(ok, httptest.NewRequest(http.MethodGet, "http://site.test/", nil))
+			if ok.Code != http.StatusOK || p.responseBytes.Load() != 0 {
+				t.Fatalf("response budget was not released: HTTP %d, reserved %d", ok.Code, p.responseBytes.Load())
+			}
+		})
+	}
+}
+
 func TestResponseInspectionPreservesPayloadAndReportsCoverage(t *testing.T) {
 	var compressed bytes.Buffer
 	zw := gzip.NewWriter(&compressed)
@@ -177,6 +235,7 @@ func TestProxyPreservesJSPResponseEncoding(t *testing.T) {
 }
 
 func TestDynamicResponseReportsSkipAndPreservesBody(t *testing.T) {
+	p := &Proxy{}
 	for _, tc := range []struct {
 		encoding string
 		size     int
@@ -190,7 +249,7 @@ func TestDynamicResponseReportsSkipAndPreservesBody(t *testing.T) {
 			"Content-Type": {"text/html"}, "Content-Encoding": {tc.encoding}, "Etag": {`"origin"`},
 		}, Body: io.NopCloser(strings.NewReader(body)), ContentLength: -1}
 		// Neither case should attempt to generate a token.
-		reason, err := (*Proxy)(nil).injectDynamicResponse(resp, httptest.NewRequest("GET", "/", nil), "", 0)
+		reason, err := p.injectDynamicResponse(resp, httptest.NewRequest("GET", "/", nil), "", 0)
 		if err != nil || reason != tc.reason || resp.Header.Get("ETag") != `"origin"` {
 			t.Fatalf("skip = %q, %v, headers=%v", reason, err, resp.Header)
 		}
@@ -198,6 +257,9 @@ func TestDynamicResponseReportsSkipAndPreservesBody(t *testing.T) {
 		resp.Body.Close()
 		if err != nil || string(actual) != body {
 			t.Fatal("skipped response changed upstream body")
+		}
+		if p.responseBytes.Load() != 0 {
+			t.Fatal("skipped response kept its buffer reservation after close")
 		}
 	}
 }

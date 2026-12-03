@@ -229,7 +229,7 @@ function route() {
   if (repTimer) { clearInterval(repTimer); repTimer = null; }
   if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
   const requested = location.hash.replace('#/', '').split('?')[0];
-  const views = {dashboard, traffic, posture, sites, logs, tuning, rules, ips, reputation, settings, certificates, operations, audit, accounts, profile};
+  const views = {dashboard, traffic, posture, sites, logs, tuning, rules, ips, reputation, settings, certificates, operations, audit, accounts, profile, alerts:alertSubscriptions};
   const view = Object.hasOwn(views, requested) && canOpen(requested) ? requested : 'dashboard';
   const nav = $('.sidebar nav');
   nav.querySelectorAll('a[data-view]').forEach(a => {
@@ -304,18 +304,24 @@ async function dashboard() {
     const recent = await api('/api/logs?size=8&attack_only=1');
     if (!trendEl.isConnected || $('#app').classList.contains('hidden')) return;
     renderLiveRows(recent.list || []);
-    liveES = new EventSource('/api/events');
-    liveES.onmessage = ev => {
-      const d = JSON.parse(ev.data);
-      if (d.type === 'qps') { qpsTick('q', d); return; }
-      if (d.type !== 'attack' || d.status === 200) return;
-      const tb = $('#live-body');
-      if (tb.querySelector('.empty')) tb.innerHTML = '';
-      tb.insertAdjacentHTML('afterbegin', liveRow(d));
-      while (tb.children.length > 12) tb.lastChild.remove();
+    const connectLive = () => {
+      const stream = liveES = new EventSource('/api/events');
+      stream.onmessage = ev => {
+        if (liveES !== stream) return;
+        const d = JSON.parse(ev.data);
+        if (d.type === 'qps') { qpsTick('q', d); return; }
+        if (d.type !== 'attack' || d.status === 200) return;
+        const tb = $('#live-body');
+        if (tb.querySelector('.empty')) tb.innerHTML = '';
+        tb.insertAdjacentHTML('afterbegin', liveRow(d));
+        while (tb.children.length > 12) tb.lastChild.remove();
+      };
     };
+    connectLive();
     dashTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') paint(false).catch(() => {});
+      if (document.visibilityState !== 'visible') return;
+      paint(false).catch(() => {});
+      if (liveES?.readyState === EventSource.CLOSED && trendEl.isConnected) connectLive();
     }, 10000);
   } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
 }
@@ -369,9 +375,21 @@ function attackDescriptionCell(event) {
     ${original ? `<div class="hint">原始说明 ${esc(original)}</div>` : ''}
     </details>`;
 }
+const countryDisplayNames = typeof Intl.DisplayNames === 'function'
+  ? new Intl.DisplayNames(['zh-CN'], {type:'region', fallback:'none'}) : null;
+
+function displayCountry(name, code) {
+  if (name) return name;
+  const region = String(code || '').toUpperCase();
+  if (region === 'HK') return '中国香港';
+  if (region === 'MO') return '中国澳门';
+  if (region === 'TW') return '中国台湾';
+  return /^[A-Z]{2}$/.test(region) ? countryDisplayNames?.of(region) || code : code;
+}
+
 function liveRow(d) {
   const ip = d.ip || d.client_ip;
-  const geo = [d.city, d.country].filter(Boolean).map(esc).join(' / ');
+  const geo = [...new Set([d.city, displayCountry(d.country_name, d.country)].filter(Boolean))].map(esc).join(' / ');
   return `<tr><td class="mono">${esc(d.ts)}</td><td>${esc(d.domain)}</td><td class="mono">${esc(ip)}${geo ? `<div class="hint">${geo}</div>` : ''}</td><td>${actionTag(d.action)}</td><td class="attack-description-cell">${attackDescriptionCell(d)}</td></tr>`;
 }
 function renderLiveRows(list) {
@@ -695,6 +713,7 @@ async function sites() {
       <td data-ingress-site="${esc(s.id)}">${ingressBadge(s, s.ingress)}</td>
       <td>
         <button class="btn ghost sm" data-site-action="ingress" data-id="${esc(s.id)}">接入验收</button>
+        <button class="btn ghost ops-action sm" data-site-action="diagnostics" data-id="${esc(s.id)}">站点诊断</button>
         ${canEditAPI ? `<button class="btn ghost sm" data-site-action="api" data-id="${esc(s.id)}">API 契约</button>` : ''}
         ${admin ? `<button class="btn ghost sm" data-site-action="upload" data-id="${esc(s.id)}">上传策略</button>` : ''}
         ${admin ? `<button class="btn ghost sm" data-site-action="edit" data-id="${esc(s.id)}">编辑</button>
@@ -711,6 +730,7 @@ async function sites() {
       else if (btn.dataset.siteAction === 'api') openAPIPolicy(s);
       else if (btn.dataset.siteAction === 'upload') openUploadPolicy(s);
       else if (btn.dataset.siteAction === 'ingress') openIngressVerification(s);
+      else if (btn.dataset.siteAction === 'diagnostics') openSiteDiagnostics(s);
     });
   } catch (e) { if (siteBody.isConnected && e.message !== '未登录') toast(e.message, true); }
 }
@@ -980,7 +1000,7 @@ function siteForm(s) {
     <label class="check"><input id="f-botstrict" type="checkbox" ${s.bot_strict ? 'checked' : ''}> 严格模式（搜索引擎爬虫也参与反爬判断）</label>
   </details>
   <details class="https-box" ${s.tls_configured ? 'open' : ''}>
-    <summary>HTTPS 证书配置（TLS 监听默认 :8443，按域名 SNI 匹配）</summary>
+    <summary>HTTPS 证书配置（按域名 SNI 匹配）</summary>
     <p class="hint">使用 DNS-01 自动签发和续期时，可在 <a href="#/certificates" onclick="closeModal()">证书管理</a> 中绑定此站点。</p>
     <p class="hint">${s.tls_configured ? '已配置手动证书。留空保留，替换时请同时提供证书和私钥。' : '配置手动证书时，请同时提供证书和私钥。'} 可选择 PEM 文件或粘贴内容，点击保存后才会提交。</p>
     <div class="form-row">
@@ -1067,17 +1087,20 @@ async function delSite(id, domain) {
 
 /* ---------------- 攻击日志 ---------------- */
 let logPage = 1;
+let appliedLogQuery = '';
 let logRows = [];
+let logGrouped = false;
 let logRequest = 0;
 async function logs() {
   const m = $('#main');
   m.innerHTML = pageHead('攻击日志', '检索防护事件，按请求 ID 定位拦截与回源结果',
-    `<button class="btn ghost" onclick="openRequestDiagnostic()">${ico('search')}请求诊断</button>`) + `
+    `<button class="btn ghost ops-action" onclick="openIPPolicyLookup($('#q-ip').value,$('#q-domain').value)">IP 策略查询</button>
+     <button class="btn ghost" onclick="openRequestDiagnostic()">${ico('search')}请求诊断</button>`) + `
   <div class="toolbar">
     <input id="q-ip" placeholder="客户端 IP">
     <input id="q-domain" placeholder="站点域名">
     <select id="q-action"><option value="">全部动作</option><option value="waf">WAF拦截</option><option value="semantic">语义检测</option><option value="reputation">信誉封禁</option><option value="cc">CC限频</option><option value="auto_shield">自动加盾</option><option value="blacklist">黑名单</option><option value="geo">地区限制</option><option value="resp">响应拦截</option><option value="custom">自定义规则</option><option value="dynamic">动态防护</option><option value="bot">Bot防护</option><option value="api_schema">API 契约</option></select>
-    <button class="btn" onclick="logPage=1;loadLogs()">${ico('search')}查询</button>
+    <button class="btn" onclick="searchAttackLogs()">${ico('search')}查询</button>
     <button class="btn ghost" onclick="exportCSV()">${ico('download')}导出 CSV</button>
     ${currentAccount.role === 'admin' ? `<details class="toolbar-more">
       <summary class="btn ghost">更多操作</summary>
@@ -1087,11 +1110,26 @@ async function logs() {
       </div>
     </details>` : ''}
   </div>
+  <div class="ops-view-controls"><label class="ops-switch"><input id="log-group-mode" type="checkbox" ${logGrouped ? 'checked' : ''} onchange="changeAttackLogMode(this.checked)">按事件归组</label>
+    <div id="log-group-summary" class="ops-summary" role="status" hidden></div></div>
   <div class="panel table-panel"><table>
-  <thead><tr><th>时间</th><th>站点</th><th>IP</th><th>国家</th><th>城市</th><th>方法</th><th>URL</th><th>动作</th><th>描述</th><th>状态</th><th>操作</th></tr></thead>
+  <thead id="log-head"><tr><th>时间</th><th>站点</th><th>IP</th><th>国家</th><th>城市</th><th>方法</th><th>URL</th><th>动作</th><th>描述</th><th>状态</th><th>操作</th></tr></thead>
   <tbody id="log-body"></tbody></table></div>
   <div class="pager" id="log-pager"></div>`;
+  searchAttackLogs();
+}
+function searchAttackLogs() {
+  logPage = 1;
+  appliedLogQuery = logQuery();
+  if (logGrouped) resetIncidentGroups();
   loadLogs();
+}
+function changeAttackLogMode(grouped) {
+  logGrouped = grouped;
+  $('#log-group-summary').hidden = true;
+  $('#log-body').innerHTML = emptyHTML(11, '正在读取攻击日志…');
+  $('#log-pager').textContent = '';
+  searchAttackLogs();
 }
 function logQuery() {
   return `ip=${encodeURIComponent($('#q-ip').value)}&domain=${encodeURIComponent($('#q-domain').value)}&action=${encodeURIComponent($('#q-action').value)}`;
@@ -1103,23 +1141,37 @@ async function loadLogs() {
   const page = logPage;
   const request = ++logRequest;
   try {
-    const d = await api(`/api/logs?page=${page}&size=20&${logQuery()}`);
+    if (logGrouped) {
+      const d = await loadIncidentGroups(page, appliedLogQuery);
+      if (!body.isConnected || request !== logRequest) return;
+      incidentGroupSnapshot = d.snapshot;
+      $('#log-head').innerHTML = '<tr><th colspan="3">最近发生 / 站点</th><th colspan="4">来源 IP</th><th>动作</th><th>命中规则</th><th>次数</th><th>操作</th></tr>';
+      body.innerHTML = incidentGroupTable(d);
+      renderAttackLogPager(pager, page, d.total_groups, d.size, '组');
+      return;
+    }
+    const d = await api(`/api/logs?page=${page}&size=20&${appliedLogQuery}`);
     if (!body.isConnected || request !== logRequest) return;
+    $('#log-group-summary').hidden = true;
+    $('#log-head').innerHTML = '<tr><th>时间</th><th>站点</th><th>IP</th><th>国家</th><th>城市</th><th>方法</th><th>URL</th><th>动作</th><th>描述</th><th>状态</th><th>操作</th></tr>';
     logRows = d.list;
     body.innerHTML = d.list.length ? d.list.map((l, i) => `<tr>
-      <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td class="mono">${esc(l.client_ip)}</td>
-      <td>${esc(l.country || '-')}</td><td>${esc(l.city || '-')}</td><td>${esc(l.method)}</td>
+      <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td><button class="ops-link mono" onclick="openIPPolicyLookup(logRows[${i}].client_ip,logRows[${i}].site_id)">${esc(l.client_ip)}</button></td>
+      <td>${esc(displayCountry(l.country_name, l.country) || '-')}</td><td>${esc(l.city || '-')}</td><td>${esc(l.method)}</td>
       <td class="mono url-cell" title="${esc(l.url)}">${esc(l.url)}</td>
       <td>${actionTag(l.action)}</td><td class="attack-description-cell">${attackDescriptionCell(l)}</td>
       <td class="mono">${l.status}</td>
-      <td>${l.req_id ? `<button class="btn ghost sm" onclick="openRequestDiagnostic(logRows[${i}].req_id)">诊断</button>` : ''}
+      <td>${incidentLogTools(l, 'logRows[' + i + ']')}
         ${l.rule_id > 0 && (l.action === 'waf' || l.action === 'resp' || l.action === 'semantic') ? `<button class="btn ghost sm" onclick="exclFromLog(${i})">豁免</button>` : ''}</td></tr>`).join('')
       : emptyHTML(11, '暂无记录');
-    const pages = Math.max(1, Math.ceil(d.total / d.size));
-    pager.innerHTML = `共 ${d.total} 条 · ${page}/${pages} 页
-      <button class="btn ghost sm" ${page <= 1 ? 'disabled' : ''} onclick="logPage--;loadLogs()">上一页</button>
-      <button class="btn ghost sm" ${page >= pages ? 'disabled' : ''} onclick="logPage++;loadLogs()">下一页</button>`;
+    renderAttackLogPager(pager, page, d.total, d.size, '条');
   } catch (e) { if (body.isConnected && request === logRequest && e.message !== '未登录') toast(e.message, true); }
+}
+function renderAttackLogPager(pager, page, total, size, unit) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  pager.innerHTML = `共 ${total} ${unit} · ${page}/${pages} 页
+    <button class="btn ghost sm" ${page <= 1 ? 'disabled' : ''} onclick="logPage--;loadLogs()">上一页</button>
+    <button class="btn ghost sm" ${page >= pages ? 'disabled' : ''} onclick="logPage++;loadLogs()">下一页</button>`;
 }
 
 function openRequestDiagnostic(reqID = '') {
@@ -1183,6 +1235,7 @@ async function clearAttackLogs() {
     const d = await api('/api/logs', {method: 'DELETE'});
     toast(`已清空 ${d.deleted} 条攻击日志`);
     logPage = 1;
+    if (logGrouped) resetIncidentGroups();
     loadLogs();
   } catch (e) { toast(e.message, true); }
 }
@@ -1410,7 +1463,7 @@ function changeRateMode() {
   }
   toggleActionParam();
 }
-function ruleForm(r) {
+function ruleForm(r, incident = null) {
   r = r || {name: '', site_id: 0, priority: 100, logic: 'and', conditions: '[]', action: 'block', action_param: '', enabled: true, shadow: true, note: ''};
   const auto = r.action === 'rate_limit' ? autoShieldParams(r.action_param) : null;
   const [rate, burst] = auto ? [auto.rate, auto.burst || ''] :
@@ -1419,8 +1472,9 @@ function ruleForm(r) {
   if (!cs.length) cs = [{field: 'path', op: 'prefix', value: '', name: ''}];
   const opts = ['<option value="0">全局（所有站点）</option>'].concat(
     ruleSites.map(s => `<option value="${s.id}" ${r.site_id === s.id ? 'selected' : ''}>${esc(s.domain)}</option>`)).join('');
-  $('#modal-root').innerHTML = `<div class="modal-mask" onclick="if(event.target===this)closeModal()"><div class="modal">
-  <h3>${r.id ? '编辑自定义规则' : '添加自定义规则'}</h3>
+  $('#modal-root').innerHTML = `<div class="modal-mask ${incident ? 'ops-drawer-mask' : ''}" onclick="if(event.target===this)closeModal()"><section class="modal ${incident ? 'ops-drawer' : ''}" role="dialog" aria-modal="true" aria-labelledby="rule-editor-title">
+  ${incident ? `<header class="ops-banner"><div><h3 id="rule-editor-title">从日志创建规则</h3><code>${esc(incident.method)} ${esc(incident.uri)}</code></div>
+    <button class="btn ghost sm" type="button" onclick="closeModal()">关闭</button></header>` : `<h3 id="rule-editor-title">${r.id ? '编辑自定义规则' : '添加自定义规则'}</h3>`}
   <div class="form-grid">
     <div class="form-row"><label>规则名称</label><input id="r-name" value="${esc(r.name)}"></div>
     <div class="form-row"><label>作用站点</label><select id="r-site">${opts}</select></div>
@@ -1432,7 +1486,7 @@ function ruleForm(r) {
       <option value="or" ${r.logic === 'or' ? 'selected' : ''}>任一满足（OR）</option></select></div>
   </div>
   <div class="form-row"><label>匹配条件</label><div id="r-conds">${cs.map(condRowHTML).join('')}</div>
-    <button class="btn ghost sm" type="button" onclick="addCondRow()" style="margin-top:8px">${ico('plus')}添加条件</button></div>
+    <button id="ops-add-condition" class="btn ghost sm" type="button" onclick="addCondRow()" style="margin-top:8px">${ico('plus')}添加条件</button></div>
   <div class="form-grid">
     <div class="form-row"><label>动作</label><select id="r-action" onchange="toggleActionParam()">
       <option value="block" ${r.action === 'block' ? 'selected' : ''}>拦截（403）</option>
@@ -1460,13 +1514,16 @@ function ruleForm(r) {
     </div>
   </div>
   <label class="check"><input id="r-enabled" type="checkbox" ${r.enabled ? 'checked' : ''}> 启用规则</label>
-  <label class="check"><input id="r-shadow" type="checkbox" ${r.shadow ? 'checked' : ''}> 影子模式（仅匹配统计，不执行动作；新建规则默认启用）</label>
+  <label class="check"><input id="r-shadow" type="checkbox" ${r.shadow ? 'checked' : ''} ${incident ? 'disabled' : ''}> 影子模式（仅匹配统计，不执行动作；新建规则默认启用）</label>
   <div class="form-row"><label>备注</label><input id="r-note" value="${esc(r.note || '')}"></div>
-  <div class="modal-actions"><button class="btn ghost" onclick="closeModal()">取消</button>
-  <button class="btn ghost" onclick="replayDraftFromForm(${r.id || 0})">用当前草稿回放</button>
-  <button class="btn" onclick="saveRule(${r.id || 0})">保存</button></div>
-  </div></div>`;
+  ${incident ? incidentSimulationPanel(incident) : ''}
+  <div class="modal-actions">${incident ? '<output id="ops-sim-result" class="ops-status ops-sim-result" aria-live="polite">待试跑</output>' : ''}
+  <button class="btn ghost" onclick="closeModal()">取消</button>
+  ${incident ? '<button class="btn ghost ops-action" id="ops-sim-run" type="button">试跑规则</button>' : `<button class="btn ghost" onclick="replayDraftFromForm(${r.id || 0})">用当前草稿回放</button>`}
+  <button class="btn ${incident ? 'ops-primary' : ''}" onclick="saveRule(${r.id || 0},this)">${incident ? '保存为影子规则' : '保存'}</button></div>
+  </section></div>`;
   toggleActionParam();
+  if (incident) wireIncidentSimulation($('.ops-drawer'), incident);
 }
 function readRuleForm(id = 0) {
   const conds = [...document.querySelectorAll('#r-conds .cond-row')].map(row => ({
@@ -1513,15 +1570,21 @@ function readRuleForm(id = 0) {
   if (!body.name) { toast('请填写规则名称', true); return null; }
   return body;
 }
-async function saveRule(id) {
+async function saveRule(id, button) {
   const body = readRuleForm(id);
   if (!body) return;
+  const incident = button?.closest('.ops-drawer');
+  if (incident) body.shadow = true;
   const previous = ruleCache.find(r => r.id === id);
   if (previous && previous.shadow && !body.shadow && !confirm('确认将影子规则切换为真实执行？启用后，匹配请求将执行该规则动作。')) return;
+  if (button) button.disabled = true;
   try {
     await api('/api/rules' + (id ? '/' + id : ''), {method: id ? 'PUT' : 'POST', body});
-    closeModal(); toast(body.shadow ? '影子规则已保存，仅进行评估统计' : '规则已保存，即时生效'); rules();
+    if (!incident || incident.isConnected) closeModal();
+    toast(body.shadow ? '影子规则已保存，仅进行评估统计' : '规则已保存，即时生效');
+    if (!incident) rules();
   } catch (e) { toast(e.message, true); }
+  finally { if (button?.isConnected) button.disabled = false; }
 }
 async function delRule(id) {
   if (!confirm('确认删除该自定义规则？')) return;
@@ -1833,7 +1896,7 @@ async function repLookup() {
       d.tor ? '<span class="tag red">Tor 出口</span>' : '',
       ...(d.threat_tags || []).map(t => `<span class="tag orange">${esc(t)}</span>`),
     ].filter(Boolean).join(' ') || '<span class="tag blue">无特殊标记</span>';
-    const geo = [d.country, d.region, d.city].filter(Boolean).map(esc).join(' / ') || '未知';
+    const geo = [...new Set([displayCountry(d.country_name, d.geo_country || d.country), d.region_name || d.region, d.city].filter(Boolean))].map(esc).join(' / ') || '未知';
     const asn = d.asn ? `AS${d.asn} ${esc(d.asn_org || '')}` : '未知';
     const isp = d.isp ? ` · ${esc(d.isp)}` : '';
     const threat = d.threat_provider ? `<div class="hint">付费情报 ${esc(d.threat_provider)} · 威胁评分 ${d.threat_score} · 标签 ${(d.threat_tags || []).map(esc).join(', ') || '无'}</div>` : '';
@@ -1882,6 +1945,7 @@ async function settings() {
     <p class="hint">仅填写实际前置代理的 IP 或 CIDR。公网入口须清理客户端自带的 X-Forwarded-For 和 X-Real-IP，并用连接来源重建转发头。WAF 从右向左检查完整的 X-Forwarded-For 链，无法识别客户端时使用直连 IP。没有 X-Forwarded-For 时才接受可信代理提供的单个 X-Real-IP。留空则始终使用直连 IP。</p>
   </div>
   <div class="panel"><h3>告警通知（攻击激增推送）</h3>
+    <a class="ops-link" href="#/alerts">配置告警订阅与查看投递</a>
     <div class="toolbar">
       <select id="alert-enabled"><option value="off">关闭</option><option value="on">启用</option></select>
       <label class="hint">阈值</label><input id="alert-threshold" type="number" min="1" style="width:80px"> 次
@@ -1999,17 +2063,43 @@ async function operations() {
       <div><dt>IP 地域 国家库</dt><dd id="ops-geo">—</dd></div>
     </dl>
   </div>
-  <div class="panel"><h3>运行巡检</h3>
-    <p class="hint">检查证书、上游健康状态、磁盘、备份和地域库。巡检通知使用<a href="#/settings">安全设置</a>中的告警配置。</p>
-    <div class="form-grid">${inspectionFieldsHTML()}</div>
-    <div class="toolbar" style="margin-top:12px">
-      <button class="btn" onclick="saveInspectionSettings()">保存巡检设置</button>
-      <button class="btn" id="inspection-run" onclick="runInspection()">立即巡检</button>
-      <button class="btn ghost" onclick="loadInspections()">${ico('refresh')}刷新结果</button>
-      <span class="tag" id="inspection-running">running：否</span><span class="hint" id="inspection-last">last：尚未加载</span>
+  <section class="panel inspection-panel" aria-labelledby="inspection-title">
+    <div class="inspection-header">
+      <div>
+        <h2 id="inspection-title">运行巡检</h2>
+        <p>检查证书、源站、磁盘、备份和地域库。</p>
+      </div>
+      <div class="inspection-actions">
+        <button class="btn" type="button" id="inspection-run" onclick="runInspection()">立即巡检</button>
+        <button class="btn ghost" type="button" onclick="loadInspections()">刷新结果</button>
+      </div>
     </div>
-    <div id="inspection-results" style="margin-top:12px"></div>
-  </div>
+    <div class="inspection-state">
+      <span class="tag blue" id="inspection-running">待命</span>
+      <span id="inspection-last">最近巡检：尚未加载</span>
+    </div>
+    <p class="inspection-feedback" id="inspection-feedback" role="status"></p>
+    <div id="inspection-results" aria-busy="true"><p>正在读取巡检结果…</p></div>
+    <section class="inspection-section" aria-labelledby="inspection-geo-title">
+      <div class="inspection-header">
+        <h3 id="inspection-geo-title">IP 离线库</h3>
+        <div class="inspection-actions">
+          <button class="btn ghost" type="button" id="geo-data-check" onclick="runGeoDataAction(false)" disabled>检查 IP 离线库更新</button>
+          <span id="geo-data-install-slot" hidden><button class="btn" type="button" id="geo-data-install" onclick="runGeoDataAction(true)" disabled>更新 IP 离线库</button></span>
+        </div>
+      </div>
+      <p id="inspection-geo-update" role="status">正在读取更新状态…</p>
+    </section>
+    <details class="inspection-section inspection-settings">
+      <summary>巡检设置</summary>
+      <p>巡检通知使用<a href="#/settings">安全设置</a>中的告警配置。</p>
+      <form id="inspection-settings-form" onsubmit="event.preventDefault(); saveInspectionSettings()">
+        <div class="form-grid">${inspectionFieldsHTML()}</div>
+        <button class="btn" type="submit" id="inspection-save" disabled>保存巡检设置</button>
+        <p class="inspection-feedback" id="inspection-settings-status" role="status">正在读取巡检设置…</p>
+      </form>
+    </details>
+  </section>
   <div class="panel"><h3>Prometheus 指标</h3>
     ${secretField('metrics_token', '抓取令牌')}
     <div class="toolbar">
@@ -2056,8 +2146,23 @@ async function operations() {
   </div>`;
   const runtime = $('#ops-runtime');
   restoreConfigImportUI();
+  inspectionSnapshot = null;
+  void loadInspections();
+  const settingsRequest = api('/api/settings').then(settings => {
+    if (runtime.isConnected) {
+      INSPECT_FIELDS.forEach(([key, , fallback]) => { $('#' + key).value = settings[key] ?? fallback; });
+      $('#inspection-save').disabled = false;
+      inspectionFeedback('', false, '#inspection-settings-status');
+    }
+    return settings;
+  }).catch(e => {
+    if (runtime.isConnected && e.message !== '未登录') {
+      inspectionFeedback('无法读取巡检设置，请重新打开运行维护。', true, '#inspection-settings-status');
+    }
+    throw e;
+  });
   try {
-    const [stats, settings, auditFeed] = await Promise.all([api('/api/stats'), api('/api/settings'), api('/api/audit/feed')]);
+    const [stats, settings, auditFeed] = await Promise.all([api('/api/stats'), settingsRequest, api('/api/audit/feed')]);
     if (!runtime.isConnected) return;
     $('#ops-version').textContent = stats.version === 'dev' ? '开发构建' : (stats.version || '未标记');
     $('#ops-crs').textContent = stats.crs_version || '—';
@@ -2071,9 +2176,11 @@ async function operations() {
     $('#audit-feed-state').textContent = auditFeed.enabled ? '采集已开启' : '采集已关闭';
     $('#audit-feed-enable').onclick = () => configureAuditFeed($('#audit-token').value.trim(), true);
     $('#audit-feed-disable').onclick = () => configureAuditFeed('', false);
-    INSPECT_FIELDS.forEach(([key, , fallback]) => { $('#' + key).value = settings[key] ?? fallback; });
-    await Promise.all([loadBackups(), loadInspections()]);
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
+    await loadBackups();
+  } catch (e) {
+    if (!runtime.isConnected || e.message === '未登录') return;
+    toast(e.message, true);
+  }
 }
 
 async function configureAuditFeed(token, enable) {
@@ -2253,72 +2360,215 @@ const INSPECT_FIELDS = [
   ['inspect_disk_free_percent', '磁盘最小可用比例', 10, 1, 90, '%'],
   ['inspect_disk_free_mb', '磁盘最小可用空间', 1024, 0, 1048576, 'MB'],
   ['inspect_backup_max_age_hours', '备份最大年龄', 26, 7, 8760, '小时'],
-  ['inspect_geoip_max_age_days', 'IP 地域 库最大年龄', 30, 1, 3650, '天'],
+  ['inspect_geoip_max_age_days', 'GeoIP 库最大年龄', 35, 1, 3650, '天'],
   ['inspect_ip2region_max_age_days', 'IP2Region 库最大年龄', 90, 1, 3650, '天'],
+  ['inspect_geo_warn_days', '地域库提前预警', 5, 0, 3650, '天，0 为关闭'],
   ['inspect_cooldown_sec', '同一发现通知冷却', 21600, 300, 604800, '秒'],
 ];
 function inspectionFieldsHTML() {
-  return INSPECT_FIELDS.map(([key, label, , min, max, unit]) => `<div class="form-row"><label>${label}</label><div class="toolbar"><input id="${key}" type="number" min="${min}" max="${max}" step="1" style="width:120px"><span class="hint">${unit}（${min}–${max}）</span></div></div>`).join('');
+  return INSPECT_FIELDS.map(([key, label, , min, max, unit]) => `<div class="form-row"><label for="${key}">${label}</label><div class="inspection-field"><input id="${key}" type="number" required min="${min}" max="${max}" step="1" aria-describedby="${key}-range"><span id="${key}-range">${unit}（${min}–${max}）</span></div></div>`).join('');
 }
 async function saveInspectionSettings() {
+  const button = $('#inspection-save');
+  if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+  button.setAttribute('aria-disabled', 'true');
+  inspectionFeedback('正在保存巡检设置…', false, '#inspection-settings-status');
   const body = {};
   INSPECT_FIELDS.forEach(([key]) => { body[key] = $('#' + key).value; });
   try {
     await api('/api/settings', {method: 'PUT', body});
-    toast('九项巡检设置已保存');
-  } catch (e) { toast(e.message, true); }
+    if (button.isConnected) inspectionFeedback('巡检设置已保存。', false, '#inspection-settings-status');
+  } catch (e) {
+    if (button.isConnected) inspectionFeedback('保存失败：' + e.message, true, '#inspection-settings-status');
+  } finally { button.removeAttribute('aria-disabled'); }
 }
 let inspectionRunning = false;
 let inspectionSnapshot = null;
+let geoDataAction = null;
+let geoDataRevision = 0;
+let inspectionRunRevision = 0;
+let inspectionReadSequence = 0;
 function inspectionTime(value) {
   if (!value || String(value).startsWith('0001-')) return '尚未运行';
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString();
 }
+function inspectionFeedback(message, error = false, selector = '#inspection-feedback') {
+  const node = $(selector);
+  if (!node) return;
+  node.textContent = message;
+  node.classList.toggle('inspection-error', error);
+}
 function updateInspectionStatus() {
   const running = $('#inspection-running'), last = $('#inspection-last'), btn = $('#inspection-run');
-  if (running) { running.textContent = inspectionRunning ? 'running：是（巡检中）' : 'running：否'; running.className = 'tag ' + (inspectionRunning ? 'orange' : 'on'); }
-  if (last) last.textContent = 'last：' + inspectionTime(inspectionSnapshot && inspectionSnapshot.last_run);
-  if (btn) { btn.disabled = inspectionRunning; btn.textContent = inspectionRunning ? '巡检中…' : '立即巡检'; }
+  if (running) { running.textContent = inspectionRunning ? '巡检中' : '待命'; running.className = 'tag ' + (inspectionRunning ? 'orange' : 'blue'); }
+  if (last && inspectionSnapshot) last.textContent = '最近巡检：' + inspectionTime(inspectionSnapshot.last_run);
+  if (btn) { btn.setAttribute('aria-disabled', String(inspectionRunning)); btn.textContent = inspectionRunning ? '巡检中…' : '立即巡检'; }
+}
+function geoDataSelection() {
+  const update = inspectionSnapshot?.geo_update;
+  const selection = {};
+  if (update?.latest && update.latest > (inspectionSnapshot.active_geo_bundle || '')) selection.version = update.latest;
+  if (update?.xdb?.latest && update.xdb.latest !== update.xdb.active) selection.xdb_version = update.xdb.latest;
+  return selection;
+}
+function renderGeoDataUpdate() {
+  const geoUpdate = $('#inspection-geo-update');
+  if (!geoUpdate) return;
+  const check = $('#geo-data-check');
+  const install = $('#geo-data-install');
+  const update = inspectionSnapshot?.geo_update;
+  const active = inspectionSnapshot?.active_geo_bundle || '';
+  const selection = geoDataSelection();
+  const available = !!(selection.version || selection.xdb_version);
+  const canInstall = available && update?.signed_updates !== false;
+  check.disabled = !update || !!geoDataAction;
+  $('#geo-data-install-slot').hidden = !available;
+  install.disabled = !canInstall || !!geoDataAction;
+  install.textContent = selection.version && !selection.xdb_version ? '更新至 ' + selection.version : '更新 IP 离线库';
+  const status = ['生效版本：' + (active || '未知')];
+  if (geoDataAction) status.push(geoDataAction === 'install' ? '正在下载、校验并切换…' : '正在检查更新…');
+  if (update) {
+    status.push('最近检查：' + inspectionTime(update.last_check));
+    if (selection.version) status.push('可用新版：' + selection.version);
+    else if (update.latest) status.push('当前已是最新可用版本');
+    if (update.error) status.push('操作失败：' + update.error);
+    if (available && !canInstall) status.push('在线安装需要配置签名镜像和可信公钥');
+    if (update.xdb) {
+      status.push('ip2region：' + (update.xdb.active?.slice(0, 12) || '未启用在线版本'));
+      if (selection.xdb_version) status.push('ip2region 可用新版：' + selection.xdb_version.slice(0, 12));
+      if (update.xdb.error) status.push('ip2region 更新失败：' + update.xdb.error);
+    }
+  }
+  geoUpdate.textContent = status.join('\n');
+}
+async function runGeoDataAction(install) {
+  if (geoDataAction || !inspectionSnapshot?.geo_update) return;
+  const selection = geoDataSelection();
+  const {version, xdb_version} = selection;
+  if (install && ((!version && !xdb_version) || inspectionSnapshot.geo_update.signed_updates === false)) return;
+  const account = currentAccount;
+  const panel = $('#inspection-geo-update');
+  const runRevision = inspectionRunRevision;
+  geoDataAction = install ? 'install' : 'check';
+  renderGeoDataUpdate();
+  try {
+    const snapshot = await api(install ? '/api/geo-data/update' : '/api/geo-data/check', {
+      method: 'POST',
+      body: install ? selection : undefined,
+    });
+    if (currentAccount !== account) return;
+    if ($('#inspection-geo-update') !== panel) {
+      if ($('#inspection-geo-update')) await loadInspections();
+      return;
+    }
+    ++geoDataRevision;
+    ++inspectionReadSequence;
+    const currentRunTime = Date.parse(inspectionSnapshot?.last_run);
+    const responseRunTime = Date.parse(snapshot.last_run);
+    if (inspectionSnapshot && (currentRunTime > responseRunTime ||
+      (!(responseRunTime > currentRunTime) && runRevision !== inspectionRunRevision))) {
+      renderInspectionSnapshot({...inspectionSnapshot, geo_update: snapshot.geo_update, active_geo_bundle: snapshot.active_geo_bundle});
+    } else {
+      renderInspectionSnapshot(snapshot);
+    }
+    toast(install ? (xdb_version ? 'IP 离线库已更新' : 'IP 离线库 ' + version + ' 已生效') : 'IP 离线库检查完成');
+  } catch (e) {
+    if (currentAccount !== account || $('#inspection-geo-update') !== panel) return;
+    toast(e.message, true);
+    await loadInspections();
+  } finally {
+    geoDataAction = null;
+    renderGeoDataUpdate();
+  }
 }
 function renderInspectionSnapshot(snapshot) {
   inspectionSnapshot = snapshot || {last_run: '', findings: [], errors: []};
   updateInspectionStatus();
+  renderGeoDataUpdate();
   const box = $('#inspection-results');
   if (!box) return;
   const findings = Array.isArray(inspectionSnapshot.findings) ? inspectionSnapshot.findings : [];
   const errors = Array.isArray(inspectionSnapshot.errors) ? inspectionSnapshot.errors : [];
-  box.innerHTML = `<div class="sub-h">Findings（${findings.length}）</div>
-    <div class="table-scroll"><table><thead><tr><th>级别</th><th>类型 / Key</th><th>资源</th><th>发现</th><th>首次 / 最近</th></tr></thead><tbody>
-    ${findings.length ? findings.map(f => {
+  box.setAttribute('aria-busy', 'false');
+  const checked = inspectionSnapshot.last_run && !String(inspectionSnapshot.last_run).startsWith('0001-');
+  box.innerHTML = `<section class="inspection-section" aria-labelledby="inspection-findings-title">
+    <h3 id="inspection-findings-title">活动发现 <span>${findings.length} 项</span></h3>
+    ${findings.length ? `<ul class="inspection-list" role="list">${findings.map(f => {
       const cls = f.severity === 'critical' ? 'red' : f.severity === 'warning' ? 'orange' : 'blue';
-      return `<tr><td><span class="tag ${cls}">${esc(f.severity)}</span></td><td>${esc(f.kind)}<div class="hint mono">${esc(f.key)}</div></td><td>${esc(f.resource)}</td><td>${esc(f.message)}</td><td class="mono">${esc(inspectionTime(f.first))}<br>${esc(inspectionTime(f.last))}</td></tr>`;
-    }).join('') : emptyHTML(5, '暂无活动发现')}
-    </tbody></table></div>
-    <div class="sub-h" style="margin-top:12px">Errors（${errors.length}）</div>
-    <div class="table-scroll"><table><thead><tr><th>来源</th><th>资源</th><th>错误</th><th>时间</th></tr></thead><tbody>
-    ${errors.length ? errors.map(e => `<tr><td>${esc(e.source)}</td><td>${esc(e.resource || '-')}</td><td>${esc(e.message)}</td><td class="mono">${esc(inspectionTime(e.time))}</td></tr>`).join('') : emptyHTML(4, '暂无巡检错误')}
-    </tbody></table></div>`;
+      const severity = f.severity === 'critical' ? '严重' : f.severity === 'warning' ? '警告' : (f.severity || '提示');
+      return `<li class="inspection-entry">
+        <div class="inspection-entry-title"><span class="tag ${cls}">${esc(severity)}</span><h4>${esc(f.resource || f.kind)}</h4></div>
+        <p>${esc(f.message)}</p>
+        <dl class="inspection-meta">
+          <div><dt>首次发现</dt><dd>${esc(inspectionTime(f.first))}</dd></div>
+          <div><dt>最近发现</dt><dd>${esc(inspectionTime(f.last))}</dd></div>
+          <div class="inspection-key"><dt>类型 / 标识</dt><dd><code>${esc(f.kind)} · ${esc(f.key)}</code></dd></div>
+        </dl>
+      </li>`;
+    }).join('')}</ul>` : `<p>${checked ? '暂无活动发现。' : '尚未执行巡检，可点击「立即巡检」查看结果。'}</p>`}
+    </section>
+    <section class="inspection-section" aria-labelledby="inspection-errors-title">
+      <h3 id="inspection-errors-title">巡检错误 <span>${errors.length} 项</span></h3>
+      ${errors.length ? `<ul class="inspection-list" role="list">${errors.map(e => `<li class="inspection-entry">
+        <h4>${esc(e.resource || e.source || '巡检项')}</h4><p>${esc(e.message)}</p>
+        <dl class="inspection-meta">
+          <div><dt>来源</dt><dd>${esc(e.source || '—')}</dd></div>
+          <div><dt>发生时间</dt><dd>${esc(inspectionTime(e.time))}</dd></div>
+        </dl>
+      </li>`).join('')}</ul>` : `<p>${checked ? '暂无巡检错误。' : '巡检完成后显示错误记录。'}</p>`}
+    </section>`;
 }
 async function loadInspections() {
+  const panel = $('#inspection-geo-update');
+  const account = currentAccount;
+  const sequence = ++inspectionReadSequence;
+  const current = () => sequence === inspectionReadSequence && currentAccount === account && $('#inspection-geo-update') === panel;
   updateInspectionStatus();
+  if (inspectionSnapshot) inspectionFeedback('正在刷新巡检结果…');
   try {
     const snapshot = await api('/api/inspections');
-    renderInspectionSnapshot(snapshot);
+    if (current()) {
+      const refreshing = !!inspectionSnapshot;
+      renderInspectionSnapshot(snapshot);
+      inspectionFeedback(refreshing ? '巡检结果已刷新。' : '');
+    }
   } catch (e) {
-    if (!$('#inspection-results') && e.message === '未登录') return;
-    toast(e.message, true);
+    if (current() && e.message !== '未登录') {
+      const box = $('#inspection-results');
+      if (box) {
+        box.setAttribute('aria-busy', 'false');
+        if (!inspectionSnapshot) box.textContent = '';
+      }
+      inspectionFeedback('无法读取巡检结果：' + e.message + '。可点击「刷新结果」重试。', true);
+    }
   }
 }
 async function runInspection() {
-  if (inspectionRunning) return toast('已有巡检正在运行');
+  if (inspectionRunning) return;
+  const panel = $('#inspection-geo-update');
+  const account = currentAccount;
+  const geoRevision = geoDataRevision;
+  const current = () => currentAccount === account && $('#inspection-geo-update') === panel;
   inspectionRunning = true;
   updateInspectionStatus();
+  inspectionFeedback('正在执行巡检…');
   try {
     const snapshot = await api('/api/inspections/run', {method: 'POST'});
+    if (!current()) {
+      if (currentAccount === account && $('#inspection-geo-update')) await loadInspections();
+      return;
+    }
+    ++inspectionReadSequence;
+    if (geoRevision !== geoDataRevision && inspectionSnapshot?.geo_update) {
+      // The patrol response may have been captured before a concurrent GeoIP update.
+      snapshot.geo_update = inspectionSnapshot.geo_update;
+      snapshot.active_geo_bundle = inspectionSnapshot.active_geo_bundle;
+    }
     renderInspectionSnapshot(snapshot);
-    toast('巡检已完成');
-  } catch (e) { toast(e.message, true); }
+    ++inspectionRunRevision;
+    inspectionFeedback('巡检已完成。');
+  } catch (e) { if (current()) inspectionFeedback('巡检失败：' + e.message, true); }
   finally { inspectionRunning = false; updateInspectionStatus(); }
 }
 

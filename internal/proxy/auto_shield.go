@@ -69,12 +69,17 @@ func (l *Limiter) purgeRetiredShields() {
 }
 
 func (l *Limiter) allowAutoShield(key string, rule *shieldRuleVersion, now time.Time) bool {
+	allowed, _ := l.checkAutoShield(key, rule, now)
+	return allowed
+}
+
+func (l *Limiter) checkAutoShield(key string, rule *shieldRuleVersion, now time.Time) (allowed, activated bool) {
 	shard := &l.shards[shardIndex(key)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	// A request holding the previous site snapshot cannot recreate its retired state.
 	if rule.retired.Load() {
-		return true
+		return true, false
 	}
 	if shard.shields == nil {
 		shard.shields = make(map[string]*list.Element)
@@ -118,7 +123,7 @@ func (l *Limiter) allowAutoShield(key string, rule *shieldRuleVersion, now time.
 		state.count++
 	}
 	if !isActive {
-		return true
+		return true, false
 	}
 	burst := policy.Burst
 	if burst == 0 {
@@ -127,7 +132,7 @@ func (l *Limiter) allowAutoShield(key string, rule *shieldRuleVersion, now time.
 	if state.bucket.last.IsZero() {
 		state.bucket = bucket{tokens: float64(burst), last: now}
 	}
-	return state.bucket.allow(now, policy.Rate, burst)
+	return state.bucket.allow(now, policy.Rate, burst), !wasActive
 }
 
 func (s *autoShieldState) advance(now time.Time) {

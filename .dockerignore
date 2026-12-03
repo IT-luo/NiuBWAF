@@ -3,5 +3,6 @@
 *.exe~
 niubwaf
 data/
+dist/
 test/
 docker-compose.yml

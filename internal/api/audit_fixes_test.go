@@ -97,7 +97,7 @@ func TestHistoricalAttackDescriptionConsistentAcrossViews(t *testing.T) {
 	const translated = "检测到 SQL 注入特征（SQL 注释符）"
 	const id = "0123456789ab"
 	if _, err := a.Store.DB.Exec(`INSERT INTO attack_logs(site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id)
-		VALUES(0,'site.example.test','192.0.2.1','','GET','/','waf',942440,?,'HIGH',403,?)`, original, id); err != nil {
+		VALUES(0,'site.example.test','192.0.2.1','SE','GET','/','waf',942440,?,'HIGH',403,?)`, original, id); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/api/logs", "/api/logs?screen=1"} {
@@ -105,6 +105,9 @@ func TestHistoricalAttackDescriptionConsistentAcrossViews(t *testing.T) {
 		a.logs(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), translated) || !strings.Contains(rec.Body.String(), original) {
 			t.Fatalf("%s did not provide both descriptions: %s", path, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"country":"SE"`) || !strings.Contains(rec.Body.String(), `"country_name":"瑞典"`) {
+			t.Fatalf("missing localized location in %s: %s", path, rec.Body.String())
 		}
 	}
 	d, err := a.historicalRequestDiagnostic(httptest.NewRequest(http.MethodGet, "/api/request-diagnostics?id="+id, nil), id)
@@ -114,8 +117,8 @@ func TestHistoricalAttackDescriptionConsistentAcrossViews(t *testing.T) {
 	rec := httptest.NewRecorder()
 	a.exportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/logs/export", nil))
 	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(rec.Body.String(), "\uFEFF"))).ReadAll()
-	if err != nil || len(rows) != 2 || len(rows[1]) != 14 || rows[1][9] != translated || rows[1][13] != original {
-		t.Fatalf("CSV should preserve the original in a separate column: %v, %v", rows, err)
+	if err != nil || len(rows) != 2 || len(rows[1]) != 15 || rows[1][3] != "瑞典" || rows[1][9] != translated || rows[1][13] != original || rows[1][14] != "SE" {
+		t.Fatalf("CSV should localize location and keep both the original description and country code: %v, %v", rows, err)
 	}
 	if _, err := a.Store.DB.Exec(`UPDATE attack_logs SET msg=? WHERE req_id=?`, "+示例 <sample>", id); err != nil {
 		t.Fatal(err)
@@ -123,7 +126,7 @@ func TestHistoricalAttackDescriptionConsistentAcrossViews(t *testing.T) {
 	rec = httptest.NewRecorder()
 	a.exportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/logs/export", nil))
 	rows, err = csv.NewReader(strings.NewReader(strings.TrimPrefix(rec.Body.String(), "\uFEFF"))).ReadAll()
-	if err != nil || len(rows) != 2 || len(rows[1]) != 14 || rows[1][13] != "'+示例 <sample>" {
+	if err != nil || len(rows) != 2 || len(rows[1]) != 15 || rows[1][13] != "'+示例 <sample>" {
 		t.Fatalf("CSV should write original explanations as literal text: %v, %v", rows, err)
 	}
 	report := reportAttackDescription(translated, "+示例 <sample>")

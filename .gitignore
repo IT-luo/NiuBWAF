@@ -4,6 +4,7 @@ data/
 # 构建产物
 /niubwaf
 /niubwaf-linux
+/dist/
 *.exe
 *.exe~
 *.test

@@ -122,8 +122,12 @@ func TestSecurityDynamicNonceCacheBoundedAndExpires(t *testing.T) {
 
 func TestSecurityDynamicTokenRotationSupportsSequentialWrites(t *testing.T) {
 	var upstreamHits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var originSawToken atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
+		if r.Header.Get(dynamicTokenHeader) != "" {
+			originSawToken.Store(true)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-NiuB-Dyn-Token", "upstream-controlled")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -151,6 +155,9 @@ func TestSecurityDynamicTokenRotationSupportsSequentialWrites(t *testing.T) {
 			t.Fatalf("第 %d 次响应未续发独立的新令牌: %q", i+1, next)
 		}
 		token = next
+	}
+	if originSawToken.Load() {
+		t.Fatal("动态令牌应在 WAF 边界终止")
 	}
 
 	replay := httptest.NewRecorder()

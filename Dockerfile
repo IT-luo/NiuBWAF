@@ -2,6 +2,7 @@
 FROM golang:1.26.11-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party/coraza ./third_party/coraza
 RUN go mod download
 COPY main.go http_services.go maintenance.go data_permissions*.go hot_upgrade*.go ./
 COPY internal ./internal
@@ -17,6 +18,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 WORKDIR /app
 COPY --from=builder /out/niubwaf /app/niubwaf
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+COPY third_party/coraza/LICENSE third_party/coraza/LOCAL-CHANGES.md /app/licenses/coraza/
 RUN mkdir -p /app/data \
     && chown niubwaf:niubwaf /app/data \
     && chmod +x /app/niubwaf /app/docker-entrypoint.sh
@@ -27,4 +29,5 @@ EXPOSE 8080 8443 9443
 
 USER niubwaf
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
+# The non-root container uses high ports internally. Compose publishes 80/443 on the host.
 CMD ["-proxy", ":8080", "-tls", ":8443", "-admin", ":9443", "-data", "/app/data"]

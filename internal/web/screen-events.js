@@ -3,6 +3,11 @@
 const SCREEN_EVENT_LIMIT = 60;
 const SCREEN_LIVE_MAX_AGE = 20000;
 const SCREEN_REPLAY_INTERVAL = 2100;
+const chinesePlacePattern = /\p{Script=Han}/u;
+
+function screenEventPlace(event) {
+  return event.city || event.country_name || event.country || '';
+}
 
 class ScreenAttackTimeline {
   constructor() {
@@ -62,19 +67,42 @@ class ScreenAttackTimeline {
 
   mergeHistory(rows) {
     const previous = new Map(this.recent.map(event => [event.key, event]));
+    const liveRows = new Map(this.liveRecent.map(event => [event.key, event]));
     this.history = [];
+    let labelsChanged = false;
     for (const row of rows) {
       const event = ScreenAttackTimeline.normalize(row);
       if (!event) continue;
       const known = this.unconfirmed.get(event.key) || previous.get(event.key);
-      if (known?.located && !event.located) {
-        Object.assign(event, { lat: known.lat, lon: known.lon, country: known.country, city: known.city });
-        event.located = true;
+      if (known && (!event.country || !known.country || event.country === known.country)) {
+        if (known.located && !event.located) {
+          Object.assign(event, { lat: known.lat, lon: known.lon, located: true });
+        }
+        event.country ||= known.country;
+        event.country_name ||= known.country_name;
+        if (chinesePlacePattern.test(known.city || '') && !chinesePlacePattern.test(event.city || '')) {
+          event.city = known.city;
+        } else if (!event.city && !event.country_name) {
+          event.city = known.city;
+        }
+      }
+      const live = liveRows.get(event.key);
+      if (live && (!event.country || !live.country || event.country === live.country)) {
+        const before = screenEventPlace(live);
+        if (event.city && (chinesePlacePattern.test(event.city) || !chinesePlacePattern.test(live.city || ''))) {
+          live.city = event.city;
+        } else if (!event.city && event.country_name && !chinesePlacePattern.test(live.city || '')) {
+          live.city = '';
+        }
+        live.country ||= event.country;
+        if (event.country_name) live.country_name = event.country_name;
+        labelsChanged ||= before !== screenEventPlace(live);
       }
       this.unconfirmed.delete(event.key);
       this.history.push(event);
     }
     this.updateRecent();
+    return labelsChanged;
   }
 
   updateRecent() {

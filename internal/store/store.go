@@ -47,6 +47,10 @@ type Store struct {
 
 	tMu     sync.Mutex
 	traffic map[trafficKey]trafficVal
+	// Serialize the switch between pending and committed batches with stats reads.
+	// Request accounting only uses tMu.
+	trafficStatsMu  sync.RWMutex
+	flushingTraffic map[trafficKey]trafficVal
 
 	logCh             chan *AttackLog
 	droppedAttackLogs atomic.Uint64
@@ -233,12 +237,18 @@ func (s *Store) flushLoop() {
 }
 
 func (s *Store) flush() {
+	s.trafficStatsMu.Lock()
 	s.tMu.Lock()
 	pending := s.traffic
 	s.traffic = map[trafficKey]trafficVal{}
 	s.tMu.Unlock()
+	s.flushingTraffic = pending
+	s.trafficStatsMu.Unlock()
 	if len(pending) > 0 {
 		if err := s.flushTraffic(pending); err != nil {
+			s.trafficStatsMu.Lock()
+			s.flushingTraffic = nil
+			s.trafficStatsMu.Unlock()
 			log.Printf("统计落盘失败，丢弃 %d 条聚合: %v", len(pending), err)
 		}
 	}
@@ -314,7 +324,13 @@ func (s *Store) flushTraffic(pending map[trafficKey]trafficVal) error {
 		tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	s.trafficStatsMu.Lock()
+	defer s.trafficStatsMu.Unlock()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.flushingTraffic = nil
+	return nil
 }
 
 // flushLogs 批量写入攻击日志，错误同样上报而非静默丢弃。
@@ -512,6 +528,12 @@ func (s *Store) migrate() error {
 	if _, err := s.DB.Exec(`ALTER TABLE attack_logs ADD COLUMN query_redacted INTEGER NOT NULL DEFAULT 0`); err != nil &&
 		!strings.Contains(err.Error(), "duplicate column name: query_redacted") {
 		return fmt.Errorf("迁移攻击日志脱敏字段: %w", err)
+	}
+	if err := s.migrateWallboardSessionOwners(); err != nil {
+		return err
+	}
+	if err := s.migrateAlertSubscriptions(); err != nil {
+		return err
 	}
 	if err := s.loadStartupSettings(); err != nil {
 		return fmt.Errorf("读取数据库设置: %w", err)
@@ -822,6 +844,11 @@ func (s *Store) ListSites() ([]Site, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) CountSites(ctx context.Context) (total, enabled int, err error) {
+	err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE enabled = 1) FROM sites`).Scan(&total, &enabled)
+	return total, enabled, err
+}
+
 func (s *Store) GetSite(id int64) (*Site, error) {
 	var t Site
 	err := s.DB.QueryRow(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at FROM sites WHERE id=?`, id).
@@ -1029,11 +1056,26 @@ func (s *Store) EachAttackForAnalytics(from, to time.Time, fn func(AttackLog)) e
 
 // EachLog 流式遍历攻击日志（不在内存累积），供 CSV 导出等大批量场景使用
 func (s *Store) EachLog(ip, domain, action string, fn func(*AttackLog) error) error {
+	return s.EachLogContext(context.Background(), ip, domain, action, fn)
+}
+
+func (s *Store) EachLogContext(ctx context.Context, ip, domain, action string, fn func(*AttackLog) error) error {
+	return s.EachLogWithProgress(ctx, ip, domain, action, nil, fn)
+}
+
+// EachLogWithProgress reports scanned entries even when the file filter excludes them.
+func (s *Store) EachLogWithProgress(ctx context.Context, ip, domain, action string, progress func(), fn func(*AttackLog) error) error {
 	where, args := logWhere(ip, domain, action)
 	if s.files != nil {
-		return s.walkMixedAttacks(context.Background(), where, args, "", true, matchFileAttacks(ip, domain, action), fn)
+		match := matchFileAttacks(ip, domain, action)
+		return s.walkMixedAttacks(ctx, where, args, "", true, func(entry *AttackLog) bool {
+			if progress != nil {
+				progress()
+			}
+			return match(entry)
+		}, fn)
 	}
-	rows, err := s.DB.Query(`SELECT id,ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id,query_redacted
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id,query_redacted
 		FROM attack_logs`+where+` ORDER BY id DESC`, args...)
 	if err != nil {
 		return err
@@ -1394,19 +1436,56 @@ type Stats struct {
 
 func (s *Store) Stats() Stats {
 	var st Stats
-	today := time.Now().Format("2006-01-02")
-	s.DB.QueryRow(`SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic WHERE minute LIKE ?`, today+"%").Scan(&st.TodayReqs, &st.TodayBlocks)
-	s.DB.QueryRow(`SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic`).Scan(&st.TotalReqs, &st.TotalBlocks)
-	s.tMu.Lock()
-	for k, v := range s.traffic {
-		st.TotalReqs += v.reqs
-		st.TotalBlocks += v.blocks
-		if strings.HasPrefix(k.minute, today) {
-			st.TodayReqs += v.reqs
-			st.TodayBlocks += v.blocks
+	now := time.Now()
+	today := now.Format(time.DateOnly)
+	tomorrow := now.AddDate(0, 0, 1).Format(time.DateOnly)
+	ctx := context.Background()
+	// Reserve a connection before locking so a writer can return the last one.
+	tx, snapshotErr := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if tx != nil {
+		defer tx.Rollback()
+	}
+	addBatch := func(batch map[trafficKey]trafficVal) {
+		for k, v := range batch {
+			st.TotalReqs += v.reqs
+			st.TotalBlocks += v.blocks
+			if strings.HasPrefix(k.minute, today) {
+				st.TodayReqs += v.reqs
+				st.TodayBlocks += v.blocks
+			}
 		}
 	}
+	s.trafficStatsMu.RLock()
+	if snapshotErr == nil {
+		// The first read pins the WAL snapshot. Pair it with the memory
+		// batches before permitting a flush to commit.
+		var exists bool
+		snapshotErr = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM traffic)`).Scan(&exists)
+	}
+	addBatch(s.flushingTraffic)
+	s.tMu.Lock()
+	addBatch(s.traffic)
 	s.tMu.Unlock()
+	s.trafficStatsMu.RUnlock()
+
+	// The full history scan runs against the pinned snapshot without
+	// blocking a writer from committing the batch captured above.
+	if snapshotErr == nil {
+		var persisted Stats
+		err := tx.QueryRowContext(ctx, `WITH today(reqs, blocks) AS (
+		SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic WHERE minute >= ? AND minute < ?
+	), total(reqs, blocks) AS (
+		SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic
+	)
+	SELECT today.reqs, today.blocks, total.reqs, total.blocks FROM today CROSS JOIN total`, today, tomorrow).
+			Scan(&persisted.TodayReqs, &persisted.TodayBlocks, &persisted.TotalReqs, &persisted.TotalBlocks)
+		if err == nil {
+			st.TodayReqs += persisted.TodayReqs
+			st.TodayBlocks += persisted.TodayBlocks
+			st.TotalReqs += persisted.TotalReqs
+			st.TotalBlocks += persisted.TotalBlocks
+		}
+	}
 	st.DroppedAttackLogs = s.droppedAttackLogs.Load()
 	return st
 }

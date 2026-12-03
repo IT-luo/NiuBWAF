@@ -9,22 +9,22 @@ import (
 	"time"
 )
 
-func TestFileModeReplayCanEvaluateLegacySQLiteQuery(t *testing.T) {
+func TestFileModeReplayRedactsLegacySQLiteQuery(t *testing.T) {
 	s := openFileLogStore(t)
 	if _, err := s.DB.Exec(`INSERT INTO attack_logs(site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id)
 		VALUES(1,'example.test','192.0.2.1','','GET',?,'waf',1,'','WARNING',403,'example')`, "/legacy?filter=example"); err != nil {
 		t.Fatal(err)
 	}
 	query := ReplayLogQuery{From: "2000-01-01 00:00:00", To: "2100-01-01 00:00:00", Limit: 1}
-	var got string
+	var got AttackLog
 	if _, err := s.QueryContext(context.Background(), query, func(log *AttackLog) error {
-		got = log.URL
+		got = *log
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got != "/legacy?filter=example" {
-		t.Fatalf("internal replay URL = %q", got)
+	if got.URL != "/legacy" || !got.QueryRedacted {
+		t.Fatalf("replay URL = %q, redacted = %v", got.URL, got.QueryRedacted)
 	}
 	logs, _, err := s.QueryLogs("", "", "", 1, 0)
 	if err != nil || len(logs) != 1 || logs[0].URL != "/legacy" || !logs[0].QueryRedacted {

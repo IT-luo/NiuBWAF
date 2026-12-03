@@ -2,6 +2,8 @@ module niubwaf
 
 go 1.26.11
 
+replace github.com/corazawaf/coraza/v3 v3.8.1 => ./third_party/coraza
+
 require (
 	github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.8.1
 	github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.2

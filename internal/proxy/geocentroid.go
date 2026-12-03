@@ -1,6 +1,11 @@
 package proxy
 
-import "strings"
+import (
+	"strings"
+
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
+)
 
 // 地理质心表：攻击轨迹弧线 / 国家榜坐标回退。
 // mmdb 城市库带经纬度；ip2region 仅中国省市名，故中国按省份质心回退，海外无城市记录时按国家质心回退。
@@ -38,9 +43,18 @@ var countryNames = map[string]string{
 	"UNKNOWN": "未知 / 内网",
 }
 
-func countryName(code string) string {
-	if n, ok := countryNames[code]; ok {
+// CountryDisplayName translates a country code for display while preserving unknown values.
+func CountryDisplayName(code string) string {
+	key := strings.ToUpper(strings.TrimSpace(code))
+	if n, ok := countryNames[key]; ok {
 		return n
+	}
+	if len(key) == 2 {
+		if region, err := language.ParseRegion(key); err == nil {
+			if name := display.SimplifiedChinese.Regions().Name(region); name != "" {
+				return name
+			}
+		}
 	}
 	return code
 }

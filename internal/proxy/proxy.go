@@ -141,9 +141,12 @@ type Proxy struct {
 	upstreamLimit     int
 	upstreamTransport *http.Transport
 	uploadBudget      uploadBudget
+	inspectionBytes   atomic.Int64
+	responseBytes     atomic.Int64
+	siteAuthInFlight  atomic.Int32
 	diagnostics       diagnosticCache
 	ingress           ingressVerifier
-	// HTTPSAddr 用于 HTTP→HTTPS 跳转时构造目标地址，如 ":8443"
+	// HTTPSAddr 提供 HTTP→HTTPS 跳转使用的对外端口。
 	HTTPSAddr string
 
 	reloadMu     sync.Mutex
@@ -166,11 +169,21 @@ type Proxy struct {
 	lastRepLogID atomic.Int64 // 上次信誉聚合时的最大攻击日志 ID，用于空闲跳过
 	repIdle      atomic.Int32 // 连续空闲周期计数
 
-	alertMu   sync.Mutex
-	lastAlert time.Time
+	alertMu             sync.Mutex
+	lastAlert           time.Time
+	lastSubscribedSpike time.Time
+	lastSiteSpike       map[int64]time.Time
+	shieldAlerts        map[int64]shieldAlert
+	shieldAlertDropped  uint64
+	shieldRoutesMu      sync.Mutex
+	shieldAlertSites    map[int64]bool
+	lastShield          map[int64]time.Time
 
 	backgroundMu   sync.Mutex
 	stopBackground context.CancelFunc
+	drainShield    chan struct{}
+	shieldDone     chan struct{}
+	cancelShield   context.CancelFunc
 }
 
 func New(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *IDCMatcher, tor *TorList, secret string) *Proxy {
@@ -198,6 +211,7 @@ func NewWithPausedBackgroundJobs(st *store.Store, eng *engine.Engine, geo *GeoIP
 	}
 	p.Hub.pauseRateFeed(true)
 	p.Reload()
+	p.RefreshShieldAlertRoutes()
 	go func() {
 		for range time.Tick(30 * time.Second) {
 			p.Reload()
@@ -219,15 +233,56 @@ func (p *Proxy) ResumeBackgroundJobs() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.stopBackground = cancel
 	p.Hub.pauseRateFeed(false)
+	p.RefreshShieldAlertRoutes()
 	go p.reputationLoop(ctx)
 	go p.alertLoop(ctx)
+	if p.shieldDone == nil {
+		shieldCtx, cancelShield := context.WithCancel(context.Background())
+		drain, done := make(chan struct{}), make(chan struct{})
+		p.drainShield, p.shieldDone, p.cancelShield = drain, done, cancelShield
+		go func() {
+			defer close(done)
+			p.shieldAlertLoop(shieldCtx, drain)
+		}()
+	}
 }
 
-// PauseBackgroundJobs stops scheduling alerts and reputation calculations
-// while a retiring worker continues to serve its established connections.
-func (p *Proxy) PauseBackgroundJobs() {
+// RetireBackgroundJobs stops active-worker jobs while letting this worker
+// deliver shield activations from its existing proxy connections.
+func (p *Proxy) RetireBackgroundJobs() {
 	p.backgroundMu.Lock()
 	defer p.backgroundMu.Unlock()
+	p.stopActiveJobs()
+}
+
+// PauseBackgroundJobs cancels background delivery immediately.
+func (p *Proxy) PauseBackgroundJobs() {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.FinishBackgroundJobs(ctx)
+}
+
+// FinishBackgroundJobs drains this worker's final shield batch before its store
+// closes. Process shutdown can cancel pending delivery through ctx.
+func (p *Proxy) FinishBackgroundJobs(ctx context.Context) {
+	p.backgroundMu.Lock()
+	defer p.backgroundMu.Unlock()
+	p.stopActiveJobs()
+	if p.shieldDone == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		p.cancelShield()
+	}
+	stop := context.AfterFunc(ctx, p.cancelShield)
+	close(p.drainShield)
+	<-p.shieldDone
+	stop()
+	p.cancelShield()
+	p.drainShield, p.shieldDone, p.cancelShield = nil, nil, nil
+}
+
+func (p *Proxy) stopActiveJobs() {
 	if p.stopBackground != nil {
 		p.stopBackground()
 		p.stopBackground = nil
@@ -727,7 +782,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.diagnostics.record(sw.diagnostic)
 			refHost, refPage := externalReferer(r.Referer(), metricSite)
 			p.Ana.Record(ReqStat{
-				IP: ip, Host: metricSite, Path: truncStr(r.URL.Path, pathMaxLen), Page: visitedPage(r.TLS != nil, metricSite, r.URL.EscapedPath()),
+				IP: ip, Host: metricSite, Path: truncStr(r.URL.Path, pathMaxLen), Page: visitedPage(p.requestUsesTLS(r), metricSite, r.URL.EscapedPath()),
 				UA: r.Header.Get("User-Agent"), Referer: refHost, RefererPage: refPage,
 				Status: sw.code, Blocked: metricBlocked,
 			})
@@ -780,7 +835,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if site.Enabled && site.HTTPRedirect && r.TLS == nil && p.HTTPSAddr != "" {
+	if site.Enabled && site.HTTPRedirect && p.HTTPSAddr != "" && !p.requestUsesTLS(r) {
 		if target := httpsRedirectHost(host, p.HTTPSAddr); target != "" {
 			sw.diagnostic.setWAFDecision("redirected", "站点配置将 HTTP 重定向至 HTTPS", "routing", 0)
 			http.Redirect(w, r, "https://"+target+r.URL.RequestURI(), http.StatusMovedPermanently)
@@ -925,7 +980,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if shieldRule != nil {
 		key := ip + "|" + strconv.FormatInt(site.ID, 10) + "|" + strconv.FormatInt(shieldRule.ID, 10)
-		if !p.Limiter.allowAutoShield(key, site.shieldVersions[shieldRule.ID], time.Now()) {
+		allowed, activated := p.Limiter.checkAutoShield(key, site.shieldVersions[shieldRule.ID], time.Now())
+		if activated {
+			p.queueShieldAlert(site.ID, site.Domain, shieldRule.ID)
+		}
+		if !allowed {
 			metricBlocked = true
 			metrics.Default.IncRateLimited("rule")
 			p.Store.AddTraffic(site.ID, true, 0)
@@ -991,6 +1050,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body []byte
+	var inspected *inspectedBody
 	if r.Body != nil && r.Body != http.NoBody {
 		largeUpload := matchedUpload && (r.ContentLength < 0 || r.ContentLength > defaultLimit)
 		if largeUpload {
@@ -1013,6 +1073,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer p.uploadBudget.release(key, reserve)
 			// 已知长度时按实际长度限制读取，分块上传按策略上限预留。
 			limit = reserve
+		} else {
+			if r.ContentLength > 0 {
+				limit = r.ContentLength
+			}
+			// Reserve a minimum for buffer growth and hold the reservation while
+			// inspection and origin retries can still use the buffered body.
+			reserve := max(limit, 4<<10)
+			if p.inspectionBytes.Add(reserve) > inspectionBodyBudget {
+				p.inspectionBytes.Add(-reserve)
+				metrics.Default.IncOverloadRejected("inspection_capacity")
+				sw.diagnostic.setWAFDecision("rejected", "在途请求体检测容量已满", "inspection_capacity", 0)
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "请求体检测繁忙，请稍后重试", http.StatusServiceUnavailable)
+				p.Store.AddTraffic(site.ID, false, 0)
+				return
+			}
+			inspected = &inspectedBody{release: func() { p.inspectionBytes.Add(-reserve) }}
+			defer inspected.finish()
 		}
 		boundedBody := http.MaxBytesReader(sw.ResponseWriter, r.Body, limit)
 		var err error
@@ -1020,7 +1098,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
-				if tooLarge.Limit != sw.diagnostic.BodyLimitBytes {
+				if largeUpload && tooLarge.Limit != sw.diagnostic.BodyLimitBytes {
 					sw.diagnostic.BodyLimitKind = "declared_upload"
 				}
 				sw.diagnostic.BodyLimitBytes = tooLarge.Limit
@@ -1035,8 +1113,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sw.diagnostic.BodyBytes = int64(len(body))
 		sw.diagnostic.BodyBytesKind = "read"
 		r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		switch {
+		case len(body) == 0:
+			r.Body, r.GetBody = http.NoBody, nil
+			inspected.finish()
+		case inspected != nil:
+			inspected.data = body
+			r.Body, _ = inspected.open()
+			defer r.Body.Close()
+			r.GetBody = inspected.open
+		default:
+			r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+			r.Body, _ = r.GetBody()
+		}
 		r.ContentLength = int64(len(body))
 		r.TransferEncoding = nil
 		r.Trailer = nil
@@ -1120,7 +1209,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	p.forwardWithDynToken(w, r, site, ip, reqID, true, nextDynToken)
+	requestInfo.Body = nil
+	p.forwardWithDynToken(w, r, site, ip, reqID, true, nextDynToken, inspected)
 }
 
 const (
@@ -1252,6 +1342,8 @@ func newUpstreamTransport(limit int) *http.Transport {
 
 var upstreamTransport = newUpstreamTransport(DefaultUpstreamConnections)
 
+const inspectionBodyBudget int64 = 32 << 20
+
 // bodyInspectLimit 返回请求体缓冲上限，完整检查还受引擎送检上限约束。
 func (p *Proxy) bodyInspectLimit() int64 {
 	kb := 2048
@@ -1302,16 +1394,74 @@ func isSafeRetryMethod(method string) bool {
 
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, site *cachedSite, ip, reqID string, countTraffic bool) {
 	if p.requireSiteAuth(w, r, site) {
-		p.forwardWithDynToken(w, r, site, ip, reqID, countTraffic, "")
+		p.forwardWithDynToken(w, r, site, ip, reqID, countTraffic, "", nil)
 	}
+}
+
+const maxSiteAuthChecks = 8
+
+// A trusted TLS terminator must replace, rather than append to, the incoming
+// X-Forwarded-Proto header. Direct HTTP clients cannot assert HTTPS.
+func (p *Proxy) requestUsesTLS(r *http.Request) bool {
+	directTLS := r.TLS != nil
+	proto := r.Header.Values("X-Forwarded-Proto")
+	if len(proto) != 1 {
+		return directTLS
+	}
+	scheme := strings.ToLower(strings.TrimSpace(proto[0]))
+	if scheme != "http" && scheme != "https" {
+		return directTLS
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return directTLS
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return directTLS
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, trusted := range p.trustedNet {
+		if trusted.Contains(ip) {
+			return scheme == "https"
+		}
+	}
+	return directTLS
 }
 
 func (p *Proxy) requireSiteAuth(w http.ResponseWriter, r *http.Request, site *cachedSite) bool {
 	if site.AuthUser == "" {
 		return true
 	}
+	if !p.requestUsesTLS(r) {
+		if sw, ok := w.(*statusWriter); ok {
+			sw.diagnostic.setWAFDecision("rejected", "站点身份认证要求 HTTPS", "site_auth_tls", 0)
+		}
+		http.Error(w, "403 Forbidden - NiuB WAF 站点身份认证要求 HTTPS", http.StatusForbidden)
+		p.Store.AddTraffic(site.ID, false, 0)
+		return false
+	}
 	if user, pass, ok := r.BasicAuth(); ok && subtle.ConstantTimeCompare([]byte(user), []byte(site.AuthUser)) == 1 {
-		if passOK, _ := store.VerifyPass(pass, site.AuthPass); passOK {
+		// PBKDF2 is CPU-bound. Leave capacity for proxy traffic and other sites.
+		limit := int32(max(1, min(runtime.GOMAXPROCS(0)/2, maxSiteAuthChecks)))
+		if p.siteAuthInFlight.Add(1) > limit {
+			p.siteAuthInFlight.Add(-1)
+			if sw, ok := w.(*statusWriter); ok {
+				sw.diagnostic.setWAFDecision("rejected", "站点身份认证繁忙", "site_auth_capacity", 0)
+			}
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "503 Service Unavailable - NiuB WAF 站点身份认证繁忙", http.StatusServiceUnavailable)
+			p.Store.AddTraffic(site.ID, false, 0)
+			return false
+		}
+		if r.Context().Err() != nil {
+			p.siteAuthInFlight.Add(-1)
+			return false
+		}
+		passOK, _ := store.VerifyPass(pass, site.AuthPass)
+		p.siteAuthInFlight.Add(-1)
+		if passOK {
 			return true
 		}
 	}
@@ -1324,7 +1474,7 @@ func (p *Proxy) requireSiteAuth(w http.ResponseWriter, r *http.Request, site *ca
 	return false
 }
 
-func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site *cachedSite, ip, reqID string, countTraffic bool, nextDynToken string) {
+func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site *cachedSite, ip, reqID string, countTraffic bool, nextDynToken string, inspected *inspectedBody) {
 	if r.Context().Err() != nil {
 		return
 	}
@@ -1362,6 +1512,11 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 			Transport:  transport,
 			BufferPool: &responseBuffers,
 			Rewrite: func(pr *httputil.ProxyRequest) {
+				if inspected != nil && pr.In.ContentLength > 0 {
+					// The body is fully buffered. Let the transport close its
+					// reader when the upload ends, even during a long response.
+					pr.Out.Body = pr.In.Body
+				}
 				// 保留原有上游路由行为：仅替换 scheme/host，不拼接上游路径。
 				pr.Out.URL.Scheme = t.u.Scheme
 				pr.Out.URL.Host = t.dialAddress
@@ -1379,7 +1534,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					"Forwarded", "X-Forwarded", "X-Forwarded-For", "X-Forwarded-Host",
 					"X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server",
 					"X-Forwarded-Ssl", "X-Original-Forwarded-For", "X-Real-IP",
-					requestDiagnosticHeader, ingressVerificationHeader,
+					requestDiagnosticHeader, ingressVerificationHeader, dynamicTokenHeader,
 				} {
 					pr.Out.Header.Del(h)
 				}
@@ -1388,7 +1543,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					pr.Out.Header.Del("Authorization")
 				}
 				proto := "http"
-				if pr.In.TLS != nil {
+				if p.requestUsesTLS(pr.In) {
 					proto = "https"
 				}
 				pr.Out.Header.Set("X-Forwarded-For", ip)
@@ -1413,7 +1568,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					return
 				}
 				upstreamErr = err
-				if !errors.Is(err, errDialQueueTimeout) && !errors.Is(err, errUpstreamBusy) {
+				if !errors.Is(err, errDialQueueTimeout) && !errors.Is(err, errUpstreamBusy) && !errors.Is(err, errResponseBudget) {
 					var timeout net.Error
 					if errors.As(err, &timeout) && timeout.Timeout() {
 						metrics.Default.IncUpstreamTimeout()
@@ -1421,7 +1576,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					t.recordFailure(err)
 				}
 				if nextDynToken != "" {
-					w.Header().Set("X-NiuB-Dyn-Token", nextDynToken)
+					w.Header().Set(dynamicTokenHeader, nextDynToken)
 					w.Header().Set("Cache-Control", "no-store")
 				}
 			},
@@ -1431,13 +1586,9 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 			if sw != nil {
 				sw.diagnostic.UpstreamStatus = resp.StatusCode
 			}
-			resp.Header.Del(requestDiagnosticHeader)
-			resp.Trailer.Del(requestDiagnosticHeader)
-			filterProxyCookies(resp.Header, "Set-Cookie", false)
-			// 续发令牌只由 WAF 生成，忽略上游伪造的同名响应头。
-			resp.Header.Del("X-NiuB-Dyn-Token")
+			filterOriginResponseHeaders(resp.Header)
 			if nextDynToken != "" {
-				resp.Header.Set("X-NiuB-Dyn-Token", nextDynToken)
+				resp.Header.Set(dynamicTokenHeader, nextDynToken)
 				resp.Header.Set("Cache-Control", "no-store")
 			}
 			if needResp {
@@ -1461,15 +1612,21 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 			// The proxy adds upstream headers to the existing response, so
 			// remove all upstream Server values before copying (including 101).
 			resp.Header.Del("Server")
-			resp.Trailer.Del("Server")
 			w.Header().Set("Server", publicServerName)
 			if needDyn {
 				reason, err := p.injectDynamicResponse(resp, r, ip, site.ID)
 				if sw != nil {
 					sw.diagnostic.DynamicSkipReason = reason
 				}
-				return err
+				if err != nil {
+					return err
+				}
 			}
+			filterOriginResponseTrailers(resp.Trailer)
+			if resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != nil && resp.Body != http.NoBody {
+				resp.Body = &originTrailerFilter{ReadCloser: resp.Body, response: resp}
+			}
+			inspected.finish()
 			return nil
 		}
 
@@ -1482,8 +1639,9 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 		}
 		rec := &countWriter{ResponseWriter: w}
 		t.serve(rp, rec, r)
-		// Trailers received at EOF may be added after ModifyResponse.
-		w.Header().Del(http.TrailerPrefix + "Server")
+		if inspected != nil && r.Body != nil {
+			_ = r.Body.Close()
+		}
 		if r.Context().Err() != nil {
 			return
 		}
@@ -1500,6 +1658,10 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 		}
 		if errors.Is(upstreamErr, errUpstreamBusy) {
 			p.writeUpstreamBusy(w, site.ID, nextDynToken, countTraffic, "dial_capacity")
+			return
+		}
+		if errors.Is(upstreamErr, errResponseBudget) {
+			p.writeUpstreamBusy(w, site.ID, nextDynToken, countTraffic, "response_budget")
 			return
 		}
 		// 请求体无法回卷时不再重试，避免向上游发送残缺请求
@@ -1525,11 +1687,15 @@ func (p *Proxy) writeUpstreamBusy(w http.ResponseWriter, siteID int64, nextDynTo
 	if sw, ok := w.(*statusWriter); ok {
 		sw.diagnostic.Source, sw.diagnostic.Outcome = "upstream", "rejected"
 		sw.diagnostic.Reason, sw.diagnostic.Module = "回源连接池繁忙，WAF 拒绝请求", reason
+		if reason == "response_budget" {
+			sw.diagnostic.Source = "waf"
+			sw.diagnostic.Reason = "响应缓冲额度已满"
+		}
 	}
 	metrics.Default.IncOverloadRejected(reason)
 	w.Header().Set("Retry-After", "1")
 	if nextDynToken != "" {
-		w.Header().Set("X-NiuB-Dyn-Token", nextDynToken)
+		w.Header().Set(dynamicTokenHeader, nextDynToken)
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	http.Error(w, "上游连接池繁忙，请稍后重试", http.StatusServiceUnavailable)
@@ -1565,8 +1731,37 @@ func filterProxyCookies(h http.Header, header string, request bool) {
 	}
 }
 
+// WallboardCookieName is reserved for the management wallboard.
+const WallboardCookieName = "niub_screen"
+
 func isProxyCookie(name string) bool {
-	return name == "niub_admin" || name == "niub_pass" || strings.HasPrefix(name, "niub_pass_")
+	return name == "niub_admin" || name == WallboardCookieName ||
+		name == "niub_pass" || strings.HasPrefix(name, "niub_pass_")
+}
+
+func filterOriginResponseHeaders(h http.Header) {
+	h.Del(requestDiagnosticHeader)
+	h.Del(dynamicTokenHeader)
+	h.Del("X-NiuB-WAF")
+	filterProxyCookies(h, "Set-Cookie", false)
+}
+
+func filterOriginResponseTrailers(h http.Header) {
+	filterOriginResponseHeaders(h)
+	h.Del("Server")
+}
+
+// The transport can populate additional trailer fields after ModifyResponse.
+// Filter them before ReverseProxy copies them to the client.
+type originTrailerFilter struct {
+	io.ReadCloser
+	response *http.Response
+}
+
+func (b *originTrailerFilter) Close() error {
+	err := b.ReadCloser.Close()
+	filterOriginResponseTrailers(b.response.Trailer)
+	return err
 }
 
 type countWriter struct {
@@ -1575,8 +1770,9 @@ type countWriter struct {
 }
 
 func (c *countWriter) WriteHeader(code int) {
-	if code >= 100 && code < 200 {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
 		// Informational responses bypass ReverseProxy.ModifyResponse.
+		filterOriginResponseHeaders(c.Header())
 		c.Header().Set("Server", publicServerName)
 	}
 	c.ResponseWriter.WriteHeader(code)
@@ -1695,7 +1891,7 @@ func (p *Proxy) logAttack(site *cachedSite, ip string, r *http.Request, action, 
 	}
 	p.Hub.Broadcast(map[string]any{
 		"type": eventType, "ts": nowStr(), "domain": site.Domain, "ip": ip,
-		"country": geo.Country, "city": geo.City, "method": r.Method, "url": l.URL,
+		"country": geo.Country, "country_name": CountryDisplayName(geo.Country), "city": geo.City, "method": r.Method, "url": l.URL,
 		"action": action, "rule_id": ruleID, "msg": msg, "description": AttackDescription(action, ruleID, msg),
 		"status": status, "lat": lat, "lon": lon, "req_id": reqID,
 	})

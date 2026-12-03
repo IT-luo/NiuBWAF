@@ -110,18 +110,33 @@ func TestSecuritySiteAuthOnAllForwardingPaths(t *testing.T) {
 			}
 			p.Reload()
 
+			insecure := httptest.NewRecorder()
+			cleartext := httptest.NewRequest("GET", "http://site.test/private", nil)
+			cleartext.Header.Set("X-Forwarded-Proto", "https")
+			p.ServeHTTP(insecure, cleartext)
+			if insecure.Code != http.StatusForbidden || insecure.Header().Get("WWW-Authenticate") != "" || len(requests) != 0 {
+				t.Fatalf("明文请求必须拒绝且不发起 Basic Auth 挑战，status=%d", insecure.Code)
+			}
+
 			unauthorized := httptest.NewRecorder()
-			p.ServeHTTP(unauthorized, httptest.NewRequest("GET", "http://site.test/private", nil))
+			p.ServeHTTP(unauthorized, httptest.NewRequest("GET", "https://site.test/private", nil))
 			if unauthorized.Code != http.StatusUnauthorized || len(requests) != 0 {
 				t.Fatalf("缺少认证时上游不可达, status=%d", unauthorized.Code)
 			}
 
-			req := httptest.NewRequest("GET", "http://site.test/private", nil)
+			req := httptest.NewRequest("GET", "https://site.test/private", nil)
 			req.SetBasicAuth("site-user", "test-only-password")
 			req.Header.Set("Cookie", "niub_admin=private; app=request; niub_pass_bot=private")
+			p.siteAuthInFlight.Store(maxSiteAuthChecks)
+			busy := httptest.NewRecorder()
+			p.ServeHTTP(busy, req.Clone(req.Context()))
+			if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "1" || len(requests) != 0 || p.siteAuthInFlight.Load() != maxSiteAuthChecks {
+				t.Fatalf("认证容量用尽时应返回可重试的 503，status=%d", busy.Code)
+			}
+			p.siteAuthInFlight.Store(0)
 			rec := httptest.NewRecorder()
 			p.ServeHTTP(rec, req)
-			if rec.Code != http.StatusNoContent || len(requests) != 1 {
+			if rec.Code != http.StatusNoContent || len(requests) != 1 || p.siteAuthInFlight.Load() != 0 {
 				t.Fatalf("合法认证请求未到达上游, status=%d", rec.Code)
 			}
 			got := <-requests
@@ -133,6 +148,90 @@ func TestSecuritySiteAuthOnAllForwardingPaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSiteAuthTrustedTLSProxyRequiresOneProtocol(t *testing.T) {
+	p := newSecurityTestProxy(t, store.Site{
+		Name: "protected", Domain: "site.test", Upstream: "http://127.0.0.1:1", Enabled: true,
+		AuthUser: "site-user", AuthPass: store.HashPass("test-only-password"),
+	}, nil)
+	if err := p.Store.SetSetting("trusted_proxies", "192.0.2.1/32"); err != nil {
+		t.Fatal(err)
+	}
+	p.Reload()
+	for _, tc := range []struct {
+		values []string
+		want   bool
+	}{
+		{[]string{"https"}, true},
+		{[]string{"https", "https"}, false},
+		{[]string{"https, http"}, false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://site.test/", nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Header["X-Forwarded-Proto"] = tc.values
+		if got := p.requestUsesTLS(req); got != tc.want {
+			t.Errorf("protocol %q: got %v, want %v", tc.values, got, tc.want)
+		}
+	}
+}
+
+func TestOriginResponseMetadataFiltering(t *testing.T) {
+	metadata := func(header http.Header) {
+		header.Set(requestDiagnosticHeader, "origin-metadata")
+		header.Set(dynamicTokenHeader, "origin-metadata")
+		header.Set("X-NiuB-WAF", "origin-metadata")
+		header.Set("Server", "origin")
+		header.Add("Set-Cookie", "niub_screen=fixture")
+		header.Add("Set-Cookie", "app=fixture")
+	}
+	assertFiltered := func(t *testing.T, header http.Header) {
+		t.Helper()
+		if header.Get(requestDiagnosticHeader) != "" || header.Get(dynamicTokenHeader) != "" || header.Get("X-NiuB-WAF") != "" {
+			t.Fatal("保留响应头应由 WAF 控制")
+		}
+		if cookies := header.Values("Set-Cookie"); len(cookies) != 1 || cookies[0] != "app=fixture" {
+			t.Fatalf("业务 Cookie 应保留，got %v", cookies)
+		}
+	}
+
+	t.Run("informational", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		metadata(rec.Header())
+		rec.Header().Set("Link", "</style.css>; rel=preload; as=style")
+		(&countWriter{ResponseWriter: rec}).WriteHeader(http.StatusEarlyHints)
+		header := rec.Result().Header
+		assertFiltered(t, header)
+		if header.Get("Server") != publicServerName || header.Get("Link") == "" {
+			t.Fatal("临时响应应保留业务提示和 WAF 服务标识")
+		}
+	})
+
+	t.Run("trailers", func(t *testing.T) {
+		resp := &http.Response{}
+		body := &originTrailerFilter{response: resp, ReadCloser: closeTrailerBody{close: func() {
+			resp.Trailer = make(http.Header)
+			metadata(resp.Trailer)
+			resp.Trailer.Set("Grpc-Status", "0")
+		}}}
+		if err := body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertFiltered(t, resp.Trailer)
+		if resp.Trailer.Get("Server") != "" || resp.Trailer.Get("Grpc-Status") != "0" {
+			t.Fatal("尾部字段应保留协议状态并过滤上游服务标识")
+		}
+	})
+}
+
+type closeTrailerBody struct {
+	io.Reader
+	close func()
+}
+
+func (b closeTrailerBody) Close() error {
+	b.close()
+	return nil
 }
 
 func TestSecurityBodyLimitsBeforeForwarding(t *testing.T) {

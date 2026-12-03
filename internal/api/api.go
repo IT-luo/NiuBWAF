@@ -20,16 +20,19 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"niubwaf/internal/certmgr"
 	"niubwaf/internal/engine"
+	"niubwaf/internal/geodata"
 	"niubwaf/internal/metrics"
 	"niubwaf/internal/monitor"
 	"niubwaf/internal/proxy"
@@ -37,30 +40,37 @@ import (
 )
 
 type Inspector interface {
-	Run(context.Context)
+	Run(context.Context) bool
 	Snapshot() monitor.Snapshot
 	RecordBackupResult(string, error) error
 }
 
 type API struct {
-	screenLocation screenLocation
-	Version        string
-	Certificates   *certmgr.Manager
-	Store          *store.Store
-	Proxy          *proxy.Proxy
-	Inspector      Inspector
-	AdminTLS       bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
-	DataDir        string // 数据目录，用于数据库热备份
+	screenLocation      screenLocation
+	screenScope         string
+	Version             string
+	Certificates        *certmgr.Manager
+	Store               *store.Store
+	Proxy               *proxy.Proxy
+	Inspector           Inspector
+	GeoDiscover         func(context.Context) error
+	GeoInstall          func(context.Context, geodata.Selection) (geodata.Selection, error)
+	AdminTLS            bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
+	DataDir             string // 数据目录，用于数据库热备份
+	ScreenEgressEnabled bool
 
 	ConsoleSessionScope string // non-empty for workers belonging to a running supervisor
 
-	accountMu  sync.RWMutex
-	mu         sync.Mutex
-	sessions   map[string]time.Time
-	identities map[string]consoleIdentity
-	csrfTokens map[string]string // session token -> CSRF token
-	eventDone  map[string]chan struct{}
-	fails      map[string]*loginFail
+	accountMu     sync.RWMutex
+	mu            sync.Mutex
+	sessions      map[string]time.Time
+	identities    map[string]consoleIdentity
+	csrfTokens    map[string]string // session token -> CSRF token
+	eventDone     map[string]chan struct{}
+	eventStreams  eventStreamSlots
+	fails         map[string]*loginFail
+	loginInFlight atomic.Int32
+	logExports    atomic.Int32
 }
 
 type loginFail struct {
@@ -71,7 +81,7 @@ type loginFail struct {
 }
 
 func New(st *store.Store, p *proxy.Proxy) *API {
-	return &API{Store: st, Proxy: p, sessions: map[string]time.Time{}, csrfTokens: map[string]string{}, fails: map[string]*loginFail{}}
+	return &API{Store: st, Proxy: p, screenScope: store.RandToken(), sessions: map[string]time.Time{}, csrfTokens: map[string]string{}, fails: map[string]*loginFail{}}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -198,7 +208,10 @@ func (a *API) PurgeExpiredSessions() {
 	a.mu.Unlock()
 }
 
-const loginMaxFails = 5
+const (
+	loginMaxFails       = 5
+	maxConsoleLoginJobs = 4
+)
 
 func remoteKey(r *http.Request) string {
 	host := r.RemoteAddr
@@ -554,6 +567,18 @@ func (a *API) Handler(console http.Handler) http.Handler {
 		if !decodeJSON(w, r, &body, loginBodyLimit) {
 			return
 		}
+		// Per-source throttling does not bound aggregate password and database work.
+		limit := int32(max(1, min(runtime.GOMAXPROCS(0)/2, maxConsoleLoginJobs)))
+		if a.loginInFlight.Add(1) > limit {
+			a.loginInFlight.Add(-1)
+			w.Header().Set("Retry-After", "1")
+			writeErr(w, http.StatusServiceUnavailable, "管理登录繁忙，请稍后再试")
+			return
+		}
+		defer a.loginInFlight.Add(-1)
+		if r.Context().Err() != nil {
+			return
+		}
 		key := remoteKey(r)
 		attempt, allowed := a.beginLogin(key)
 		if !allowed {
@@ -628,6 +653,12 @@ func (a *API) Handler(console http.Handler) http.Handler {
 		http.SetCookie(w, a.sessionCookie("", -1))
 		writeJSON(w, map[string]string{"ok": "true"})
 	})
+
+	mux.HandleFunc("GET /api/screen/session", a.wallboardSessionStatus)
+	mux.HandleFunc("POST /api/screen/session", a.startWallboardSession)
+	mux.HandleFunc("DELETE /api/screen/session", a.endWallboardSession)
+	mux.HandleFunc("GET /api/screen/events", a.wallboardEvents)
+	mux.HandleFunc("GET /api/screen/{view}", a.wallboardData)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -712,13 +743,7 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/stats" && r.Method == "GET":
 		a.stats(w, r)
 	case path == "/api/stats/sites" && r.Method == "GET":
-		w.Header().Set("Cache-Control", "no-store")
-		stats, err := a.Store.SiteStats(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "读取站点统计失败")
-			return
-		}
-		writeJSON(w, stats)
+		a.siteStats(w, r)
 	case path == "/api/trend" && r.Method == "GET":
 		hours, _ := strconv.Atoi(r.URL.Query().Get("hours"))
 		if hours <= 0 || hours > 168 {
@@ -769,6 +794,10 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.inspections(w)
 	case path == "/api/inspections/run" && r.Method == "POST":
 		a.runInspections(w, r)
+	case path == "/api/geo-data/check" && r.Method == http.MethodPost:
+		a.updateGeoData(w, r, false)
+	case path == "/api/geo-data/update" && r.Method == http.MethodPost:
+		a.updateGeoData(w, r, true)
 	case path == "/api/backup" && r.Method == "POST":
 		a.backup(w, r)
 	case path == "/api/backups" && r.Method == "GET":
@@ -779,6 +808,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.siteAPIPolicy(w, r)
 	case strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/upload-policy"):
 		a.siteUploadPolicy(w, r)
+	case strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/diagnostics"):
+		a.siteDiagnostics(w, r)
 	case strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/ingress-verification"):
 		a.siteIngressVerification(w, r)
 	case strings.HasPrefix(path, "/api/sites/") && r.Method == "PUT":
@@ -797,6 +828,10 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.audit(r, "删除站点", fmt.Sprintf("id=%d", id))
 		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
+	case path == "/api/ip-policy" && r.Method == "GET":
+		a.ipPolicyLookup(w, r)
+	case path == "/api/logs/groups" && r.Method == "GET":
+		a.securityEventGroups(w, r)
 	case path == "/api/logs" && r.Method == "GET":
 		a.logs(w, r)
 	case path == "/api/request-diagnostics" && r.Method == "GET":
@@ -863,6 +898,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, list)
 	case path == "/api/rules/shadow" && r.Method == "GET":
 		a.listShadowRules(w, r)
+	case path == "/api/rules/simulate" && r.Method == "POST":
+		a.simulateRule(w, r)
 	case path == "/api/rules/replay" && r.Method == "POST":
 		a.replayRule(w, r)
 	case path == "/api/rules" && r.Method == "POST":
@@ -887,6 +924,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.audit(r, "删除自定义规则", fmt.Sprintf("id=%d", id))
 		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
+	case path == "/api/alert/subscriptions" || strings.HasPrefix(path, "/api/alert/subscriptions/") || path == "/api/alert/deliveries":
+		a.alertSubscriptions(w, r)
 	case path == "/api/alert/test" && r.Method == "POST":
 		res := a.Proxy.AlertTest()
 		a.audit(r, "测试告警通知", strings.Join(keysOf(res), ","))
@@ -963,26 +1002,34 @@ func (a *API) runInspections(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "巡检模块尚未初始化")
 		return
 	}
-	a.Inspector.Run(r.Context())
+	if !a.Inspector.Run(r.Context()) {
+		return
+	}
 	a.audit(r, "手动运行巡检", "")
 	writeJSON(w, a.Inspector.Snapshot())
 }
 
-func (a *API) stats(w http.ResponseWriter, r *http.Request) {
-	location := a.screenLocation.target(a.Proxy.Geo)
-	st := a.Store.Stats()
-	sites, _ := a.Store.ListSites()
-	enabled := 0
-	for _, s := range sites {
-		if s.Enabled {
-			enabled++
-		}
+func (a *API) siteStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	stats, err := a.Store.SiteStats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取站点统计失败")
+		return
 	}
+	writeJSON(w, stats)
+}
+
+func (a *API) stats(w http.ResponseWriter, r *http.Request) {
+	location := a.screenLocation.target(func(ctx context.Context) screenLocationResult {
+		return resolveScreenLocation(ctx, a.Proxy.Geo, a.ScreenEgressEnabled)
+	})
+	st := a.Store.Stats()
+	sites, enabled, _ := a.Store.CountSites(r.Context())
 	writeJSON(w, map[string]any{
 		"today_reqs": st.TodayReqs, "today_blocks": st.TodayBlocks,
 		"total_reqs": st.TotalReqs, "total_blocks": st.TotalBlocks,
 		"dropped_attack_logs": st.DroppedAttackLogs,
-		"sites":               len(sites), "sites_enabled": enabled,
+		"sites":               sites, "sites_enabled": enabled,
 		"geoip_available":     a.Proxy.Geo.Available(),
 		"crs_version":         engine.CRSVersion,
 		"version":             a.Version,
@@ -1018,6 +1065,18 @@ func (a *API) top(w http.ResponseWriter, r *http.Request, kind string) {
 		out := make([]map[string]any, 0, len(list))
 		for _, kv := range list {
 			out = append(out, map[string]any{"key": kv.Key, "count": kv.Count, "city": a.Proxy.Geo.CityInfo(kv.Key).City})
+		}
+		writeJSON(w, out)
+		return
+	}
+	if kind == "countries" {
+		type namedCountry struct {
+			store.KV
+			Name string `json:"name"`
+		}
+		out := make([]namedCountry, 0, len(list))
+		for _, kv := range list {
+			out = append(out, namedCountry{KV: kv, Name: proxy.CountryDisplayName(kv.Key)})
 		}
 		writeJSON(w, out)
 		return
@@ -1271,15 +1330,19 @@ func (a *API) saveRule(w http.ResponseWriter, r *http.Request, id int64) {
 	writeJSON(w, cr)
 }
 
+func (a *API) screenHistory(w http.ResponseWriter) {
+	recent, err := a.Store.RecentAttackLogs(60)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"list": a.logsWithCoordinates(recent)})
+}
+
 func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if q.Get("screen") == "1" {
-		recent, err := a.Store.RecentAttackLogs(60)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, map[string]any{"list": a.logsWithCoordinates(recent)})
+		a.screenHistory(w)
 		return
 	}
 	page, _ := strconv.Atoi(q.Get("page"))
@@ -1303,9 +1366,7 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		entry := &list[i]
 		if entry.City == "" && cityAvailable {
-			entry.City = a.Proxy.Geo.CityInfo(entry.ClientIP).City
-		} else if entry.City != "" {
-			entry.City = (proxy.GeoCity{Country: entry.Country, City: entry.City}).LocalizedCity()
+			entry.City = historicalAttackLocation(*entry, a.Proxy.Geo.CityInfo(entry.ClientIP)).City
 		}
 	}
 	described := make([]describedAttackLog, 0, len(list))
@@ -1318,10 +1379,18 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 type describedAttackLog struct {
 	store.AttackLog
 	Description string `json:"description"`
+	CountryName string `json:"country_name,omitempty"`
 }
 
 func describeAttackLog(entry store.AttackLog) describedAttackLog {
-	return describedAttackLog{entry, proxy.AttackDescription(entry.Action, entry.RuleID, entry.Msg)}
+	if entry.City != "" {
+		entry.City = (proxy.GeoCity{Country: entry.Country, City: entry.City}).LocalizedCity()
+	}
+	return describedAttackLog{
+		AttackLog:   entry,
+		Description: proxy.AttackDescription(entry.Action, entry.RuleID, entry.Msg),
+		CountryName: proxy.CountryDisplayName(entry.Country),
+	}
 }
 
 type locatedAttackLog struct {
@@ -1344,14 +1413,19 @@ func (a *API) logsWithCoordinates(list []store.AttackLog) []locatedAttackLog {
 	return out
 }
 
-func locateAttackLog(entry store.AttackLog, geo proxy.GeoCity) locatedAttackLog {
+func historicalAttackLocation(entry store.AttackLog, geo proxy.GeoCity) proxy.GeoCity {
 	if entry.Country != "" && !strings.EqualFold(entry.Country, geo.Country) {
-		// IP 归属会变动。数据库已保存国家时，回放应与该次事件的国家一致。
+		// IP 归属会变动。历史事件应使用当时记录的国家。
 		geo = proxy.GeoCity{Country: entry.Country, City: entry.City}
 	}
-	if entry.City != "" && (geo.City == "" || geo.City == (proxy.GeoCity{Country: geo.Country}).LocalizedCity()) {
+	if entry.City != "" && (geo.City == "" || geo.City == proxy.CountryDisplayName(geo.Country)) {
 		geo.City = entry.City
 	}
+	return geo
+}
+
+func locateAttackLog(entry store.AttackLog, geo proxy.GeoCity) locatedAttackLog {
+	geo = historicalAttackLocation(entry, geo)
 	entry.Country, entry.City = geo.Country, geo.City
 	if geo.City != "" || geo.Region != "" {
 		entry.City = geo.LocalizedCity()
@@ -1377,45 +1451,115 @@ func (a *API) clearLogs(w http.ResponseWriter, r *http.Request) {
 
 // exportCSV 流式导出：逐行写入响应，不把结果集全量载入内存
 func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
+	const maxLogExports = 2
+	if a.logExports.Add(1) > maxLogExports {
+		a.logExports.Add(-1)
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusTooManyRequests, "日志导出繁忙，请稍后重试")
+		return
+	}
+	defer a.logExports.Add(-1)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	idle := time.AfterFunc(csvExportIdleTimeout, cancel)
+	defer idle.Stop()
+	nextProgress := time.Now().Add(time.Second)
 	q := r.URL.Query()
 	ip, domain, action := q.Get("ip"), q.Get("domain"), q.Get("action")
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename=niubwaf-attack-logs.csv")
-	bw := bufio.NewWriterSize(w, 32*1024)
+	output := &csvExportWriter{writer: w, controller: http.NewResponseController(w)}
+	bw := bufio.NewWriterSize(output, 32*1024)
 	if _, err := bw.WriteString("\uFEFF"); err != nil {
 		return
 	}
 	writer := csv.NewWriter(bw)
-	if err := writer.Write([]string{"时间", "站点域名", "客户端IP", "国家", "城市", "方法", "URL", "动作", "规则ID", "描述", "严重级别", "状态码", "请求ID", "原始说明"}); err != nil {
+	if err := writer.Write([]string{"时间", "站点域名", "客户端IP", "国家", "城市", "方法", "URL", "动作", "规则ID", "描述", "严重级别", "状态码", "请求ID", "原始说明", "国家代码"}); err != nil {
 		return
 	}
 	cityOn := a.Proxy.Geo.CityAvailable()
 	rows := 0
-	err := a.Store.EachLog(ip, domain, action, func(l *store.AttackLog) error {
+	scanProgress := func() {
+		if now := time.Now(); !now.Before(nextProgress) {
+			idle.Reset(csvExportIdleTimeout)
+			nextProgress = now.Add(time.Second)
+		}
+	}
+	err := a.Store.EachLogWithProgress(ctx, ip, domain, action, scanProgress, func(l *store.AttackLog) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		scanProgress()
 		rows++
 		if cityOn && l.City == "" {
-			l.City = a.Proxy.Geo.CityInfo(l.ClientIP).City
+			l.City = historicalAttackLocation(*l, a.Proxy.Geo.CityInfo(l.ClientIP)).City
 		}
+		displayLog := describeAttackLog(*l)
 		return writer.Write([]string{
-			csvText(l.Ts), csvText(l.Domain), csvText(l.ClientIP), csvText(l.Country), csvText(l.City),
+			csvText(l.Ts), csvText(l.Domain), csvText(l.ClientIP), csvText(displayLog.CountryName), csvText(displayLog.City),
 			csvText(l.Method), csvText(l.URL), csvText(l.Action), strconv.Itoa(l.RuleID),
-			csvText(proxy.AttackDescription(l.Action, l.RuleID, l.Msg)), csvText(l.Severity),
-			strconv.Itoa(l.Status), csvText(l.ReqID), csvText(l.Msg),
+			csvText(displayLog.Description), csvText(l.Severity),
+			strconv.Itoa(l.Status), csvText(l.ReqID), csvText(l.Msg), csvText(l.Country),
 		})
 	})
-	writer.Flush()
 	if err == nil {
+		writer.Flush()
 		err = writer.Error()
 	}
-	flushErr := bw.Flush()
 	if err == nil {
-		err = flushErr
+		err = bw.Flush()
+	}
+	if err == nil {
+		if flushErr := output.flush(); !errors.Is(flushErr, http.ErrNotSupported) {
+			err = flushErr
+		}
 	}
 	if err != nil {
-		log.Printf("导出攻击日志CSV失败: %v", err)
+		if ctx.Err() == nil {
+			log.Printf("导出攻击日志CSV失败: %v", err)
+		}
+		if output.committed {
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Del("Content-Type")
+		w.Header().Del("Content-Disposition")
+		writeErr(w, http.StatusServiceUnavailable, "日志导出失败，请稍后重试")
 		return
 	}
 	a.audit(r, "导出攻击日志CSV", fmt.Sprintf("%d 条", rows))
+}
+
+const csvExportIdleTimeout = 30 * time.Second
+
+type csvExportWriter struct {
+	writer     io.Writer
+	controller *http.ResponseController
+	committed  bool
+}
+
+func (w *csvExportWriter) Write(p []byte) (int, error) {
+	if err := w.writeDeadline(); err != nil {
+		return 0, err
+	}
+	defer w.controller.SetWriteDeadline(time.Time{})
+	w.committed = true
+	return w.writer.Write(p)
+}
+
+func (w *csvExportWriter) flush() error {
+	if err := w.writeDeadline(); err != nil {
+		return err
+	}
+	defer w.controller.SetWriteDeadline(time.Time{})
+	return w.controller.Flush()
+}
+
+func (w *csvExportWriter) writeDeadline() error {
+	err := w.controller.SetWriteDeadline(time.Now().Add(csvExportIdleTimeout))
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 func csvText(s string) string {
@@ -1444,7 +1588,9 @@ func (a *API) reputationLookup(w http.ResponseWriter, r *http.Request) {
 		"attack_count":    a.Store.IPAttackCount(ip),
 		"reputation":      a.Store.GetReputation(ip),
 		"geo_country":     intel.Country,
+		"country_name":    proxy.CountryDisplayName(intel.Country),
 		"region":          intel.Region,
+		"region_name":     (proxy.GeoCity{Country: intel.Country, Region: intel.Region}).LocalizedRegion(),
 		"city":            intel.City,
 		"latitude":        intel.Latitude,
 		"longitude":       intel.Longitude,
@@ -1483,7 +1629,7 @@ func (a *API) getSettings(w http.ResponseWriter) {
 		"intel_provider", "body_inspect_kb", "body_scan_kb", "allowed_content_types",
 		"bot_verify_crawlers", "bot_path_limit",
 		"inspect_interval_sec", "inspect_cert_warn_days", "inspect_upstream_failures", "inspect_disk_free_percent",
-		"inspect_disk_free_mb", "inspect_backup_max_age_hours", "inspect_geoip_max_age_days", "inspect_ip2region_max_age_days", "inspect_cooldown_sec"}
+		"inspect_disk_free_mb", "inspect_backup_max_age_hours", "inspect_geoip_max_age_days", "inspect_ip2region_max_age_days", "inspect_geo_warn_days", "inspect_cooldown_sec"}
 	out := map[string]string{}
 	for _, k := range keys {
 		out[k] = a.Store.GetSetting(k)
@@ -1505,7 +1651,7 @@ func (a *API) getSettings(w http.ResponseWriter) {
 		"intel_provider": "off", "body_inspect_kb": "2048", "body_scan_kb": "16",
 		"inspect_interval_sec": "60", "inspect_cert_warn_days": "14", "inspect_upstream_failures": "3",
 		"inspect_disk_free_percent": "10", "inspect_disk_free_mb": "1024", "inspect_backup_max_age_hours": "26",
-		"inspect_geoip_max_age_days": "30", "inspect_ip2region_max_age_days": "90", "inspect_cooldown_sec": "21600"} {
+		"inspect_geoip_max_age_days": "35", "inspect_ip2region_max_age_days": "90", "inspect_geo_warn_days": "5", "inspect_cooldown_sec": "21600"} {
 		if out[k] == "" {
 			out[k] = def
 		}
@@ -1528,12 +1674,12 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		"intel_provider": true, "intel_api_key": true, "intel_api_url": true, "body_inspect_kb": true, "body_scan_kb": true, "allowed_content_types": true,
 		"bot_verify_crawlers": true, "bot_path_limit": true,
 		"inspect_interval_sec": true, "inspect_cert_warn_days": true, "inspect_upstream_failures": true, "inspect_disk_free_percent": true,
-		"inspect_disk_free_mb": true, "inspect_backup_max_age_hours": true, "inspect_geoip_max_age_days": true, "inspect_ip2region_max_age_days": true, "inspect_cooldown_sec": true}
+		"inspect_disk_free_mb": true, "inspect_backup_max_age_hours": true, "inspect_geoip_max_age_days": true, "inspect_ip2region_max_age_days": true, "inspect_geo_warn_days": true, "inspect_cooldown_sec": true}
 	numRange := map[string][2]int{"rep_window": {1, 168}, "rep_threshold": {1, 100000}, "rep_ban_ttl": {1, 10080}, "rep_max_ttl": {1, 43200},
 		"alert_threshold": {1, 1000000}, "alert_window": {10, 3600}, "alert_cooldown": {10, 86400}, "body_inspect_kb": {64, 102400}, "body_scan_kb": {16, 1024},
 		"inspect_interval_sec": {30, 3600}, "inspect_cert_warn_days": {1, 90}, "inspect_upstream_failures": {1, 20},
 		"inspect_disk_free_percent": {1, 90}, "inspect_disk_free_mb": {0, 1048576}, "inspect_backup_max_age_hours": {7, 8760},
-		"inspect_geoip_max_age_days": {1, 3650}, "inspect_ip2region_max_age_days": {1, 3650}, "inspect_cooldown_sec": {300, 604800},
+		"inspect_geoip_max_age_days": {1, 3650}, "inspect_ip2region_max_age_days": {1, 3650}, "inspect_geo_warn_days": {0, 3650}, "inspect_cooldown_sec": {300, 604800},
 		"bot_path_limit": {0, 128}}
 	repChanged := false
 	trustedChanged := false

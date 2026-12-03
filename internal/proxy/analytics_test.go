@@ -88,8 +88,8 @@ func TestAnalyticsUnresolvedAndUnlistedCountries(t *testing.T) {
 		t.Fatalf("未解析流量统计错误: %+v", unknown)
 	}
 	unlisted, ok := geoFind(s.Countries, "XK")
-	if !ok || unlisted.Name != "XK" || unlisted.Count != 1 {
-		t.Fatalf("内置字典外国家码不应被丢弃: %+v", unlisted)
+	if !ok || unlisted.Name != "科索沃" || unlisted.Count != 1 {
+		t.Fatalf("内置字典外地区应保留代码并显示中文: %+v", unlisted)
 	}
 	if len(s.Provinces) != 0 {
 		t.Fatalf("未解析与非中国 IP 不应进入省份榜: %+v", s.Provinces)

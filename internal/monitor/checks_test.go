@@ -296,7 +296,7 @@ func TestGeoLoadedDataAgeOnly(t *testing.T) {
 	st := openMonitorStore(t, dir)
 	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 	items := []GeoData{
-		{Kind: "mmdb", Path: "old-country.mmdb", BuildTime: now.Add(-31 * 24 * time.Hour)},
+		{Kind: "mmdb", Path: "old-country.mmdb", BuildTime: now.Add(-36 * 24 * time.Hour)},
 		{Kind: "xdb", Path: "old-region.xdb", ModTime: now.Add(-91 * 24 * time.Hour)},
 		{Kind: "geoip", Path: "fresh-build.mmdb", BuildTime: now.Add(-24 * time.Hour), ModTime: now.Add(-365 * 24 * time.Hour)},
 	}
@@ -323,6 +323,46 @@ func TestGeoLoadedDataAgeOnly(t *testing.T) {
 	}
 	if len(snapshot.Errors) != 0 {
 		t.Fatalf("optional unloaded geo files produced errors: %+v", snapshot.Errors)
+	}
+}
+
+func TestGeoAgeWarningTransitions(t *testing.T) {
+	dir := t.TempDir()
+	st := openMonitorStore(t, dir)
+	st.SetSetting("alert_enabled", "on")
+	build := time.Date(2026, 11, 1, 2, 47, 39, 0, time.UTC)
+	now := build.Add(30 * 24 * time.Hour)
+	notifier := &fakeNotifier{}
+	cfg := baseMonitorConfig(st, dir, &now)
+	cfg.Notifier = notifier
+	cfg.GeoSource = GeoSourceFunc(func(context.Context) ([]GeoData, error) {
+		return []GeoData{{Kind: "mmdb", Path: "country.mmdb", BuildTime: build}}, nil
+	})
+	m := newTestMonitor(t, cfg)
+	recordHealthyBackup(t, m)
+	m.Run(context.Background())
+	if got := findingsByKind(m.Snapshot(), kindGeoIPAgeWarning); len(got) != 1 {
+		t.Fatalf("expected one early warning, got %+v", m.Snapshot())
+	}
+	now = build.Add(35*24*time.Hour - time.Minute)
+	recordHealthyBackup(t, m)
+	m.Run(context.Background())
+	now = now.Add(2 * time.Minute)
+	m.Run(context.Background())
+	if got := findingsByKind(m.Snapshot(), kindGeoIPStale); len(got) != 1 || len(findingsByKind(m.Snapshot(), kindGeoIPAgeWarning)) != 0 {
+		t.Fatalf("expected only the stale warning, got %+v", m.Snapshot())
+	}
+	gotEvents := map[string]int{}
+	for _, call := range notifier.Calls() {
+		gotEvents[call.event]++
+	}
+	if gotEvents["monitor.geoip_age_warning"] != 2 || gotEvents["monitor.geoip_stale"] != 1 {
+		t.Fatalf("unexpected notification events: %v", gotEvents)
+	}
+	build = now
+	m.Run(context.Background())
+	if len(findingsByKind(m.Snapshot(), kindGeoIPStale)) != 0 {
+		t.Fatalf("fresh database still produced a stale warning: %+v", m.Snapshot())
 	}
 }
 
