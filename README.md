@@ -67,13 +67,17 @@ Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从版本标签
 
 欢迎正在试用 NiuB WAF 的朋友入群交流。无论是第一次接入站点，还是已经在用，都欢迎聊聊部署中卡住的步骤、界面用起来不顺手的地方，以及希望增加的功能。
 
-<img src="docs/screenshots/wechat-group-qr.png" alt="NiuB WAF 微信体验交流群二维码" width="280">
-
-微信扫码入群。本次邀请二维码在 **2026 年 12 月 4 日前**有效。二维码过期后，仍可通过下方 GitHub Issues 反馈。
+群邀请二维码有效期已过。试用反馈和功能建议可通过下方 GitHub Issues 提交。
 
 反馈问题时，带上 **NiuB WAF 版本、部署方式、复现步骤、预期结果和实际表现**。截图和日志请先隐去账号、令牌、域名等敏感信息。
 
 也欢迎通过 [GitHub Issues](https://github.com/IT-luo/NiuBWAF/issues) 提交问题或功能建议，方便后续跟踪。
+
+## 参与贡献
+
+- **试用和反馈**可通过 [GitHub Issues](https://github.com/IT-luo/NiuBWAF/issues/new/choose) 提交问题或功能建议。
+- **准备提交文档、测试或代码**请先看 [贡献指南](CONTRIBUTING.md)，或从 [新手任务](https://github.com/IT-luo/NiuBWAF/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) 开始。
+- **报告安全问题**请走 [私密报告流程](SECURITY.md)。
 
 ## 项目结构
 

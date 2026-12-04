@@ -11,3 +11,6 @@ data/
 
 # 内部交接文档，不公开
 HANDOFF.md
+
+# Contributor local runtime data
+/.local-data/
