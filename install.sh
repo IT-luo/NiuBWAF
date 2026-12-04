@@ -11,9 +11,11 @@ usage() {
     cat <<'HELP'
 用法: bash install.sh [--version vX.Y.Z] [--http-port 80] [--https-port 443]
                      [--admin-bind 0.0.0.0] [--admin-port 9443]
-                     [--mirror https://host/releases] [--check-only]
+                     [--mirror https://host/releases | --package-url https://host/package.tar.gz]
+                     [--check-only]
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
---check-only 只下载、校验并检查端口。--mirror 仅替代安装包下载，仍由 GitHub 提供校验值。
+--check-only 只下载、校验并检查端口。自定义下载地址仍使用 GitHub 校验值。
+--package-url 指定完整的安装包地址，须与 --version 一起使用。
 HELP
 }
 
@@ -54,6 +56,37 @@ download() {
         --connect-timeout 8 --max-time 180 --max-filesize "$3" -o "$2" "$1"
 }
 
+download_archive() {
+    local address=$1 file=$2 sha=$3 result attempt
+    local -a progress=(--silent --show-error)
+    if [[ -t 2 ]]; then
+        progress=(--progress-bar)
+    fi
+    for ((attempt=1; attempt<=3; attempt++)); do
+        result=0
+        curl -fSL "${progress[@]}" --proto '=https' --proto-redir '=https' --connect-timeout 8 \
+            --max-time 600 --speed-time 45 --speed-limit 1024 --max-filesize 134217728 \
+            --continue-at - -o "$file" "$address" || result=$?
+        if [[ -s "$file" ]] && printf '%s  %s\n' "$sha" "$file" | sha256sum --check --status; then
+            return 0
+        fi
+        case "$result" in
+            0) return 2 ;; # Transfer finished, but does not match the official digest.
+            33|36) rm -f -- "$file" ;; # This origin rejected resuming.
+            18|28|52|55|56) ;; # Interrupted transfer; preserve received bytes.
+            *) return 1 ;;
+        esac
+        if (( attempt < 3 )); then
+            if [[ -s "$file" ]]; then
+                printf '下载中断，将从已下载的位置继续（%d/3）。\n' "$((attempt+1))" >&2
+            else
+                printf '下载中断，重新尝试（%d/3）。\n' "$((attempt+1))" >&2
+            fi
+        fi
+    done
+    return 1
+}
+
 installed_check() {
     local load_state
     load_state=$(systemctl show niubwaf.service -p LoadState --value) ||
@@ -76,16 +109,17 @@ wait_for_console() {
 }
 
 main() {
-    local version='' mirror='' http_port=80 https_port=443 admin_bind=0.0.0.0 admin_port=9443 check_only=0
+    local version='' mirror='' package_url='' http_port=80 https_port=443 admin_bind=0.0.0.0 admin_port=9443 check_only=0
     while (( $# )); do
         case "$1" in
             --help|-h) usage; return 0 ;;
             --check-only) check_only=1; shift ;;
-            --version|--mirror|--http-port|--https-port|--admin-bind|--admin-port)
+            --version|--mirror|--package-url|--http-port|--https-port|--admin-bind|--admin-port)
                 (( $# >= 2 )) || fail "$1 缺少参数"
                 case "$1" in
                     --version) version=$2 ;;
                     --mirror) mirror=${2%/} ;;
+                    --package-url) package_url=$2 ;;
                     --http-port) http_port=$2 ;;
                     --https-port) https_port=$2 ;;
                     --admin-bind) admin_bind=$2 ;;
@@ -98,6 +132,11 @@ main() {
     [[ -z "$version" || "$version" =~ ^$stable$ ]] || fail '版本须为正式版标签，例如 v1.5.0'
     [[ -z "$mirror" || "$mirror" =~ ^https://[a-zA-Z0-9.:-]+(/[a-zA-Z0-9._/-]*)?$ ]] ||
         fail '镜像须为 HTTPS 目录地址'
+    if [[ -n "$package_url" ]]; then
+        [[ -n "$version" && -z "$mirror" ]] || fail '--package-url 须与 --version 一起使用，且不能同时指定 --mirror'
+        [[ "$package_url" =~ ^https://[a-zA-Z0-9.:-]+/[^[:space:]]+$ ]] ||
+            fail '安装包须为完整的 HTTPS 地址'
+    fi
     http_port=$(normalize_port "$http_port") || fail 'HTTP 端口必须为 1–65535'
     https_port=$(normalize_port "$https_port") || fail 'HTTPS 端口必须为 1–65535'
     admin_bind=$(normalize_ipv4 "$admin_bind") || fail '管理台监听地址必须为有效的 IPv4 地址'
@@ -148,14 +187,20 @@ main() {
     [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || fail '校验清单中的 SHA-256 无效'
     archive="$work/package.tar.gz"
     printf '准备安装 NiuB WAF %s\n' "$version"
-    if [[ -n "$mirror" ]] &&
-       download "$mirror/download/$version/$package" "$archive" 134217728 &&
-       printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status; then
+    if [[ -n "$mirror" ]]; then
+        package_url="$mirror/download/$version/$package"
+    fi
+    if [[ -n "$package_url" ]] && download_archive "$package_url" "$archive" "$sha"; then
         printf '镜像安装包已通过官方 SHA-256 校验。\n'
     else
-        [[ -z "$mirror" ]] || printf '镜像不可用或校验失败，改从 GitHub 下载。\n' >&2
-        download "$release_url/download/$version/$package" "$archive" 134217728 || fail '无法下载安装包'
-        printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status || fail '安装包 SHA-256 校验失败'
+        if [[ -n "$package_url" ]]; then
+            printf '镜像不可用或校验失败，改从 GitHub 下载。\n' >&2
+            rm -f -- "$archive"
+        fi
+        download_archive "$release_url/download/$version/$package" "$archive" "$sha" || {
+            if [[ $? == 2 ]]; then fail '安装包 SHA-256 校验失败'; fi
+            fail '无法下载安装包'
+        }
     fi
     bin="$work/niubwaf"
     tar -xOzf "$archive" niubwaf >"$bin" || fail '安装包中未找到 NiuB WAF 程序'

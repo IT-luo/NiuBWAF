@@ -2,7 +2,7 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 temp=$(mktemp -d)
-trap 'rm -f -- "$temp/"{niubwaf,build.tar.gz,SHA256SUMS,ports,output,curl}; rmdir -- "$temp"' EXIT
+trap 'rm -f -- "$temp/"{niubwaf,build.tar.gz,SHA256SUMS,ports,output,curl,resumed,accelerator}; rmdir -- "$temp"' EXIT
 export FIXTURE="$temp"
 
 cat >"$temp/niubwaf" <<'BIN'
@@ -22,13 +22,31 @@ cat >"$temp/curl" <<'CURL'
 set -eu
 while (($#)); do
     if [[ "$1" == -o ]]; then output=$2; shift; fi
+    if [[ "$1" == --continue-at ]]; then resume=$2; shift; fi
     address=$1
     shift
 done
 case "$address" in
     */latest/download/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
     */download/v1.5.0/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
-    */download/v1.5.0/niubwaf-v1.5.0-linux-amd64.tar.gz) cp "$FIXTURE/build.tar.gz" "$output" ;;
+    https://cdn.example.test/custom/archive.tar.gz)
+        printf 'accelerator used\n' >"$FIXTURE/accelerator"
+        if [[ "${BAD_ACCELERATOR:-}" == 1 ]]; then printf 'not the release package' >"$output"; else cp "$FIXTURE/build.tar.gz" "$output"; fi
+        ;;
+    */download/v1.5.0/niubwaf-v1.5.0-linux-amd64.tar.gz)
+        if [[ "${BREAK_TRANSFER:-}" == 1 ]]; then
+            [[ "${resume:-}" == "-" ]] || exit 1
+            if [[ ! -s "$output" ]]; then
+                head -c 64 "$FIXTURE/build.tar.gz" >"$output"
+                exit 28
+            fi
+            [[ "$(wc -c <"$output")" -eq 64 ]] || exit 1
+            tail -c +65 "$FIXTURE/build.tar.gz" >>"$output"
+            printf 'resumed\n' >"$FIXTURE/resumed"
+        else
+            cp "$FIXTURE/build.tar.gz" "$output"
+        fi
+        ;;
     *) echo "Unexpected fixture URL: $address" >&2; exit 1 ;;
 esac
 CURL
@@ -51,6 +69,13 @@ if bash "$root/install.sh" --check-only --http-port 443 >"$temp/output" 2>&1; th
     echo 'duplicate ports were accepted' >&2
     exit 1
 fi
+BREAK_TRANSFER=1 bash "$root/install.sh" --check-only --version v1.5.0 >"$temp/output"
+grep -Fxq resumed "$temp/resumed"
+bash "$root/install.sh" --check-only --version v1.5.0 --package-url https://cdn.example.test/custom/archive.tar.gz >"$temp/output"
+grep -Fxq 'accelerator used' "$temp/accelerator"
+BAD_ACCELERATOR=1 bash "$root/install.sh" --check-only --version v1.5.0 --package-url https://cdn.example.test/custom/archive.tar.gz >"$temp/output" 2>&1
+grep -q '改从 GitHub' "$temp/output"
+echo 'PASS interrupted transfer resumes and corrupt accelerator falls back'
 printf '%064d  %s\n' 1 'niubwaf-v1.5.0-linux-amd64.tar.gz' >"$temp/SHA256SUMS"
 rm -f -- "$temp/ports"
 if bash "$root/install.sh" --check-only --version v1.5.0 >"$temp/output" 2>&1 || [[ -e "$temp/ports" ]]; then
