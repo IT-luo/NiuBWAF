@@ -42,7 +42,7 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
 ```
 
-安装使用 GitHub 最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会显示登录地址、初始账号和查询初始密码的命令。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
+安装使用 GitHub 最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会直接显示登录地址、初始账号和初始密码。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
 
 ## 快速开始
 

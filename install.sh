@@ -51,6 +51,26 @@ print_console_access() {
     printf '管理台登录地址：https://%s:%s/\n' "$host" "$port"
 }
 
+print_initial_password() {
+    local invocation password attempt
+    invocation=$(systemctl show niubwaf.service -p InvocationID --value 2>/dev/null) || invocation=''
+    if [[ "$invocation" =~ ^[[:xdigit:]]{32}$ ]]; then
+        for ((attempt=0; attempt<5; attempt++)); do
+            password=$(journalctl -u niubwaf.service --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" 2>/dev/null |
+                awk -F '初始管理员密码: |（仅首次初始化显示，请立即修改）' '
+                    NF == 3 && $2 ~ /^[[:xdigit:]]+$/ { password=$2 }
+                    END { if (password != "") print password }
+                ') || password=''
+            if [[ -n "$password" ]]; then
+                printf '初始密码：%s\n' "$password"
+                return
+            fi
+            sleep 1
+        done
+    fi
+    printf '未能读取初始密码，请运行：sudo journalctl -u niubwaf.service -b --no-pager | grep "初始管理员密码"\n'
+}
+
 download() {
     curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 \
         --connect-timeout 8 --max-time 180 --max-filesize "$3" -o "$2" "$1"
@@ -261,7 +281,8 @@ UNIT
             printf '安装成功：HTTP %s，HTTPS %s\n' "$http_port" "$https_port"
             print_console_access "$admin_bind" "$admin_port"
             printf '初始账号：admin\n'
-            printf '初始密码：sudo journalctl -u niubwaf.service --no-pager | grep "初始管理员密码"\n'
+            print_initial_password
+            printf '首次登录后请按提示修改初始密码。\n'
             return 0
         fi
     fi
