@@ -26,7 +26,14 @@ while (($#)); do
     address=$1
     shift
 done
+if [[ "${GITEE_ONLY:-}" == 1 && "$address" != https://gitee.com/* ]]; then
+    echo "Unexpected non-Gitee request: $address" >&2
+    exit 1
+fi
 case "$address" in
+    https://gitee.com/api/v5/repos/dklwj/NiuBWAF/releases/latest)
+        printf '%s\n' '{"tag_name":"v1.5.0","prerelease":false}' >"$output"
+        ;;
     */latest/download/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
     */download/v1.5.0/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
     https://cdn.example.test/custom/archive.tar.gz)
@@ -76,6 +83,11 @@ grep -Fxq 'accelerator used' "$temp/accelerator"
 BAD_ACCELERATOR=1 bash "$root/install.sh" --check-only --version v1.5.0 --package-url https://cdn.example.test/custom/archive.tar.gz >"$temp/output" 2>&1
 grep -q '改从 GitHub' "$temp/output"
 echo 'PASS interrupted transfer resumes and corrupt accelerator falls back'
+GITEE_ONLY=1 bash "$root/install.sh" --source gitee --check-only --version v1.5.0 >"$temp/output"
+if command -v python3 >/dev/null; then
+    GITEE_ONLY=1 bash "$root/install.sh" --source gitee --check-only >"$temp/output"
+fi
+echo 'PASS Gitee mode uses only Gitee for version, checksum and package'
 printf '%064d  %s\n' 1 'niubwaf-v1.5.0-linux-amd64.tar.gz' >"$temp/SHA256SUMS"
 rm -f -- "$temp/ports"
 if bash "$root/install.sh" --check-only --version v1.5.0 >"$temp/output" 2>&1 || [[ -e "$temp/ports" ]]; then
