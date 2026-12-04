@@ -10,8 +10,9 @@ stable='v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
 usage() {
     cat <<'HELP'
 用法: bash install.sh [--version vX.Y.Z] [--http-port 80] [--https-port 443]
-                     [--admin-port 9443] [--mirror https://host/releases] [--check-only]
-支持 Linux x86_64。安装需要 root 和 systemd，管理台仅监听 127.0.0.1。
+                     [--admin-bind 0.0.0.0] [--admin-port 9443]
+                     [--mirror https://host/releases] [--check-only]
+支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
 --check-only 只下载、校验并检查端口。--mirror 仅替代安装包下载，仍由 GitHub 提供校验值。
 HELP
 }
@@ -24,6 +25,28 @@ fail() {
 normalize_port() {
     [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )) || return 1
     printf '%d\n' "$((10#$1))"
+}
+
+normalize_ipv4() {
+    [[ "$1" =~ ^([0-9]{1,3}[.]){3}[0-9]{1,3}$ ]] || return 1
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255)) || return 1
+    printf '%d.%d.%d.%d\n' "$((10#$a))" "$((10#$b))" "$((10#$c))" "$((10#$d))"
+}
+
+print_console_access() {
+    local host=$1 port=$2 detected
+    if [[ "$host" == 0.0.0.0 ]]; then
+        detected=$(ip -4 route get 192.0.2.1 2>/dev/null |
+            awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)
+        host=$(normalize_ipv4 "$detected") || host='服务器IP'
+    fi
+    if [[ "$host" == 127.* ]]; then
+        printf '远程管理：ssh -L %s:%s:%s 用户名@服务器IP\n' "$port" "$host" "$port"
+        host=127.0.0.1
+    fi
+    printf '管理台登录地址：https://%s:%s/\n' "$host" "$port"
 }
 
 download() {
@@ -41,10 +64,10 @@ installed_check() {
 }
 
 wait_for_console() {
-    local port=$1 attempt
+    local host=$1 port=$2 attempt
     for ((attempt=0; attempt<35; attempt++)); do
         if systemctl is-active --quiet niubwaf.service &&
-           curl -kfs --noproxy '*' --max-time 2 -o /dev/null "https://127.0.0.1:$port/"; then
+           curl -kfs --noproxy '*' --max-time 2 -o /dev/null "https://$host:$port/"; then
             return 0
         fi
         sleep 1
@@ -53,18 +76,19 @@ wait_for_console() {
 }
 
 main() {
-    local version='' mirror='' http_port=80 https_port=443 admin_port=9443 check_only=0
+    local version='' mirror='' http_port=80 https_port=443 admin_bind=0.0.0.0 admin_port=9443 check_only=0
     while (( $# )); do
         case "$1" in
             --help|-h) usage; return 0 ;;
             --check-only) check_only=1; shift ;;
-            --version|--mirror|--http-port|--https-port|--admin-port)
+            --version|--mirror|--http-port|--https-port|--admin-bind|--admin-port)
                 (( $# >= 2 )) || fail "$1 缺少参数"
                 case "$1" in
                     --version) version=$2 ;;
                     --mirror) mirror=${2%/} ;;
                     --http-port) http_port=$2 ;;
                     --https-port) https_port=$2 ;;
+                    --admin-bind) admin_bind=$2 ;;
                     --admin-port) admin_port=$2 ;;
                 esac
                 shift 2 ;;
@@ -76,6 +100,7 @@ main() {
         fail '镜像须为 HTTPS 目录地址'
     http_port=$(normalize_port "$http_port") || fail 'HTTP 端口必须为 1–65535'
     https_port=$(normalize_port "$https_port") || fail 'HTTPS 端口必须为 1–65535'
+    admin_bind=$(normalize_ipv4 "$admin_bind") || fail '管理台监听地址必须为有效的 IPv4 地址'
     admin_port=$(normalize_port "$admin_port") || fail '管理台端口必须为 1–65535'
     [[ "$http_port" != "$https_port" && "$http_port" != "$admin_port" && "$https_port" != "$admin_port" ]] ||
         fail 'HTTP、HTTPS 和管理台端口必须不同'
@@ -136,7 +161,7 @@ main() {
     tar -xOzf "$archive" niubwaf >"$bin" || fail '安装包中未找到 NiuB WAF 程序'
     chmod 700 "$bin"
     [[ "$("$bin" -version)" == "NiuB WAF $version" ]] || fail '程序版本或运行平台不符'
-    "$bin" -check-ports -proxy ":$http_port" -tls ":$https_port" -admin "127.0.0.1:$admin_port" ||
+    "$bin" -check-ports -proxy ":$http_port" -tls ":$https_port" -admin "$admin_bind:$admin_port" ||
         fail '端口检查失败。请释放端口，或用 --http-port、--https-port、--admin-port 指定端口。'
     if (( check_only )); then
         printf '安装包校验与端口检查通过。\n'
@@ -164,7 +189,7 @@ Type=simple
 User=niubwaf
 Group=$runtime_group
 WorkingDirectory=$install_dir
-ExecStart=$install_dir/niubwaf -proxy :$http_port -tls :$https_port -admin 127.0.0.1:$admin_port -data $install_dir/data -hot-upgrade
+ExecStart=$install_dir/niubwaf -proxy :$http_port -tls :$https_port -admin $admin_bind:$admin_port -data $install_dir/data -hot-upgrade
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3s
@@ -182,11 +207,16 @@ UNIT
     install -m 0644 -o root -g root "$work/niubwaf.service" "$unit"
     systemctl daemon-reload
     if systemctl enable --now niubwaf.service; then
+        local probe_host=$admin_bind
+        if [[ "$probe_host" == 0.0.0.0 ]]; then
+            probe_host=127.0.0.1
+        fi
         printf '正在启动 NiuB WAF，等待管理台就绪…\n'
-        if wait_for_console "$admin_port"; then
-            printf '安装成功：HTTP %s，HTTPS %s，管理台 https://127.0.0.1:%s/\n' "$http_port" "$https_port" "$admin_port"
+        if wait_for_console "$probe_host" "$admin_port"; then
+            printf '安装成功：HTTP %s，HTTPS %s\n' "$http_port" "$https_port"
+            print_console_access "$admin_bind" "$admin_port"
+            printf '初始账号：admin\n'
             printf '初始密码：sudo journalctl -u niubwaf.service --no-pager | grep "初始管理员密码"\n'
-            printf '远程管理：ssh -L %s:127.0.0.1:%s 用户名@服务器IP\n' "$admin_port" "$admin_port"
             return 0
         fi
     fi

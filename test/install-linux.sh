@@ -40,7 +40,13 @@ grep -q -- '--check-only' "$temp/output"
 bash "$root/install.sh" --check-only --http-port 18080 --https-port 18443 --admin-port 19443 >"$temp/output"
 grep -Fxq ':18080' "$temp/ports"
 grep -Fxq ':18443' "$temp/ports"
-grep -Fxq '127.0.0.1:19443' "$temp/ports"
+grep -Fxq '0.0.0.0:19443' "$temp/ports"
+bash "$root/install.sh" --check-only --admin-bind 127.0.0.1 --admin-port 19444 >"$temp/output"
+grep -Fxq '127.0.0.1:19444' "$temp/ports"
+if bash "$root/install.sh" --check-only --admin-bind 192.0.2.256 >"$temp/output" 2>&1; then
+    echo 'invalid management address was accepted' >&2
+    exit 1
+fi
 if bash "$root/install.sh" --check-only --http-port 443 >"$temp/output" 2>&1; then
     echo 'duplicate ports were accepted' >&2
     exit 1
@@ -66,7 +72,19 @@ echo 'PASS help, latest release discovery, custom ports and checksum failure'
         fi
         return 0
     }
-    wait_for_console 19443 2>"$temp/output"
+    wait_for_console 127.0.0.1 19443 2>"$temp/output"
     [[ "$attempts" -eq 2 && ! -s "$temp/output" ]]
 )
 echo 'PASS startup probe retries without printing a transient curl error'
+
+(
+    source <(sed '/^main "\$@"$/d' "$root/install.sh")
+    ip() { printf '%s\n' '192.0.2.1 via 198.51.100.1 dev eth0 src 198.51.100.24 uid 0'; }
+    print_console_access 0.0.0.0 9443 >"$temp/output"
+    grep -Fq 'https://198.51.100.24:9443/' "$temp/output"
+    print_console_access 192.0.2.24 19443 >"$temp/output"
+    grep -Fq 'https://192.0.2.24:19443/' "$temp/output"
+    print_console_access 127.0.0.1 9443 >"$temp/output"
+    grep -Fq 'ssh -L 9443:127.0.0.1:9443' "$temp/output"
+)
+echo 'PASS direct browser URL and SSH hint for loopback'
