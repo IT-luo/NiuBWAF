@@ -38,3 +38,6 @@ jobs:
         run: go test -count=1 ./...
       - name: Frontend tests
         run: node --test test/*.test.cjs
+      - name: Linux installer checks
+        if: runner.os == 'Linux'
+        run: bash test/install-linux.sh

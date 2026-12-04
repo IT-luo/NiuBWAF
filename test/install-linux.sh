@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+temp=$(mktemp -d)
+trap 'rm -f -- "$temp/"{niubwaf,build.tar.gz,SHA256SUMS,ports,output,curl}; rmdir -- "$temp"' EXIT
+export FIXTURE="$temp"
+
+cat >"$temp/niubwaf" <<'BIN'
+#!/usr/bin/env bash
+if [[ "$1" == -version ]]; then
+    echo 'NiuB WAF v1.5.0'
+elif [[ "$1" == -check-ports ]]; then
+    printf '%s\n' "$@" >"$FIXTURE/ports"
+else
+    exit 1
+fi
+BIN
+tar -czf "$temp/build.tar.gz" -C "$temp" niubwaf
+printf '%s  %s\n' "$(sha256sum "$temp/build.tar.gz" | cut -d' ' -f1)" 'niubwaf-v1.5.0-linux-amd64.tar.gz' >"$temp/SHA256SUMS"
+cat >"$temp/curl" <<'CURL'
+#!/usr/bin/env bash
+set -eu
+while (($#)); do
+    if [[ "$1" == -o ]]; then output=$2; shift; fi
+    address=$1
+    shift
+done
+case "$address" in
+    */latest/download/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
+    */download/v1.5.0/SHA256SUMS) cp "$FIXTURE/SHA256SUMS" "$output" ;;
+    */download/v1.5.0/niubwaf-v1.5.0-linux-amd64.tar.gz) cp "$FIXTURE/build.tar.gz" "$output" ;;
+    *) echo "Unexpected fixture URL: $address" >&2; exit 1 ;;
+esac
+CURL
+chmod 700 "$temp/curl"
+export PATH="$temp:$PATH"
+
+bash "$root/install.sh" --help >"$temp/output"
+grep -q -- '--check-only' "$temp/output"
+bash "$root/install.sh" --check-only --http-port 18080 --https-port 18443 --admin-port 19443 >"$temp/output"
+grep -Fxq ':18080' "$temp/ports"
+grep -Fxq ':18443' "$temp/ports"
+grep -Fxq '127.0.0.1:19443' "$temp/ports"
+if bash "$root/install.sh" --check-only --http-port 443 >"$temp/output" 2>&1; then
+    echo 'duplicate ports were accepted' >&2
+    exit 1
+fi
+printf '%064d  %s\n' 1 'niubwaf-v1.5.0-linux-amd64.tar.gz' >"$temp/SHA256SUMS"
+rm -f -- "$temp/ports"
+if bash "$root/install.sh" --check-only --version v1.5.0 >"$temp/output" 2>&1 || [[ -e "$temp/ports" ]]; then
+    echo 'bad checksum reached port preflight' >&2
+    exit 1
+fi
+echo 'PASS help, latest release discovery, custom ports and checksum failure'

@@ -34,6 +34,16 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 - **接入验收与请求诊断**：从实际入口验证 WAF 拦截和正常回源，按请求 ID 查询响应来源、处置结果及有效的请求体上限。[操作步骤](DEPLOY.md#接入验收与请求诊断)
 - **工程特性**：纯 Go SQLite（CGO_ENABLED=0）、单一静态二进制、systemd / Docker 双部署、SQLite 自动备份、强制改密门禁、管理台 HTTPS-only
 
+## Linux 一键安装
+
+适用于 Linux x86_64 和 systemd。服务器有 `curl` 和 `sudo` 时，执行一行即可安装并启动：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
+```
+
+安装使用 GitHub 最新正式版，默认代理端口是 **80 / 443**，管理台只在 **127.0.0.1:9443** 监听。安装完成后，终端会提示如何查看初始密码和从本机建立 SSH 转发。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
+
 ## 快速开始
 
 第一次接入网站，可按部署文档完成站点添加、流量接入、防护验证和误拦截排查。[首次接入一个网站](DEPLOY.md#首次接入一个网站)
