@@ -52,3 +52,21 @@ if bash "$root/install.sh" --check-only --version v1.5.0 >"$temp/output" 2>&1 ||
     exit 1
 fi
 echo 'PASS help, latest release discovery, custom ports and checksum failure'
+
+(
+    source <(sed '/^main "\$@"$/d' "$root/install.sh")
+    attempts=0
+    systemctl() { return 0; }
+    sleep() { :; }
+    curl() {
+        attempts=$((attempts + 1))
+        if (( attempts == 1 )); then
+            [[ "$1" != *S* ]] || printf 'curl: first connection failed\n' >&2
+            return 7
+        fi
+        return 0
+    }
+    wait_for_console 19443 2>"$temp/output"
+    [[ "$attempts" -eq 2 && ! -s "$temp/output" ]]
+)
+echo 'PASS startup probe retries without printing a transient curl error'

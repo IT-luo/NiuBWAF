@@ -40,6 +40,18 @@ installed_check() {
     fi
 }
 
+wait_for_console() {
+    local port=$1 attempt
+    for ((attempt=0; attempt<35; attempt++)); do
+        if systemctl is-active --quiet niubwaf.service &&
+           curl -kfs --noproxy '*' --max-time 2 -o /dev/null "https://127.0.0.1:$port/"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 main() {
     local version='' mirror='' http_port=80 https_port=443 admin_port=9443 check_only=0
     while (( $# )); do
@@ -84,7 +96,7 @@ main() {
         installed_check
     fi
 
-    local sums_url package sha archive bin entry
+    local sums_url package sha archive bin
     work=$(mktemp -d)
     trap 'rm -f -- "$work/SHA256SUMS" "$work/package.tar.gz" "$work/niubwaf" "$work/niubwaf.service"; rmdir -- "$work"' EXIT
     if [[ -n "$version" ]]; then
@@ -170,16 +182,13 @@ UNIT
     install -m 0644 -o root -g root "$work/niubwaf.service" "$unit"
     systemctl daemon-reload
     if systemctl enable --now niubwaf.service; then
-        for ((entry=0; entry<35; entry++)); do
-            if systemctl is-active --quiet niubwaf.service &&
-               curl -kfSs --noproxy '*' --max-time 2 -o /dev/null "https://127.0.0.1:$admin_port/"; then
-                printf '安装成功：HTTP %s，HTTPS %s，管理台 https://127.0.0.1:%s/\n' "$http_port" "$https_port" "$admin_port"
-                printf '初始密码：sudo journalctl -u niubwaf.service --no-pager | grep "初始管理员密码"\n'
-                printf '远程管理：ssh -L %s:127.0.0.1:%s 用户名@服务器IP\n' "$admin_port" "$admin_port"
-                return 0
-            fi
-            sleep 1
-        done
+        printf '正在启动 NiuB WAF，等待管理台就绪…\n'
+        if wait_for_console "$admin_port"; then
+            printf '安装成功：HTTP %s，HTTPS %s，管理台 https://127.0.0.1:%s/\n' "$http_port" "$https_port" "$admin_port"
+            printf '初始密码：sudo journalctl -u niubwaf.service --no-pager | grep "初始管理员密码"\n'
+            printf '远程管理：ssh -L %s:127.0.0.1:%s 用户名@服务器IP\n' "$admin_port" "$admin_port"
+            return 0
+        fi
     fi
     systemctl disable --now niubwaf.service || true
     fail '服务未通过启动检查，已保留文件供排查。请查看 sudo journalctl -u niubwaf.service -n 50 --no-pager'
