@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | su
   curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash -s -- --http-port 8080 --https-port 8443
   ```
 
-- **先预检或指定版本**。传入 `--check-only` 仅下载、校验并检查端口，或用 `--version v1.5.0` 固定正式版。预检默认端口时可能需要 root。如果已部署可信下载镜像，可传入 `--mirror https://下载域名/releases`。镜像只替代安装包下载，校验值仍来自 GitHub。
+- **先预检或指定版本**。传入 `--check-only` 仅下载、校验并检查端口，或用 `--version v1.5.0` 固定正式版。预检默认端口时可能需要 root。如果已部署可信下载镜像，可传入 `--mirror https://下载域名/releases`。镜像只替代安装包下载，校验值仍来自 GitHub。也可用 `--version v1.5.0 --package-url https://下载域名/路径/niubwaf-v1.5.0-linux-amd64.tar.gz` 指定该版本的完整 HTTPS 下载地址。镜像错误、超时或摘要不一致时，会回退到 GitHub。安装包下载因弱网中断时会尝试断点续传。
 - **安装失败**。如果启动检查没有通过，先用 `sudo journalctl -u niubwaf.service -n 50 --no-pager` 查看原因。安装器会停止未通过检查的服务并保留文件供排查。已有实例按 [systemd 升级步骤](#56-升级已有-systemd-服务) 操作。
 
 ## 首次接入一个网站
