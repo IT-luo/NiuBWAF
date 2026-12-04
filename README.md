@@ -39,7 +39,7 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 适用于 Linux x86_64 和 systemd。服务器有 `curl` 和 `sudo` 时，执行一行即可安装并启动：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
+curl -fsSL https://gitee.com/dklwj/NiuBWAF/blob/main/install.sh | sudo bash
 ```
 
 安装使用 GitHub 最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会直接显示登录地址、初始账号和初始密码。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
