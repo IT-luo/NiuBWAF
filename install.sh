@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-release_url=https://github.com/IT-luo/NiuBWAF/releases
+release_url=https://gitee.com/dklwj/NiuBWAF/releases
 install_dir=/opt/niubwaf
 unit=/etc/systemd/system/niubwaf.service
 stable='v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
@@ -14,7 +14,7 @@ usage() {
                      [--mirror https://host/releases | --package-url https://host/package.tar.gz]
                      [--check-only]
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
---check-only 只下载、校验并检查端口。自定义下载地址仍使用 GitHub 校验值。
+--check-only 只下载、校验并检查端口。自定义下载地址仍使用 Gitee 校验值。
 --package-url 指定完整的安装包地址，须与 --version 一起使用。
 HELP
 }
@@ -182,22 +182,19 @@ main() {
 
     local sums_url package sha archive bin
     work=$(mktemp -d)
-    trap 'rm -f -- "$work/SHA256SUMS" "$work/package.tar.gz" "$work/niubwaf" "$work/niubwaf.service"; rmdir -- "$work"' EXIT
-    if [[ -n "$version" ]]; then
-        sums_url="$release_url/download/$version/SHA256SUMS"
-    else
-        sums_url="$release_url/latest/download/SHA256SUMS"
-    fi
-    download "$sums_url" "$work/SHA256SUMS" 65536 || fail '无法读取 GitHub 发布校验清单'
+    trap 'rm -f -- "$work/SHA256SUMS" "$work/package.tar.gz" "$work/meta.json" "$work/niubwaf" "$work/niubwaf.service"; rmdir -- "$work"' EXIT
     if [[ -z "$version" ]]; then
-        package=$(awk -v pattern="^niubwaf-$stable-linux-amd64[.]tar[.]gz$" '
-            { sub(/\r$/, "", $2) }
-            $2 ~ pattern { print $2; count++ }
-            END { if (count != 1) exit 1 }
-        ' "$work/SHA256SUMS") || fail '最新发布未提供唯一的 Linux amd64 正式版安装包'
-        version=${package#niubwaf-}
-        version=${version%-linux-amd64.tar.gz}
+        if command -v python3 >/dev/null; then
+            download "https://gitee.com/api/v5/repos/dklwj/NiuBWAF/releases/latest" "$work/meta.json" 262144 ||
+                fail "无法读取 Gitee 最新正式版信息"
+            version=$(python3 -c 'import json, sys; release = json.load(sys.stdin); sys.exit("不是正式版") if release.get("prerelease") or release.get("draft") else print(release["tag_name"])' <"$work/meta.json") || fail "Gitee 发行版信息无效"
+            [[ "$version" =~ ^$stable$ ]] || fail "Gitee 未提供有效的正式版标签"
+        else
+            version=v1.5.0
+        fi
     fi
+    sums_url="$release_url/download/$version/SHA256SUMS"
+    download "$sums_url" "$work/SHA256SUMS" 65536 || fail '无法读取 Gitee 发布校验清单'
     package="niubwaf-$version-linux-amd64.tar.gz"
     sha=$(awk -v name="$package" '
         { sub(/\r$/, "", $2) }
@@ -214,7 +211,7 @@ main() {
         printf '镜像安装包已通过官方 SHA-256 校验。\n'
     else
         if [[ -n "$package_url" ]]; then
-            printf '镜像不可用或校验失败，改从 GitHub 下载。\n' >&2
+            printf '镜像不可用或校验失败，改从 Gitee 下载。\n' >&2
             rm -f -- "$archive"
         fi
         download_archive "$release_url/download/$version/$package" "$archive" "$sha" || {
