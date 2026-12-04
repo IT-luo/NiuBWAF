@@ -113,3 +113,22 @@ echo 'PASS startup probe retries without printing a transient curl error'
     grep -Fq 'ssh -L 9443:127.0.0.1:9443' "$temp/output"
 )
 echo 'PASS direct browser URL and SSH hint for loopback'
+(
+    source <(sed '/^main "\$@"$/d' "$root/install.sh")
+    expected_invocation=0123456789abcdef0123456789abcdef
+    systemctl() {
+        [[ "$*" == 'show niubwaf.service -p InvocationID --value' ]] || return 1
+        printf '%s\n' "$expected_invocation"
+    }
+    journalctl() {
+        [[ "${@: -1}" == "_SYSTEMD_INVOCATION_ID=$expected_invocation" ]] || return 1
+        printf '%s\n' '2026/12/04 08:00:00 初始管理员密码: deadbeef01234567（仅首次初始化显示，请立即修改）'
+    }
+    print_initial_password >"$temp/output"
+    grep -Fxq '初始密码：deadbeef01234567' "$temp/output"
+    expected_invocation=''
+    print_initial_password >"$temp/output"
+    ! grep -q 'deadbeef' "$temp/output"
+    grep -q 'journalctl' "$temp/output"
+)
+echo 'PASS initial password is shown only from the current start'
