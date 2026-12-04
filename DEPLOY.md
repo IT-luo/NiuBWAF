@@ -13,6 +13,26 @@
 
 ---
 
+## Linux 一键安装
+
+用于尚未安装 NiuB WAF 的 Linux x86_64 systemd 主机。普通管理员使用 `sudo`。以 root 登录时可将命令中的 `sudo bash` 改为 `bash`。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
+```
+
+安装器会从 GitHub 获取正式版和对应 SHA-256，检查端口后安装到 `/opt/niubwaf`，数据保存在 `/opt/niubwaf/data`。安装成功后，服务会启动并设置为开机启动。发现已有服务、安装目录或端口占用时会停止，现有服务与数据保持原样。
+
+- **访问管理台**。远程操作时使用 `ssh -L 9443:127.0.0.1:9443 用户名@服务器IP`，然后在自己的浏览器打开 `https://127.0.0.1:9443/`。首次登录用启动日志中的初始密码。
+- **端口已占用**。可给脚本传入 `--http-port 8080 --https-port 8443 --admin-port 9443`：
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash -s -- --http-port 8080 --https-port 8443
+  ```
+
+- **先预检或指定版本**。传入 `--check-only` 仅下载、校验并检查端口，或用 `--version v1.5.0` 固定正式版。预检默认端口时可能需要 root。如果已部署可信下载镜像，可传入 `--mirror https://下载域名/releases`。镜像只替代安装包下载，校验值仍来自 GitHub。
+- **安装失败**。如果启动检查没有通过，先用 `sudo journalctl -u niubwaf.service -n 50 --no-pager` 查看原因。安装器会停止未通过检查的服务并保留文件供排查。已有实例按 [systemd 升级步骤](#56-升级已有-systemd-服务) 操作。
+
 ## 首次接入一个网站
 
 登录后可在「运行维护 → 运行信息」查看 NiuB WAF 版本。也可运行 `./niubwaf -version`，Windows 使用 `.\niubwaf.exe -version`。自行构建时可用 `-ldflags '-X main.version=版本号'` 写入版本标识。Docker 构建可传 `--build-arg NIUBWAF_VERSION=版本号`。未指定版本号的源码构建显示为开发构建。
