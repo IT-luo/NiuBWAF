@@ -23,6 +23,14 @@ curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | su
 
 安装器会从 GitHub 获取正式版和对应 SHA-256，检查端口后安装到 `/opt/niubwaf`，数据保存在 `/opt/niubwaf/data`。安装成功后，服务会启动并设置为开机启动。发现已有服务、安装目录或端口占用时会停止，现有服务与数据保持原样。
 
+国内可从 [Gitee 发行版](https://gitee.com/dklwj/NiuBWAF/releases) 下载安装。脚本、正式版本信息、校验清单和安装包均从 Gitee 获取：
+
+```bash
+curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s -- --source gitee
+```
+
+自动查询最新正式版需要 `python3`。没有 `python3` 时，可追加 `--version v1.5.0` 直接安装指定版本。
+
 - **访问管理台**。一键新装默认监听 `0.0.0.0:9443`。在自己的浏览器打开 `https://服务器IP:9443/`，使用终端显示的账号 `admin` 和初始密码登录，首次登录时修改密码。云服务器可使用公网 IP，内网部署使用客户端可达的内网 IP。请在防火墙或安全组中只向管理员来源开放 9443。
 - **指定管理地址**。使用 `--admin-bind 服务器内网IP` 绑定指定网卡；使用 `--admin-bind 127.0.0.1` 仅监听本机。仅监听本机时可使用 `ssh -L 9443:127.0.0.1:9443 用户名@服务器IP` 转发后访问。
 - **端口已占用**。可给脚本传入 `--http-port 8080 --https-port 8443 --admin-port 9443`：

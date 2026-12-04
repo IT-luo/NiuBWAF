@@ -9,12 +9,12 @@ stable='v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
 
 usage() {
     cat <<'HELP'
-用法: bash install.sh [--version vX.Y.Z] [--http-port 80] [--https-port 443]
+用法: bash install.sh [--source github|gitee] [--version vX.Y.Z] [--http-port 80] [--https-port 443]
                      [--admin-bind 0.0.0.0] [--admin-port 9443]
                      [--mirror https://host/releases | --package-url https://host/package.tar.gz]
                      [--check-only]
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
---check-only 只下载、校验并检查端口。自定义下载地址仍使用 GitHub 校验值。
+--check-only 只下载、校验并检查端口。Gitee 源仅访问 Gitee，默认自动查版本需要 python3。
 --package-url 指定完整的安装包地址，须与 --version 一起使用。
 HELP
 }
@@ -129,14 +129,15 @@ wait_for_console() {
 }
 
 main() {
-    local version='' mirror='' package_url='' http_port=80 https_port=443 admin_bind=0.0.0.0 admin_port=9443 check_only=0
+    local source=github version='' mirror='' package_url='' http_port=80 https_port=443 admin_bind=0.0.0.0 admin_port=9443 check_only=0
     while (( $# )); do
         case "$1" in
             --help|-h) usage; return 0 ;;
             --check-only) check_only=1; shift ;;
-            --version|--mirror|--package-url|--http-port|--https-port|--admin-bind|--admin-port)
+            --source|--version|--mirror|--package-url|--http-port|--https-port|--admin-bind|--admin-port)
                 (( $# >= 2 )) || fail "$1 缺少参数"
                 case "$1" in
+                    --source) source=$2 ;;
                     --version) version=$2 ;;
                     --mirror) mirror=${2%/} ;;
                     --package-url) package_url=$2 ;;
@@ -149,6 +150,14 @@ main() {
             *) fail "未知参数 $1，运行 --help 查看用法" ;;
         esac
     done
+    case "$source" in
+        github) ;;
+        gitee)
+            [[ -z "$mirror" && -z "$package_url" ]] || fail 'Gitee 模式使用 Gitee 的正式发行附件'
+            release_url=https://gitee.com/dklwj/NiuBWAF/releases
+            ;;
+        *) fail '下载源只支持 github 或 gitee' ;;
+    esac
     [[ -z "$version" || "$version" =~ ^$stable$ ]] || fail '版本须为正式版标签，例如 v1.5.0'
     [[ -z "$mirror" || "$mirror" =~ ^https://[a-zA-Z0-9.:-]+(/[a-zA-Z0-9._/-]*)?$ ]] ||
         fail '镜像须为 HTTPS 目录地址'
@@ -182,13 +191,21 @@ main() {
 
     local sums_url package sha archive bin
     work=$(mktemp -d)
-    trap 'rm -f -- "$work/SHA256SUMS" "$work/package.tar.gz" "$work/niubwaf" "$work/niubwaf.service"; rmdir -- "$work"' EXIT
+    trap 'rm -f -- "$work/SHA256SUMS" "$work/package.tar.gz" "$work/meta.json" "$work/niubwaf" "$work/niubwaf.service"; rmdir -- "$work"' EXIT
+    if [[ "$source" == gitee && -z "$version" ]]; then
+        command -v python3 >/dev/null || fail '自动检查 Gitee 最新版需要 python3，也可用 --version 指定版本'
+        download 'https://gitee.com/api/v5/repos/dklwj/NiuBWAF/releases/latest' "$work/meta.json" 262144 ||
+            fail '无法读取 Gitee 最新正式版信息'
+        version=$(python3 -c 'import json, sys; release = json.load(sys.stdin); sys.exit("不是正式版") if release.get("prerelease") or release.get("draft") else print(release["tag_name"])' <"$work/meta.json") ||
+            fail 'Gitee 发行版信息无效'
+        [[ "$version" =~ ^$stable$ ]] || fail 'Gitee 未提供有效的正式版标签'
+    fi
     if [[ -n "$version" ]]; then
         sums_url="$release_url/download/$version/SHA256SUMS"
     else
         sums_url="$release_url/latest/download/SHA256SUMS"
     fi
-    download "$sums_url" "$work/SHA256SUMS" 65536 || fail '无法读取 GitHub 发布校验清单'
+    download "$sums_url" "$work/SHA256SUMS" 65536 || fail "无法读取 $source 发布校验清单"
     if [[ -z "$version" ]]; then
         package=$(awk -v pattern="^niubwaf-$stable-linux-amd64[.]tar[.]gz$" '
             { sub(/\r$/, "", $2) }
