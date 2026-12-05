@@ -3,11 +3,14 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"niubwaf/internal/store"
@@ -16,6 +19,19 @@ import (
 type capturedAlert struct {
 	path    string
 	payload map[string]any
+}
+
+type alertTestTransport func(*http.Request) (*http.Response, error)
+
+func (f alertTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func useAlertTestTransport(t *testing.T, transport alertTestTransport) {
+	t.Helper()
+	previous := alertClient
+	client := *alertClient
+	client.Transport = transport
+	alertClient = &client
+	t.Cleanup(func() { alertClient = previous })
 }
 
 func newAlertTestProxy(t *testing.T) *Proxy {
@@ -48,12 +64,66 @@ func newAlertCaptureServer(t *testing.T, statuses map[string]int) (*httptest.Ser
 		requests <- capturedAlert{path: r.URL.Path, payload: payload}
 		status := statuses[r.URL.Path]
 		if status == 0 {
+			if payload["msgtype"] == "text" {
+				_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+				return
+			}
 			status = http.StatusNoContent
 		}
 		w.WriteHeader(status)
 	}))
 	t.Cleanup(server.Close)
 	return server, requests
+}
+
+func TestRobotAlertRequiresAcknowledgement(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"accepted", http.StatusOK, `{"errcode":0,"errmsg":"ok"}`, nil},
+		{"rejected", http.StatusOK, `{"errcode":1,"errmsg":"rejected"}`, errAlertRejected},
+		{"missing code", http.StatusOK, `{"errmsg":"ok"}`, errAlertRejected},
+		{"null code", http.StatusOK, `{"errcode":null}`, errAlertRejected},
+		{"invalid body", http.StatusOK, `invalid`, errAlertRejected},
+		{"truncated body", http.StatusOK, `{"errcode":`, errAlertRejected},
+		{"trailing content", http.StatusOK, `{"errcode":0} invalid`, errAlertRejected},
+		{"oversized body", http.StatusOK, `{"errcode":0}` + strings.Repeat(" ", 4096), errAlertRejected},
+		{"no body", http.StatusNoContent, "", errAlertRejected},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			useAlertTestTransport(t, func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.body))}, nil
+			})
+			err := (&Proxy{}).postJSONContext(context.Background(), "https://notify.test/robot", struct{}{}, true)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("robot acknowledgement = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
+func TestRobotAlertAcknowledgementReadFailure(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"timeout", context.DeadlineExceeded, errAlertTimeout},
+		{"interrupted response", io.ErrUnexpectedEOF, errAlertRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			useAlertTestTransport(t, func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(test.err))}, nil
+			})
+			err := (&Proxy{}).postJSONContext(context.Background(), "https://notify.test/robot", struct{}{}, true)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("robot acknowledgement = %v, want %v", err, test.want)
+			}
+		})
+	}
 }
 
 func nextAlert(t *testing.T, requests <-chan capturedAlert) capturedAlert {
@@ -192,12 +262,13 @@ func TestProxyNotifyPartialAndTotalFailure(t *testing.T) {
 func TestLegacyAlertCompatibility(t *testing.T) {
 	server, requests := newAlertCaptureServer(t, map[string]int{"/bad": http.StatusInternalServerError})
 	p := newAlertTestProxy(t)
+	setAlertSetting(t, p, "alert_enabled", "on")
 	setAlertSetting(t, p, "alert_webhook", server.URL+"/webhook")
 	setAlertSetting(t, p, "alert_dingtalk", server.URL+"/dingtalk")
 	setAlertSetting(t, p, "alert_wecom", server.URL+"/wecom")
 
 	message := "攻击激增测试"
-	p.dispatchAlert(message, 17, 60, 5)
+	p.deliverSpikeAlert(context.Background(), attackSpikeAlert{message: message, count: 17, window: 60, threshold: 5, expires: time.Now().Add(time.Minute)})
 	byPath := map[string]map[string]any{}
 	for range 3 {
 		request := nextAlert(t, requests)
@@ -231,5 +302,28 @@ func TestLegacyAlertCompatibility(t *testing.T) {
 	testWecom := nextAlert(t, requests)
 	if testWecom.path != "/bad" || !strings.Contains(alertTextContent(t, testWecom.payload), "告警测试") {
 		t.Fatalf("AlertTest wecom = %+v", testWecom)
+	}
+}
+
+func TestSpikeExpiryDoesNotInterruptDeliveryInProgress(t *testing.T) {
+	var paths []string
+	useAlertTestTransport(t, func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/webhook" {
+			time.Sleep(300 * time.Millisecond)
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"errcode":0}`))}, nil
+	})
+	p := newAlertTestProxy(t)
+	setAlertSetting(t, p, "alert_enabled", "on")
+	for _, channel := range store.AlertChannels() {
+		setAlertSetting(t, p, "alert_"+channel, "https://notify.test/"+channel)
+	}
+	p.deliverSpikeAlert(context.Background(), attackSpikeAlert{
+		message: "spike", expires: time.Now().Add(150 * time.Millisecond),
+	})
+	if got := strings.Join(paths, ","); got != "/webhook,/dingtalk,/wecom" {
+		t.Fatalf("channels attempted = %s", got)
 	}
 }

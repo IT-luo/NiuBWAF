@@ -138,8 +138,13 @@ func TestReplayHandlesRedactedQuery(t *testing.T) {
 	rule.Conditions = `[{"field":"param","name":"query","op":"eq","value":"log-fixture"}]`
 	rec := doReplayTestRequest(a, nil, replayRuleRequest{Rule: rule})
 	resp := decodeReplayTestResponse(t, rec)
-	if resp.Matched != 1 || resp.Indeterminate != 1 || strings.Contains(rec.Body.String(), "log-fixture") {
-		t.Fatalf("旧记录应可评估且对外脱敏，新记录应标记为不可判定: %+v", resp)
+	if resp.Matched != 0 || resp.Indeterminate != 2 || strings.Contains(rec.Body.String(), "log-fixture") {
+		t.Fatalf("旧版与新版日志的已脱敏查询参数均应不可判定: %+v", resp)
+	}
+	rule.Conditions = `[{"field":"path","op":"eq","value":"/match"}]`
+	resp = decodeReplayTestResponse(t, doReplayTestRequest(a, nil, replayRuleRequest{Rule: rule}))
+	if resp.Matched != 1 || resp.NotMatched != 1 {
+		t.Fatalf("脱敏后仍应支持路径条件: %+v", resp)
 	}
 }
 

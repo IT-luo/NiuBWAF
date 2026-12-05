@@ -2,11 +2,75 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"sync"
 
 	"niubwaf/internal/store"
 )
+
+// An inspected body stays available for retries until an origin response is
+// accepted. An outgoing transport may still be reading when headers arrive.
+type inspectedBody struct {
+	mu      sync.Mutex
+	data    []byte
+	readers int
+	done    bool
+	release func()
+}
+
+func (b *inspectedBody) open() (io.ReadCloser, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.done {
+		return nil, errors.New("inspected request body is no longer available")
+	}
+	b.readers++
+	return &inspectedBodyReader{body: b, reader: bytes.NewReader(b.data)}, nil
+}
+
+func (b *inspectedBody) finish() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.done = true
+	b.releaseIfIdle()
+}
+
+func (b *inspectedBody) releaseIfIdle() {
+	if b.done && b.readers == 0 && b.release != nil {
+		b.data = nil
+		b.release()
+		b.release = nil
+	}
+}
+
+type inspectedBodyReader struct {
+	body   *inspectedBody
+	reader *bytes.Reader
+}
+
+func (r *inspectedBodyReader) Read(p []byte) (int, error) {
+	r.body.mu.Lock()
+	defer r.body.mu.Unlock()
+	if r.reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return r.reader.Read(p)
+}
+
+func (r *inspectedBodyReader) Close() error {
+	r.body.mu.Lock()
+	defer r.body.mu.Unlock()
+	if r.reader != nil {
+		r.reader = nil
+		r.body.readers--
+		r.body.releaseIfIdle()
+	}
+	return nil
+}
 
 const uploadBodyBudget int64 = 128 << 20
 

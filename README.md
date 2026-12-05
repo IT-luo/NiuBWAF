@@ -48,20 +48,32 @@ curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | su
 
 第一次接入网站，可按部署文档完成站点添加、流量接入、防护验证和误拦截排查。[首次接入一个网站](DEPLOY.md#首次接入一个网站)
 
-Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载对应平台的发布包和同一版本的 `SHA256SUMS`。以下以 Linux `v1.4.0` 为例。
+Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载对应平台的发布包和同一版本的 `SHA256SUMS`。以下使用支持 `-check-ports` 的 Linux 发布包，将文件名中的版本替换成实际版本。
+
+如果发布页还没有支持 `-check-ports` 的二进制，可以用包含该功能的源码构建。 [源码构建步骤](DEPLOY.md#32-从源码编译)
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf niubwaf-v1.4.0-linux-amd64.tar.gz && \
-  ./niubwaf -proxy :8080 -tls :8443 -admin 127.0.0.1:9443 -data ./data
+package='niubwaf-<版本>-linux-amd64.tar.gz'
+checksum=$(awk -v name="$package" '$2 == name {print}' SHA256SUMS)
+test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$package" && \
+  sudo ./niubwaf -check-ports -proxy :80 -tls :443 -admin 127.0.0.1:9443
 ```
+
+预检通过后，按部署文档安装并启动服务。端口占用时可调整参数后重试。Linux 上直接绑定低端口需要相应权限。 [systemd 安装](DEPLOY.md#5-systemd-部署推荐) · [Docker 安装](DEPLOY.md#6-docker-部署备选)
 
 安装支持 `-log-storage` 的版本时，可在首次启动前选择日志存储。默认是 `file`（本地 NDJSON 文件），也可以选 `sqlite`（本地 SQLite）。[各平台配置方法](DEPLOY.md#日志存储方式)
 
 首次打开 `https://127.0.0.1:9443`，使用启动日志中的随机初始密码登录并按提示修改。控制台默认只监听本机，远程管理可使用 SSH 隧道。首次接入建议先选择一个可测试的站点，再分别验证本机路由和外部入口。[首次启动与接入](DEPLOY.md#7-首次启动与初始化)
 
-Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从版本标签交叉编译。[Windows 部署](DEPLOY.md#34-windows-x64-原生部署) · [Linux 与 Docker 部署](DEPLOY.md)
+Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从源码交叉编译。 [Windows 部署](DEPLOY.md#34-windows-x64-原生部署) · [Linux 与 Docker 部署](DEPLOY.md)
 
 > 国内省市和运营商优先使用 ip2region，海外归属地使用 DB-IP Lite。可按部署文档安装离线数据文件。 [离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
+
+### 从已有版本升级
+
+`v1.5.1` 正式发行附件上线后，已启用热升级的 Linux amd64 systemd 用户可用官方安装器将 `v1.5.0` 一次性过渡到 `v1.5.1`，保留现有数据。后续受支持的版本可在「运行维护 → 程序更新」确认升级，新进程通过健康检查后控制台自动刷新。Windows 和 Docker 按各自的部署流程更新。[Linux 程序更新与过渡步骤](DEPLOY.md#linux-systemd-程序更新)
+
+支持在「运行维护 → 运行巡检」从官方源检查和安装 DB-IP Lite 与 ip2region 更新。数据通过校验后热加载。[离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
 
 ## 界面预览
 

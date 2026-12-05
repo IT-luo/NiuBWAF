@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -15,14 +16,18 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	"niubwaf/internal/api"
 	"niubwaf/internal/certmgr"
 	"niubwaf/internal/engine"
+	"niubwaf/internal/geodata"
 	"niubwaf/internal/installstats"
 	"niubwaf/internal/monitor"
 	"niubwaf/internal/proxy"
@@ -34,27 +39,62 @@ import (
 var version = "dev"
 
 func main() {
+	if handled, err := runProgramUpdateCommand(os.Args[1:]); handled {
+		if err != nil {
+			var processErr *exec.ExitError
+			if errors.As(err, &processErr) && processErr.ExitCode() > 0 {
+				os.Exit(processErr.ExitCode())
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	showVersion := flag.Bool("version", false, "显示 NiuB WAF 版本")
-	proxyAddr := flag.String("proxy", ":8080", "防护代理 HTTP 监听地址")
-	tlsAddr := flag.String("tls", ":8443", "防护代理 HTTPS 监听地址")
+	checkPorts := flag.Bool("check-ports", false, "检查配置的监听地址能否绑定，然后退出")
+	proxyAddr := flag.String("proxy", ":80", "防护代理 HTTP 监听地址")
+	tlsAddr := flag.String("tls", ":443", "防护代理 HTTPS 监听地址")
+	publicHTTPSPort := flag.String("public-https-port", os.Getenv("NIUBWAF_PUBLIC_HTTPS_PORT"), "对外 HTTPS 端口，用于 HTTP 跳转（默认使用 -tls 的端口）")
 	certFile := flag.String("cert", "", "代理默认证书文件（PEM），留空则自动生成自签名证书")
 	keyFile := flag.String("key", "", "代理默认私钥文件（PEM）")
 	adminAddr := flag.String("admin", "127.0.0.1:9443", "管理控制台监听地址")
 	adminCert := flag.String("admin-cert", "", "管理控制台证书文件（PEM），留空自动生成自签名证书")
 	adminKey := flag.String("admin-key", "", "管理控制台私钥文件（PEM）")
 	dataDir := flag.String("data", "./data", "数据目录")
+	geoAutoUpdate := flag.Bool("geo-auto-update", os.Getenv("NIUBWAF_GEO_AUTO_UPDATE") == "on", "每日检查并自动更新 DB-IP Lite 和 ip2region 离线库")
+	geoUpdateMirror := flag.String("geo-update-mirror", os.Getenv("NIUBWAF_GEO_UPDATE_MIRROR"), "IP 离线库 HTTPS 镜像目录")
+	geoUpdateKey := flag.String("geo-update-public-key", os.Getenv("NIUBWAF_GEO_UPDATE_PUBLIC_KEY"), "IP 离线库镜像的 Ed25519 公钥（Base64）")
+	geoDownload := flag.Bool("geo-download", false, "检查并下载 DB-IP Lite 离线库后退出")
+	geoActivate := flag.String("geo-activate", "", "选择下次启动使用的 DB-IP Lite 版本（YYYY-MM 或 legacy）后退出")
 	logStorageDefault := os.Getenv("NIUBWAF_LOG_STORAGE")
 	if logStorageDefault == "" {
 		logStorageDefault = store.LogStorageFile
 	}
 	logStorage := flag.String("log-storage", logStorageDefault, "攻击和审计日志存储（file 或 sqlite）")
 	upstreamConnections := flag.Int("upstream-connections", proxy.DefaultUpstreamConnections, "每个上游源站的连接和代理并发上限（0 取消该上限）")
+	screenEgressLocation := flag.Bool("screen-egress-location", false, "允许实时大屏在需要时通过公网出口 IP 估算归属地")
 	// Accept the retired option so existing service units can upgrade.
 	flag.String("acme-http", "", "deprecated compatibility option")
-	hotUpgrade := flag.Bool("hot-upgrade", false, "Linux 二进制热升级（SIGHUP）")
+	hotUpgrade := flag.Bool("hot-upgrade", os.Getenv("NIUBWAF_HOT_UPGRADE") == "1", "Linux 二进制热升级（SIGHUP）")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("NiuB WAF", version)
+		return
+	}
+	if *checkPorts {
+		if err := checkListenPorts(*proxyAddr, *tlsAddr, *adminAddr); err != nil {
+			log.Fatalf("端口预检失败: %v", err)
+		}
+		fmt.Printf("端口预检通过（HTTP %s，HTTPS %s，管理台 %s）\n", *proxyAddr, *tlsAddr, *adminAddr)
+		return
+	}
+	if *geoDownload || *geoActivate != "" {
+		if *geoDownload && *geoActivate != "" {
+			log.Fatal("-geo-download 和 -geo-activate 必须分别运行")
+		}
+		if err := runGeoDataCommand(*dataDir, *geoUpdateMirror, *geoUpdateKey, *geoActivate); err != nil {
+			log.Fatalf("地域库操作失败: %v", err)
+		}
 		return
 	}
 	if *upstreamConnections < 0 {
@@ -62,6 +102,14 @@ func main() {
 	}
 	if *logStorage != store.LogStorageFile && *logStorage != store.LogStorageSQLite {
 		log.Fatal("-log-storage 必须为 file 或 sqlite")
+	}
+	var publicHTTPSAddr string
+	if *publicHTTPSPort != "" {
+		port, err := strconv.Atoi(*publicHTTPSPort)
+		if err != nil || port < 1 || port > 65535 {
+			log.Fatal("-public-https-port 必须为 1 到 65535 的整数")
+		}
+		publicHTTPSAddr = net.JoinHostPort("", strconv.Itoa(port))
 	}
 
 	fmt.Println("==============================================")
@@ -88,6 +136,10 @@ func main() {
 			return
 		}
 		defer worker.Close()
+		*tlsAddr, err = inheritedHTTPSAddress(worker)
+		if err != nil {
+			log.Fatalf("无法读取继承的 HTTPS 监听地址: %v", err)
+		}
 	}
 
 	st, err := store.OpenWithLogStorage(dbPath, *logStorage)
@@ -109,7 +161,26 @@ func main() {
 	}
 	log.Printf("引擎就绪（OWASP CRS %s，平衡/严格双模式），耗时 %s", engine.CRSVersion, time.Since(start).Round(time.Millisecond))
 
-	geo := proxy.NewGeoIP(*dataDir)
+	geoUpdater, err := geodata.NewWithPublicKey(*dataDir, *geoUpdateMirror, *geoUpdateKey)
+	if err != nil {
+		log.Fatalf("地域库更新配置无效: %v", err)
+	}
+	geoBundle, err := geodata.ActiveBundle(*dataDir)
+	if err != nil {
+		log.Printf("已选地域库不可用，加载原数据目录: %v", err)
+		geoBundle = ""
+	}
+	geo := proxy.NewGeoIPWithMMDBDir(*dataDir, geoBundle)
+	defer geo.CloseMMDB()
+	if err := followLiveXDB(geo, *dataDir); err != nil {
+		log.Printf("已选 ip2region 库不可用，保留原数据目录的库: %v", err)
+	}
+	var geoSwitchMu sync.Mutex
+	applyGeoUpdate := func(month string) error {
+		geoSwitchMu.Lock()
+		defer geoSwitchMu.Unlock()
+		return applyGeoVersion(geo, *dataDir, month)
+	}
 	if geo.Available() || geo.CityAvailable() {
 		log.Printf("IP 归属库已加载（城市归属可用=%v ip2region=%v 离线城市库=%v ASN库=%v）", geo.CityAvailable(), geo.XDBAvailable(), geo.CityDatabaseAvailable(), geo.ASNAvailable())
 		if !geo.ASNAvailable() {
@@ -138,9 +209,13 @@ func main() {
 		log.Println("Turnstile 人机验证已配置")
 	}
 	p.HTTPSAddr = *tlsAddr
+	if publicHTTPSAddr != "" {
+		p.HTTPSAddr = publicHTTPSAddr
+	}
 	a := api.New(st, p)
 	a.Version = version
 	a.DataDir = *dataDir
+	a.ScreenEgressEnabled = *screenEgressLocation
 	a.Certificates = certmgr.New(st.DB, *dataDir, p.Reload, p.Notify)
 	if worker != nil {
 		a.ConsoleSessionScope = worker.SessionScope()
@@ -181,6 +256,17 @@ func main() {
 	if *certFile != "" && *keyFile != "" {
 		defaultCertPath = *certFile
 	}
+	geoRuntime := geodata.Runtime{
+		ActiveDBIP:         geo.CompleteMMDBBuildMonth,
+		ActiveXDB:          func() string { return geodata.XDBVersion(*dataDir, geo.XDBPath()) },
+		ActiveXDBGitDigest: func() string { _, digest := geo.XDBIdentity(); return digest },
+		ApplyDBIP:          applyGeoUpdate,
+		ApplyXDB: func(path string, selectVersion func() error) error {
+			geoSwitchMu.Lock()
+			defer geoSwitchMu.Unlock()
+			return geo.ReloadXDB(path, selectVersion)
+		},
+	}
 	inspector, err := monitor.New(monitor.Config{
 		Store: st, DataDir: *dataDir, DefaultCertFile: defaultCertPath, AdminCertFile: adminCertPath,
 		UpstreamSource: monitor.UpstreamSourceFunc(func(ctx context.Context) ([]monitor.UpstreamStatus, error) {
@@ -209,18 +295,62 @@ func main() {
 			}
 			return out, nil
 		}),
-		Notifier: p,
+		GeoUpdateStatus: func() geodata.Status {
+			status := geoUpdater.Status()
+			if status.XDB == nil {
+				status.XDB = &geodata.XDBStatus{}
+			}
+			path, digest := geo.XDBIdentity()
+			status.XDB.SetActive(digest, geodata.XDBVersion(*dataDir, path))
+			return status
+		},
+		ActiveGeoBundle: geoRuntime.ActiveDBIP,
+		Notifier:        p,
 	})
 	if err != nil {
 		log.Fatalf("巡检模块初始化失败: %v", err)
 	}
 	a.Inspector = inspector
 
-	console := http.FileServer(http.FS(web.FS))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
+	defer stopMaintenance()
+	geoRequest := func(ctx context.Context, run func(context.Context) error) error {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stopOnRetire := context.AfterFunc(maintenanceCtx, cancel)
+		defer stopOnRetire()
+		if err := maintenanceCtx.Err(); err != nil {
+			return err
+		}
+		return run(ctx)
+	}
+	a.ProgramUpdate = a.ProgramUpdateHandler(version, worker != nil)
+	a.GeoDiscover = func(ctx context.Context) error {
+		return geoRequest(ctx, func(ctx context.Context) error {
+			return geoUpdater.Refresh(ctx, geoRuntime, nil, false)
+		})
+	}
+	a.GeoInstall = func(ctx context.Context, selection geodata.Selection) (geodata.Selection, error) {
+		var installed geodata.Selection
+		err := geoRequest(ctx, func(ctx context.Context) error {
+			var err error
+			installed, err = geoUpdater.InstallSelection(ctx, geoRuntime, selection)
+			return err
+		})
+		return installed, err
+	}
+
+	consoleFiles := http.FileServer(http.FS(web.FS))
+	console := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		consoleFiles.ServeHTTP(w, r)
+	})
 
 	adminServer := &http.Server{
 		Addr:              *adminAddr,
-		Handler:           a.Handler(console),
+		Handler:           withProgramHealth(a.Handler(console), version, st.DB.PingContext),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -244,7 +374,7 @@ func main() {
 
 	// ReadTimeout 约束从接受到读完请求体的时间；不设置全局 WriteTimeout，避免截断 SSE/WebSocket 长响应。
 	services := []httpService{
-		{name: "管理控制台", server: adminServer, useTLS: true, certFile: adminCertPath, keyFile: adminKeyPath, maxConnections: 32},
+		{name: "管理控制台", server: adminServer, useTLS: true, certFile: adminCertPath, keyFile: adminKeyPath, maxConnections: 32, shutdownOnRetire: true},
 		{name: "HTTPS 防护代理", server: proxyTLSServer, useTLS: true, maxConnections: 1024},
 		{name: "HTTP 防护代理", server: proxyServer, maxConnections: 1024},
 	}
@@ -252,10 +382,6 @@ func main() {
 	log.Printf("防护代理 HTTPS 监听: %s（按站点 SNI 证书，可在控制台配置）", *tlsAddr)
 	log.Printf("防护代理 HTTP 监听: %s", *proxyAddr)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
-	defer stopMaintenance()
 	var upgrade serviceUpgrade
 	var settingsDone <-chan struct{}
 	if worker != nil {
@@ -265,21 +391,30 @@ func main() {
 		upgrade = worker
 		settingsDone = watchSharedSettings(ctx, st, p)
 	}
-	var maintenanceDone, certificatesDone, installReportDone <-chan struct{}
+	var maintenanceDone, certificatesDone, installReportDone, geoUpdateDone, geoFollowDone, programAuditDone <-chan struct{}
 	runErr := runHTTPServices(ctx, services, upgrade, func() {
 		installReportDone = installReporter.Start(maintenanceCtx)
 		p.ResumeBackgroundJobs()
+		geoUpdateDone = geoUpdater.RunRefresh(maintenanceCtx, geoRuntime, *geoAutoUpdate)
+		if worker != nil {
+			geoFollowDone = watchLiveGeoBundle(maintenanceCtx, func() error {
+				geoSwitchMu.Lock()
+				defer geoSwitchMu.Unlock()
+				return errors.Join(followLiveGeoBundle(geo, *dataDir), followLiveXDB(geo, *dataDir))
+			})
+		}
 		inspector.Start(maintenanceCtx)
 		maintenanceDone = runMaintenance(maintenanceCtx, st, a)
+		programAuditDone = a.RunProgramUpdateAudit(maintenanceCtx, version)
 		certificatesDone = a.Certificates.Run(maintenanceCtx)
 	}, func() {
 		stopMaintenance()
 		p.Hub.Retire()
-		p.PauseBackgroundJobs()
+		p.RetireBackgroundJobs()
 	})
-	stop()
 	stopMaintenance()
-	p.PauseBackgroundJobs()
+	p.FinishBackgroundJobs(ctx)
+	stop()
 	if settingsDone != nil {
 		<-settingsDone
 	}
@@ -293,10 +428,121 @@ func main() {
 	if installReportDone != nil {
 		<-installReportDone
 	}
+	if geoUpdateDone != nil {
+		<-geoUpdateDone
+	}
+	if geoFollowDone != nil {
+		<-geoFollowDone
+	}
+	if programAuditDone != nil {
+		<-programAuditDone
+	}
 	st.Close()
 	if runErr != nil {
 		log.Fatalf("HTTP 服务异常终止: %v", runErr)
 	}
+}
+
+func applyGeoVersion(geo *proxy.GeoIP, dataDir, month string) error {
+	root := filepath.Join(dataDir, "geo-data")
+	if geo.CompleteMMDBBuildMonth() > month {
+		return nil
+	}
+	if err := geo.ReloadMMDB(filepath.Join(root, month), func() error {
+		return geodata.ActivateLive(dataDir, month)
+	}); err != nil {
+		return err
+	}
+	log.Printf("DB-IP Lite 已热切换至 %s", month)
+	return nil
+}
+
+func inheritedHTTPSAddress(worker serviceUpgrade) (string, error) {
+	listener, err := worker.Listener(1)
+	if err != nil {
+		return "", err
+	}
+	if listener == nil {
+		return "", errors.New("缺少继承的 HTTPS 监听器")
+	}
+	return listener.Addr().String(), nil
+}
+
+func followLiveGeoBundle(geo *proxy.GeoIP, dataDir string) error {
+	month := geo.ActiveMMDBVersion(filepath.Join(dataDir, "geo-data"))
+	bundle, err := geodata.LiveBundle(dataDir, month)
+	if err != nil || bundle == "" {
+		return err
+	}
+	return geo.ReloadMMDB(bundle, nil)
+}
+
+func followLiveXDB(geo *proxy.GeoIP, dataDir string) error {
+	path, err := geodata.LiveXDB(dataDir, geodata.XDBVersion(dataDir, geo.XDBPath()))
+	if err != nil || path == "" {
+		return err
+	}
+	return geo.ReloadXDB(path, nil)
+}
+
+func watchLiveGeoBundle(ctx context.Context, follow func() error) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		const pollInterval = time.Second
+		const maxRetryInterval = time.Minute
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		delay := pollInterval
+		var lastError string
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if err := follow(); err == nil {
+				lastError = ""
+				delay = pollInterval
+				timer.Reset(delay)
+			} else {
+				if lastError != err.Error() {
+					lastError = err.Error()
+					log.Printf("同步热切换地域库失败: %v", err)
+				}
+				timer.Reset(delay)
+				delay = min(2*delay, maxRetryInterval)
+			}
+		}
+	}()
+	return done
+}
+
+func runGeoDataCommand(dataDir, mirror, publicKey, activate string) error {
+	if activate != "" {
+		if err := geodata.Activate(dataDir, activate); err != nil {
+			return err
+		}
+		fmt.Printf("已选择地域库版本 %s，重启服务后生效\n", activate)
+		return nil
+	}
+	if err := preparePrivateDataDir(dataDir); err != nil {
+		return err
+	}
+	updater, err := geodata.NewWithPublicKey(dataDir, mirror, publicKey)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	version, err := updater.Check(ctx)
+	if err == nil {
+		fmt.Printf("DB-IP Lite %s 已校验，可激活\n", version)
+	}
+	return err
 }
 
 func generateSelfSigned(certPath, keyPath string) error {

@@ -18,9 +18,80 @@ type testServiceUpgrade struct {
 	retire   chan struct{}
 }
 
+func TestCheckListenPorts(t *testing.T) {
+	const loopback = "127.0.0.1:0"
+	reserve := func() net.Listener {
+		t.Helper()
+		listener, err := net.Listen("tcp", loopback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		return listener
+	}
+	httpListener, tlsListener, adminListener := reserve(), reserve(), reserve()
+	httpAddr, tlsAddr, adminAddr := httpListener.Addr().String(), tlsListener.Addr().String(), adminListener.Addr().String()
+	_ = adminListener.Close()
+	err := checkListenPorts(httpAddr, tlsAddr, adminAddr)
+	if err == nil || !strings.Contains(err.Error(), "-proxy") || !strings.Contains(err.Error(), "-tls") || strings.Contains(err.Error(), "-admin") {
+		t.Fatalf("expected both occupied addresses, got %v", err)
+	}
+	_ = httpListener.Close()
+	_ = tlsListener.Close()
+	if err := checkListenPorts(httpAddr, httpAddr, adminAddr); err == nil || !strings.Contains(err.Error(), "-tls") {
+		t.Fatalf("expected overlapping listeners to be rejected, got %v", err)
+	}
+	if err := checkListenPorts(httpAddr, tlsAddr, adminAddr); err != nil {
+		t.Fatalf("expected addresses to be released after preflight, got %v", err)
+	}
+}
+
 func (u testServiceUpgrade) Listener(int) (net.Listener, error) { return u.listener, nil }
 func (u testServiceUpgrade) Ready() error                       { return nil }
 func (u testServiceUpgrade) Retire() <-chan struct{}            { return u.retire }
+
+func TestHTTPManagementConnectionClosesOnRetirement(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	upgrade := testServiceUpgrade{listener: listener, retire: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ready")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})}
+	go func() {
+		done <- runHTTPServices(ctx, []httpService{{name: "admin", server: server, maxConnections: 2, shutdownOnRetire: true}}, upgrade, func() { close(ready) }, func() {})
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("management server did not start")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	close(upgrade.retire)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("retirement did not close the management event stream")
+	}
+}
 
 func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

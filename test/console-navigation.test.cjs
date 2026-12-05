@@ -9,6 +9,7 @@ const source = readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf
 function consolePages() {
   const nodes = new Map();
   const pending = [];
+  const urls = [];
   const toasts = [];
   const charts = [];
   const main = {
@@ -25,8 +26,9 @@ function consolePages() {
   const context = vm.createContext({
     $: id => id === '#main' ? main : nodes.get(id) || null,
     currentAccount: {role: 'admin'}, pageHead: (_, __, actions) => actions || '', ico: () => '',
+    confirm: () => true, URLSearchParams,
     toast: message => toasts.push(message), esc: String, emptyHTML: (_, message) => message,
-    api: () => new Promise(resolve => pending.push(resolve)),
+    api: url => new Promise(resolve => { urls.push(url); pending.push(resolve); }),
     spanSeg: id => `<div id="${id}"></div>`, rankPanel: (_, id) => `<div id="${id}"></div>`,
     rankList: () => '', card: (_, amount) => String(amount), fmtN: String,
     tipStyle: {}, axisStyle: {}, areaGrad: () => ({}), DONUT_COLORS: [],
@@ -37,11 +39,43 @@ function consolePages() {
     setChartOption(chart, options, notMerge) { chart.setOption(options, notMerge); },
   });
   vm.runInContext(source.slice(source.indexOf('let logPage ='), source.indexOf('function openRequestDiagnostic(')), context);
+  vm.runInContext(source.slice(source.indexOf('async function clearAttackLogs()'), source.indexOf('/* ---------------- 规则调优')), context);
+  vm.runInContext(readFileSync(path.join(__dirname, '../internal/web/incident-operations.js'), 'utf8'), context);
   vm.runInContext(source.slice(source.indexOf('async function audit()'), source.indexOf("window.addEventListener('resize'")), context);
   vm.runInContext(source.slice(source.indexOf('async function traffic()'), source.indexOf('async function sites()')), context);
   vm.runInContext(source.slice(source.indexOf('async function settings()'), source.indexOf('async function saveBotPolicy()')), context);
-  return { run: code => vm.runInContext(code, context), pending, toasts, nodes, charts };
+  return { run: code => vm.runInContext(code, context), pending, urls, toasts, nodes, charts };
 }
+
+test('clearing grouped attack logs refreshes the snapshot and keeps applied filters', async () => {
+  const {run, pending, urls, nodes} = consolePages();
+  run('logGrouped = true; logs()');
+  nodes.get('#q-domain').value = 'applied.example';
+  run('searchAttackLogs()');
+  pending[1]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'stale'});
+  await new Promise(setImmediate);
+  nodes.get('#q-domain').value = 'draft.example';
+  const clearing = run('clearAttackLogs()');
+  pending[2]({deleted: 1});
+  await clearing;
+  assert.match(urls[3], /domain=applied\.example/);
+  assert.doesNotMatch(urls[3], /snapshot=/);
+  pending[0]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'old'});
+  pending[3]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'fresh'});
+});
+
+test('attack-log paging keeps the applied filters until the next search', async () => {
+  const {run, pending, urls, nodes} = consolePages();
+  run('logs()');
+  nodes.get('#q-domain').value = 'applied.example';
+  run('searchAttackLogs()');
+  nodes.get('#q-domain').value = 'draft.example';
+  run('logPage++;loadLogs()');
+  run('searchAttackLogs()');
+  assert.match(urls[2], /page=2.*domain=applied\.example/);
+  assert.match(urls[3], /page=1.*domain=draft\.example/);
+  for (const resolve of pending) resolve({list: [], total: 0, size: 20});
+});
 
 test('late attack-log responses after navigation do not show errors', async () => {
   const {run, pending, toasts, nodes} = consolePages();
@@ -139,4 +173,22 @@ test('idle monitoring renews only on trusted foreground activity and returns to 
   await advance(601000);
   assert.deepEqual(requests,[['/api/session/activity','POST'],['/api/me','GET']]);
   assert.deepEqual(messages,['会话已结束，请重新登录。']);
+});
+test('changing the grouping range refreshes the snapshot and keeps applied filters', async () => {
+  const {run, pending, urls, nodes} = consolePages();
+  run('logGrouped = true; logs()');
+  assert.match(urls[0], /hours=24/);
+  nodes.get('#q-domain').value = 'applied.example';
+  run('searchAttackLogs()');
+  pending[1]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'old', hours: 24});
+  await new Promise(setImmediate);
+  nodes.get('#q-domain').value = 'draft.example';
+  run('changeAttackLogHours(168)');
+  assert.match(urls[2], /domain=applied\.example/);
+  assert.match(urls[2], /hours=168/);
+  assert.doesNotMatch(urls[2], /snapshot=/);
+  pending[2]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'fresh', hours: 168});
+  await new Promise(setImmediate);
+  assert.match(nodes.get('#log-group-summary').innerHTML, /最近 7 天/);
+  pending[0]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'stale', hours: 24});
 });

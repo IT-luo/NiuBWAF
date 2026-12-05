@@ -153,9 +153,11 @@ func (p *Proxy) consumeDynTokenValue(token, ip string, siteID int64) bool {
 	return true
 }
 
+const dynamicTokenHeader = "X-NiuB-Dyn-Token"
+
 // consumeDynToken 优先取请求头，其次扫描请求体隐藏字段。
 func (p *Proxy) consumeDynToken(r *http.Request, body []byte, ip string, siteID int64) bool {
-	if t := r.Header.Get("X-NiuB-Dyn-Token"); t != "" && p.consumeDynTokenValue(t, ip, siteID) {
+	if t := r.Header.Get(dynamicTokenHeader); t != "" && p.consumeDynTokenValue(t, ip, siteID) {
 		return true
 	}
 	if m := dynBodyRe.FindSubmatch(body); m != nil {

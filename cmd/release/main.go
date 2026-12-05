@@ -15,8 +15,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"time"
 
 	"niubwaf/internal/installstats"
+	"niubwaf/internal/programupdate"
 )
 
 const officialReportURL = installstats.DefaultReportURL
@@ -27,14 +30,21 @@ var releaseVersion = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$`)
 func main() {
 	version := flag.String("version", "", "version to embed in both official builds")
 	out := flag.String("out", "", "new directory for both archives and SHA256SUMS")
+	key := flag.String("update-signing-key", "", "Ed25519 private key for the Linux update manifest")
+	sequence := flag.Uint64("update-sequence", 0, "increasing sequence for signed updates")
+	from := flag.String("hot-upgrade-from", "", "comma-separated versions verified for hot upgrade")
 	flag.Parse()
-	if err := packageRelease(*version, *out); err != nil {
+	if (*key == "") != (*sequence == 0) || (*key == "" && *from != "") {
+		fmt.Fprintln(os.Stderr, "更新签名需要同时指定 -update-signing-key 和 -update-sequence")
+		os.Exit(2)
+	}
+	if err := packageRelease(*version, *out, *key, *sequence, *from); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func packageRelease(version, output string) error {
+func packageRelease(version, output, key string, sequence uint64, from string) error {
 	if !releaseVersion.MatchString(version) || output == "" {
 		return errors.New("请指定有效的 -version 和用于存放发行包的新目录 -out")
 	}
@@ -61,12 +71,20 @@ func packageRelease(version, output string) error {
 
 	flags := "-s -w -X main.version=" + version +
 		" -X niubwaf/internal/installstats.OfficialReportURL=" + officialReportLinkValue
+	if key != "" {
+		public, err := programupdate.SigningPublicKey(key)
+		if err != nil {
+			return err
+		}
+		flags += " -X main.programUpdatePublicKey=" + public
+	}
 	targets := []struct {
 		os, executable, extension string
 	}{
 		{"linux", "niubwaf", ".tar.gz"},
 		{"windows", "niubwaf.exe", ".zip"},
 	}
+	packedAt := time.Now().UTC().Truncate(time.Second)
 	var sums bytes.Buffer
 	for _, target := range targets {
 		binary := filepath.Join(stage, target.executable)
@@ -90,7 +108,7 @@ func packageRelease(version, output string) error {
 		name := "niubwaf-" + version + "-" + target.os + "-amd64" + target.extension
 		archive := filepath.Join(stage, name)
 		defer os.Remove(archive)
-		if err := writeArchive(archive, target.executable, data, target.os == "windows"); err != nil {
+		if err := writeArchive(archive, target.executable, data, target.os == "windows", packedAt); err != nil {
 			return err
 		}
 		if err := os.Remove(binary); err != nil {
@@ -102,6 +120,14 @@ func packageRelease(version, output string) error {
 		}
 		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(packed), name)
 		fmt.Printf("%s 已验证装机上报地址\n", name)
+	}
+	if key != "" {
+		archive := filepath.Join(stage, "niubwaf-"+version+"-linux-amd64.tar.gz")
+		args := []string{"-signing-key", key, "-version", version, "-archive", archive,
+			"-sequence", strconv.FormatUint(sequence, 10), "-hot-upgrade-from", from}
+		if err := programupdate.RunPublisher(args, os.Stderr); err != nil {
+			return fmt.Errorf("签发更新清单: %w", err)
+		}
 	}
 	checksums := filepath.Join(stage, "SHA256SUMS")
 	defer os.Remove(checksums)
@@ -143,7 +169,21 @@ func verifyReportURL(path string, binary []byte) error {
 	return nil
 }
 
-func writeArchive(path, executable string, payload []byte, windows bool) (err error) {
+func writeArchive(path, executable string, payload []byte, windows bool, packedAt time.Time) (err error) {
+	type entry struct {
+		name string
+		data []byte
+		mode int64
+	}
+	entries := []entry{{name: executable, data: payload, mode: 0755}}
+	for _, name := range []string{"LICENSE", "LOCAL-CHANGES.md"} {
+		data, err := os.ReadFile(filepath.Join("third_party", "coraza", name))
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry{name: "licenses/coraza/" + name, data: data, mode: 0644})
+	}
+
 	file, err := os.Create(path)
 	if err != nil {
 		return err
@@ -153,20 +193,30 @@ func writeArchive(path, executable string, payload []byte, windows bool) (err er
 	if windows {
 		archive := zip.NewWriter(file)
 		defer func() { err = errors.Join(err, archive.Close()) }()
-		entry, err := archive.Create(executable)
-		if err != nil {
-			return err
+		for _, entry := range entries {
+			header := &zip.FileHeader{Name: entry.name, Method: zip.Deflate, Modified: packedAt}
+			header.SetMode(os.FileMode(entry.mode))
+			writer, err := archive.CreateHeader(header)
+			if err != nil {
+				return err
+			}
+			if _, err := writer.Write(entry.data); err != nil {
+				return err
+			}
 		}
-		_, err = entry.Write(payload)
-		return err
+		return nil
 	}
 	compressed := gzip.NewWriter(file)
 	defer func() { err = errors.Join(err, compressed.Close()) }()
 	archive := tar.NewWriter(compressed)
 	defer func() { err = errors.Join(err, archive.Close()) }()
-	if err := archive.WriteHeader(&tar.Header{Name: executable, Mode: 0755, Size: int64(len(payload))}); err != nil {
-		return err
+	for _, entry := range entries {
+		if err := archive.WriteHeader(&tar.Header{Name: entry.name, Mode: entry.mode, Size: int64(len(entry.data)), ModTime: packedAt}); err != nil {
+			return err
+		}
+		if _, err := archive.Write(entry.data); err != nil {
+			return err
+		}
 	}
-	_, err = archive.Write(payload)
-	return err
+	return nil
 }

@@ -1,0 +1,337 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+
+mode=${1:-}
+expected=
+expected_digest=
+source_override=
+if [[ "$mode" == --apply && "$#" == 2 && "$2" =~ ^(github|gitee)-(v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8}))-([a-f0-9]{64})$ ]]; then
+    source_override=${BASH_REMATCH[1]}
+    expected=${BASH_REMATCH[2]}
+    expected_digest=${BASH_REMATCH[6]}
+elif [[ "$mode" == --setup-console && "$#" -le 2 ]]; then
+    [[ "$EUID" == 0 ]] || { echo 'Console update setup requires sudo or root' >&2; exit 1; }
+    [[ -x "${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" && -n "${NIUB_UPDATE_CONSOLE_SERVICE:-}" ]]
+    systemctl cat niubwaf.service >/dev/null
+    [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf ]]
+    [[ -d /etc/polkit-1/rules.d ]]
+    staging=$(mktemp -d)
+    trap 'rm -f -- "$staging/key" "$staging/unit" "$staging/reload" "$staging/rule"; rmdir -- "$staging"' EXIT
+    if [[ "$#" == 2 ]]; then
+        cat -- "$2" >"$staging/key"
+    else
+        [[ -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] || { echo 'Release has no embedded update verification key' >&2; exit 1; }
+        printf '%s
+' "$NIUB_UPDATE_EMBEDDED_PUBLIC_KEY" >"$staging/key"
+    fi
+    printf '%s' "$NIUB_UPDATE_CONSOLE_SERVICE" >"$staging/unit"
+    cat >"$staging/reload" <<'EOF'
+[Service]
+Environment=NIUBWAF_HOT_UPGRADE=1
+ExecReload=
+ExecReload=/bin/kill -HUP $MAINPID
+EOF
+    cat >"$staging/rule" <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (subject.user === "niubwaf" &&
+        action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("verb") === "start" &&
+        /^niubwaf-program-update@(github|gitee)-v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})-[a-f0-9]{64}[.]service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+    install -d -m 0755 /etc/niubwaf /etc/systemd/system/niubwaf.service.d
+    install -m 0644 "$staging/key" /etc/niubwaf/program-update.pub
+    install -m 0644 "$staging/unit" /etc/systemd/system/niubwaf-program-update@.service
+    install -m 0644 "$staging/reload" /etc/systemd/system/niubwaf.service.d/50-program-update.conf
+    install -m 0644 "$staging/rule" /etc/polkit-1/rules.d/50-niubwaf-program-update.rules
+    systemctl daemon-reload
+    exit
+elif [[ "$#" -gt 1 || ( "$#" -eq 1 && "$mode" != --check && "$mode" != --enable && "$mode" != --disable && "$mode" != --bootstrap ) ]]; then
+    echo 'Usage: niubwaf program-update [--check | --enable | --disable | --bootstrap]' >&2
+    exit 2
+fi
+
+binary=${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}
+db=${NIUB_UPDATE_DB:-/opt/niubwaf/data/niubwaf.db}
+public_key=${NIUB_UPDATE_PUBLIC_KEY:-/etc/niubwaf/program-update.pub}
+feed=${NIUB_UPDATE_FEED:-https://github.com/IT-luo/NiuBWAF/releases}
+mirror=${NIUB_UPDATE_MIRROR:-}
+source=${source_override:-${NIUB_UPDATE_SOURCE:-}}
+case "$source" in
+    github|gitee|"") ;;
+    *) echo 'NIUB_UPDATE_SOURCE must be github or gitee' >&2; exit 2 ;;
+esac
+console=${NIUB_UPDATE_CONSOLE:-https://127.0.0.1:9443}
+proxy_http=${NIUB_UPDATE_PROXY_HTTP:-http://127.0.0.1:80}
+proxy_https=${NIUB_UPDATE_PROXY_HTTPS:-https://127.0.0.1:443}
+unit=${NIUB_UPDATE_UNIT:-niubwaf.service}
+state="$(dirname -- "$binary")/.program-update"
+
+if [[ "$mode" == --enable || "$mode" == --disable ]]; then
+    [[ "$EUID" == 0 ]] || { echo 'Changing the update schedule requires sudo or root' >&2; exit 1; }
+    timer_name=niubwaf-program-update.timer
+    if [[ "$mode" == --disable ]]; then
+        if systemctl cat "$timer_name" >/dev/null 2>&1; then
+            systemctl disable --now "$timer_name"
+        fi
+        exit
+    fi
+    [[ "$binary" == /opt/niubwaf/niubwaf && "$unit" == niubwaf.service && -x "$binary" ]] ||
+        { echo 'The built-in schedule requires the standard /opt/niubwaf installation' >&2; exit 1; }
+    [[ -n "${NIUB_UPDATE_EMBEDDED_SERVICE:-}" && -n "${NIUB_UPDATE_EMBEDDED_TIMER:-}" ]] ||
+        { echo 'Run this action with the niubwaf binary' >&2; exit 1; }
+    units=/etc/systemd/system
+    staging=$(mktemp -d "$units/.niubwaf-update.XXXXXX")
+    service_name=niubwaf-program-update.service
+    trap 'rm -f -- "$staging/$service_name" "$staging/$timer_name"; rmdir -- "$staging"' EXIT
+    printf '%s' "$NIUB_UPDATE_EMBEDDED_SERVICE" >"$staging/$service_name"
+    printf '%s' "$NIUB_UPDATE_EMBEDDED_TIMER" >"$staging/$timer_name"
+    chmod 0644 "$staging/$service_name" "$staging/$timer_name"
+    for file in "$service_name" "$timer_name"; do
+        if [[ -e "$units/$file" || -L "$units/$file" ]]; then
+            cmp -s "$units/$file" "$staging/$file" || { echo "Existing unit differs: $units/$file" >&2; exit 1; }
+        fi
+    done
+    for file in "$service_name" "$timer_name"; do
+        if [[ ! -e "$units/$file" && ! -L "$units/$file" ]]; then
+            ln -- "$staging/$file" "$units/$file"
+        fi
+    done
+    systemctl daemon-reload
+    systemctl enable --now "$timer_name"
+    exit
+fi
+
+# Validate before opening state or executing any program from the install path.
+[[ "$EUID" == 0 ]] || { echo 'Program updates require sudo or root' >&2; exit 1; }
+key_to_check=$public_key
+if [[ "$mode" == --bootstrap && ! -e "$public_key" && ! -L "$public_key" ]]; then
+    key_to_check=
+fi
+python3 -I - "$binary" "$key_to_check" "$state" <<'PY'
+from pathlib import Path
+import stat
+import sys
+
+def trusted(path, kind, missing=False):
+    if not path.is_absolute() or '..' in path.parts:
+        raise SystemExit(f'Update path must be absolute and normalized: {path}')
+    for item in reversed(path.parents):
+        require(item, stat.S_ISDIR)
+    require(path, kind, missing)
+
+def require(path, kind, missing=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing:
+            return
+        raise SystemExit(f'Missing trusted update path: {path}')
+    if info.st_uid != 0 or info.st_mode & 0o022 or not kind(info.st_mode):
+        raise SystemExit(f'Unsafe update path ownership, mode, or type: {path}')
+
+binary, key, state = sys.argv[1:]
+trusted(Path(binary), stat.S_ISREG)
+if key:
+    trusted(Path(key), stat.S_ISREG, missing=True)
+state = Path(state)
+trusted(state, stat.S_ISDIR, missing=True)
+if state.exists():
+    for path in state.iterdir():
+        # A live updater may remove temporary state while this process waits.
+        require(path, stat.S_ISREG, missing=True)
+PY
+
+
+install -d -m 0700 -- "$state"
+exec 9>"$state/lock"
+flock -n 9 || { echo 'An update is already running'; exit 1; }
+candidate="$state/candidate"
+backup="$state/previous-binary"
+pending="$state/pending"
+restore="$state/restore"
+
+console_get() { curl -kfSs --noproxy '*' --max-time 3 "$console$1"; }
+
+proxy_probe() {
+    local status
+    status=$(curl -ksS --noproxy '*' --max-time 3 -o /dev/null -w '%{http_code}' -H 'Host: update-probe.invalid' "$1") &&
+        [[ "$status" == 404 ]]
+}
+
+active_worker() {
+    local worker
+    worker=$(curl -kfSs --noproxy '*' --max-time 3 -D - -o /dev/null "$console/_niubwaf/health" 2>/dev/null |
+        awk 'tolower($1) == "x-niubwaf-worker-pid:" { sub(/\r$/, "", $2); print $2 }') || worker=
+    if [[ -z "$worker" ]]; then
+        # Older workers have no PID header. Only use a unique direct child.
+        worker=$(pgrep -P "$pid") || return 1
+    fi
+    [[ "$worker" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$(ps -o ppid= -p "$worker" | tr -d '[:space:]')" == "$pid" ]] || return 1
+    printf '%s\n' "$worker"
+}
+
+verify_worker() {
+    local target="$1" previous="$2" response serving_pid serving_version
+    response=$(curl -kfSsi --noproxy '*' --max-time 3 "$console/_niubwaf/health" 2>/dev/null) || return 1
+    serving_pid=$(awk 'tolower($1) == "x-niubwaf-worker-pid:" { sub(/\r$/, "", $2); print $2 }' <<< "$response")
+    serving_version=${response##*$'\n'}
+    [[ "$serving_version" == "$target" && "$serving_pid" =~ ^[1-9][0-9]*$ && "$serving_pid" != "$previous" ]] &&
+        [[ "$(ps -o ppid= -p "$serving_pid" | tr -d '[:space:]')" == "$pid" && "/proc/$serving_pid/exe" -ef "$binary" ]]
+}
+
+restore_previous() {
+    local old_version
+    old_version=$(cat -- "$pending") || return 1
+    echo 'Restoring previous NiuB WAF binary' >&2
+    cp -p -- "$backup" "$restore" &&
+        mv -fT -- "$restore" "$binary" &&
+        sync -f "$binary" &&
+        systemctl restart "$unit" &&
+        systemctl is-active --quiet "$unit" || return 1
+    for attempt in {1..15}; do
+        if [[ "$(console_get /_niubwaf/health 2>/dev/null)" == "$old_version" ]]; then
+            rm -f -- "$pending" && sync -f "$state"
+            return $?
+        fi
+        local restored_worker
+        if [[ "$old_version" == v1.5.0 ]] &&
+           pid=$(systemctl show "$unit" -p MainPID --value) &&
+           restored_worker=$(active_worker) &&
+           [[ "/proc/$restored_worker/exe" -ef "$binary" ]] &&
+           console_get / >/dev/null; then
+            rm -f -- "$pending" && sync -f "$state"
+            return $?
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+if [[ -f "$pending" ]]; then
+    if [[ "$mode" == --check ]]; then
+        echo 'An interrupted update requires recovery' >&2
+        exit 1
+    fi
+    restore_previous || { echo 'Recovery failed; backup retained' >&2; exit 21; }
+    exit 20
+fi
+
+systemctl is-active --quiet "$unit"
+[[ "$(systemctl show "$unit" -p CanReload --value)" == yes ]]
+[[ -f "$binary" && ! -L "$binary" && -f "$db" ]]
+pid=$(systemctl show "$unit" -p MainPID --value)
+[[ "$pid" =~ ^[1-9][0-9]*$ ]]
+worker=$(active_worker) || { echo 'Could not identify the active NiuB WAF worker' >&2; exit 1; }
+listeners=$(python3 -I - "$worker" <<'PY'
+import sys
+from pathlib import Path
+
+entries = Path('/proc', sys.argv[1], 'environ').read_bytes().split(b'\0')
+key = b'NIUBWAF_HOT_UPGRADE_LISTENERS='
+layout = next((entry[len(key):] for entry in entries if entry.startswith(key)), b'')
+if len(layout) != 4 or layout[:1] != b'1' or any(bit not in b'01' for bit in layout):
+    raise SystemExit('The active worker has no supported hot-upgrade listener layout')
+# The inherited descriptor order is admin, HTTPS, HTTP, reserved.
+print(layout[2:3].decode(), layout[1:2].decode())
+PY
+)
+read -r probe_http probe_https <<< "$listeners"
+worker_exe="/proc/$worker/exe"
+if [[ ! "$worker_exe" -ef "$binary" ]]; then
+    echo 'Installed binary differs from the running worker; reconcile before updating' >&2
+    exit 1
+fi
+current=$("$worker_exe" -version)
+current=${current#NiuB WAF }
+if [[ "$mode" == --check ]]; then
+    exec "$binary" program-update-fetch -source "$source" -feed "$feed" -mirror "$mirror" -key "$public_key" -release-floor "$state/release-floor" -current "$current"
+fi
+fetch_binary=$binary
+if [[ "$mode" == --bootstrap ]]; then
+    [[ "$current" == v1.5.0 && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
+        { echo 'Bootstrap requires a running v1.5.0 hot-upgrade worker and a signed target release' >&2; exit 1; }
+    fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE
+    if [[ -z "$key_to_check" ]]; then
+        public_key="$state/bootstrap.pub"
+        rm -f -- "$public_key"
+        printf '%s\n' "$NIUB_UPDATE_EMBEDDED_PUBLIC_KEY" >"$public_key"
+    fi
+    trap 'rm -f -- "$state/bootstrap.pub"' EXIT
+fi
+rm -f -- "$candidate"
+version=$("$fetch_binary" program-update-fetch -source "$source" -feed "$feed" -mirror "$mirror" -key "$public_key" -release-floor "$state/release-floor" -current "$current" -expect "$expected" -expect-sha256 "$expected_digest" -prepare "$candidate")
+if [[ "$mode" == --bootstrap && "$version" != "$NIUB_UPDATE_BOOTSTRAP_VERSION" ]]; then
+    rm -f -- "$candidate"
+    echo 'Signed release does not permit upgrading v1.5.0 to this target' >&2
+    exit 1
+fi
+if [[ -z "$version" ]]; then
+    echo 'No automatically installable update'
+    [[ -z "$expected" ]]
+    exit
+fi
+trap 'rm -f -- "$candidate" "$restore" "$state/database.next" "$state/binary.next" "$state/bootstrap.pub"' EXIT
+[[ "$("$candidate" -version)" == "NiuB WAF $version" ]]
+console_get / >/dev/null
+
+[[ "$(active_worker)" == "$worker" && "$worker_exe" -ef "$binary" ]]
+cp -pL --preserve=mode,ownership,timestamps -- "$worker_exe" "$state/binary.next"
+python3 -I - "$db" "$state/database.next" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+source, target = sys.argv[1:]
+with closing(sqlite3.connect(Path(source).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as src:
+    with closing(sqlite3.connect(target)) as dest:
+        src.backup(dest)
+        if dest.execute('PRAGMA quick_check').fetchone() != ('ok',):
+            raise SystemExit('Database backup verification failed')
+PY
+mv -fT -- "$state/binary.next" "$backup"
+mv -fT -- "$state/database.next" "$state/previous.db"
+sync -f "$state"
+
+finish() {
+    result=$?
+    trap - EXIT
+    if [[ -f "$pending" ]]; then
+        if restore_previous; then
+            result=20
+        else
+            echo 'Rollback failed; backup retained' >&2
+            result=21
+        fi
+    fi
+    rm -f -- "$candidate" "$restore" "$state/bootstrap.pub"
+    exit "$result"
+}
+trap finish EXIT
+trap 'exit 1' TERM INT HUP
+[[ "$(active_worker)" == "$worker" && "$worker_exe" -ef "$binary" ]]
+printf '%s\n' "$current" >"$pending"
+sync -f "$state"
+chmod --reference="$binary" "$candidate"
+chown --reference="$binary" "$candidate"
+mv -fT -- "$candidate" "$binary"
+sync -f "$binary"
+systemctl reload "$unit"
+for attempt in {1..30}; do
+    if systemctl is-active --quiet "$unit" &&
+       verify_worker "$version" "$worker" &&
+       { [[ "$probe_http" == 0 ]] || proxy_probe "$proxy_http/"; } &&
+       { [[ "$probe_https" == 0 ]] || proxy_probe "$proxy_https/"; }; then
+        rm -f -- "$pending"
+        sync -f "$state"
+        printf 'NiuB WAF %s is active\n' "$version"
+        exit 0
+    fi
+    sleep 1
+done
+echo 'New worker did not pass health checks' >&2
+exit 1

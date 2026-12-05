@@ -401,7 +401,7 @@ func TestInspectionSettingDefaultsAndRanges(t *testing.T) {
 	settings := m.readSettings()
 	if settings.interval != time.Minute || settings.certWarn != 14*24*time.Hour ||
 		settings.upstreamFailures != 3 || settings.diskFreePercent != 10 || settings.diskFreeMB != 1024 ||
-		settings.backupMaxAge != 26*time.Hour || settings.geoIPMaxAge != 30*24*time.Hour ||
+		settings.backupMaxAge != 26*time.Hour || settings.geoIPMaxAge != 35*24*time.Hour || settings.geoWarn != 5*24*time.Hour ||
 		settings.ip2regionMaxAge != 90*24*time.Hour || settings.cooldown != 21600*time.Second {
 		t.Fatalf("unexpected defaults: %+v", settings)
 	}
@@ -416,7 +416,8 @@ func TestInspectionSettingDefaultsAndRanges(t *testing.T) {
 		{"inspect_disk_free_percent", 10, 1, 90},
 		{"inspect_disk_free_mb", 1024, 0, 1048576},
 		{"inspect_backup_max_age_hours", 26, 7, 8760},
-		{"inspect_geoip_max_age_days", 30, 1, 3650},
+		{"inspect_geoip_max_age_days", 35, 1, 3650},
+		{"inspect_geo_warn_days", 5, 0, 3650},
 		{"inspect_ip2region_max_age_days", 90, 1, 3650},
 		{"inspect_cooldown_sec", 21600, 300, 604800},
 	}

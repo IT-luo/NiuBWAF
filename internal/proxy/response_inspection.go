@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/html/charset"
 
@@ -19,6 +20,72 @@ import (
 // errResponseInspectionBlocked tells ReverseProxy to close the upstream body
 // without forwarding any of its headers, including on an upgrade handshake.
 var errResponseInspectionBlocked = errors.New("response blocked by WAF")
+
+const responseBufferBudget int64 = 64 << 20
+
+var errResponseBudget = errors.New("response buffering budget exhausted")
+
+type responseReservation struct {
+	proxy *Proxy
+	bytes int64
+}
+
+func (p *Proxy) reserveResponseBuffer(bytes int64) (*responseReservation, error) {
+	if p.responseBytes.Add(bytes) > responseBufferBudget {
+		p.responseBytes.Add(-bytes)
+		return nil, errResponseBudget
+	}
+	return &responseReservation{proxy: p, bytes: bytes}, nil
+}
+
+func (r *responseReservation) shrink(bytes int64) {
+	r.proxy.responseBytes.Add(bytes - r.bytes)
+	r.bytes = bytes
+}
+
+// A buffered prefix is released as soon as it is consumed, even when
+// forwarding the remaining upstream stream takes longer.
+type bufferedResponseBody struct {
+	tail   io.ReadCloser
+	budget *responseReservation
+	mu     sync.Mutex
+	prefix []byte
+	close  sync.Once
+	err    error
+}
+
+func (b *bufferedResponseBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if len(b.prefix) != 0 {
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		if len(b.prefix) == 0 {
+			b.releasePrefix()
+		}
+		b.mu.Unlock()
+		return n, nil
+	}
+	b.mu.Unlock()
+	return b.tail.Read(p)
+}
+
+func (b *bufferedResponseBody) Close() error {
+	b.close.Do(func() {
+		b.mu.Lock()
+		b.releasePrefix()
+		b.mu.Unlock()
+		b.err = b.tail.Close()
+	})
+	return b.err
+}
+
+func (b *bufferedResponseBody) releasePrefix() {
+	b.prefix = nil
+	if b.budget != nil {
+		b.budget.shrink(0)
+		b.budget = nil
+	}
+}
 
 func responseMediaType(headers http.Header) string {
 	values := headers.Values("Content-Type")
@@ -57,7 +124,7 @@ func responseBodyInspectionSkip(method string, resp *http.Response, mediaType, e
 // readResponseInspectionBody bounds both compressed input and decoded output.
 // Replay the original wire prefix so successful responses keep their bytes,
 // content encoding, length, and remaining stream.
-func readResponseInspectionBody(resp *http.Response, encoding string, limit int) ([]byte, string, error) {
+func readResponseInspectionBody(resp *http.Response, encoding string, limit int, budget *responseReservation) ([]byte, string, error) {
 	inputLimit := limit
 	if encoding == "gzip" {
 		inputLimit = max(limit+1024, 32<<10)
@@ -65,9 +132,10 @@ func readResponseInspectionBody(resp *http.Response, encoding string, limit int)
 	original := resp.Body
 	wire, err := io.ReadAll(io.LimitReader(original, int64(inputLimit)+1))
 	if err != nil {
+		budget.shrink(0)
 		return nil, "read_error", err
 	}
-	resp.Body = &multiReadCloser{io.MultiReader(bytes.NewReader(wire), original), original}
+	resp.Body = &bufferedResponseBody{tail: original, budget: budget, prefix: wire}
 	partialInput := len(wire) > inputLimit
 	if encoding != "gzip" {
 		if partialInput {
@@ -116,7 +184,14 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 		readBody = func() ([]byte, error) {
 			var body []byte
 			limit := p.Engine.ScanLimit()
-			body, coverage, readErr = readResponseInspectionBody(resp, encoding, limit)
+			// Account for the wire prefix, decompression, charset conversion
+			// and the inspection engine's copy of the decoded body.
+			budget, err := p.reserveResponseBuffer(6 * int64(max(limit, 32<<10)+1024))
+			if err != nil {
+				coverage, readErr = "budget", err
+				return nil, err
+			}
+			body, coverage, readErr = readResponseInspectionBody(resp, encoding, limit, budget)
 			if readErr == nil && mediaType == "text/html" && len(body) != 0 {
 				codec, name, _ := charset.DetermineEncoding(body, resp.Header.Get("Content-Type"))
 				if name == "utf-16le" || name == "utf-16be" {
@@ -136,9 +211,14 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 		}
 	}
 	result, err := p.Engine.DetectResponse(site.WAFMode, site.excl, req, resp.StatusCode, headers, readBody)
+	if body, ok := resp.Body.(*bufferedResponseBody); ok {
+		body.budget.shrink(int64(cap(body.prefix)))
+	}
 	switch {
 	case result.Blocked:
 		coverage = "blocked"
+	case errors.Is(readErr, errResponseBudget):
+		coverage = "budget"
 	case readErr != nil:
 		coverage = "read_error"
 	case err != nil:
@@ -162,17 +242,29 @@ func (p *Proxy) injectDynamicResponse(resp *http.Response, r *http.Request, ip s
 	if resp.ContentLength > limit {
 		return "size", nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	bufferLimit := int64(limit)
+	if resp.ContentLength > 0 {
+		bufferLimit = min(bufferLimit, resp.ContentLength)
+	}
+	budget, err := p.reserveResponseBuffer(4*(bufferLimit+1) + (32 << 10))
 	if err != nil {
+		return "budget", err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, bufferLimit+1))
+	if err != nil {
+		budget.shrink(0)
 		return "read_error", err
 	}
-	if len(body) > limit {
-		resp.Body = &multiReadCloser{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	if int64(len(body)) > bufferLimit {
+		budget.shrink(int64(cap(body)))
+		resp.Body = &bufferedResponseBody{tail: resp.Body, budget: budget, prefix: body}
 		return "size", nil
 	}
-	resp.Body.Close()
 	modified := p.injectDynamic(body, resp.Header.Get("Content-Type"), ip, siteID)
-	resp.Body = io.NopCloser(bytes.NewReader(modified))
+	original := resp.Body
+	budget.shrink(int64(cap(modified)))
+	resp.Body = &bufferedResponseBody{tail: http.NoBody, budget: budget, prefix: modified}
+	original.Close()
 	if len(modified) == len(body) {
 		return "unavailable", nil
 	}

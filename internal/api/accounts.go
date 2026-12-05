@@ -74,12 +74,12 @@ func permitConsoleRequest(role, method, path string) bool {
 	if method == http.MethodGet {
 		switch path {
 		case "/api/me", "/api/csrf", "/api/stats", "/api/stats/sites", "/api/trend", "/api/analytics", "/api/qps",
-			"/api/top/ips", "/api/top/rules", "/api/top/countries", "/api/top/domains", "/api/logs",
+			"/api/top/ips", "/api/top/rules", "/api/top/countries", "/api/top/domains", "/api/logs", "/api/logs/groups", "/api/ip-policy",
 			"/api/logs/export", "/api/ips", "/api/exclusions", "/api/events", "/api/rules",
 			"/api/rules/shadow", "/api/sites", "/api/upstreams", "/api/request-diagnostics":
 			return true
 		}
-		if strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/ingress-verification") {
+		if strings.HasPrefix(path, "/api/sites/") && (strings.HasSuffix(path, "/ingress-verification") || strings.HasSuffix(path, "/diagnostics")) {
 			return true
 		}
 		return role == roleOperator && strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/api-policy")
@@ -92,7 +92,7 @@ func permitConsoleRequest(role, method, path string) bool {
 	}
 	switch method {
 	case http.MethodPost:
-		return path == "/api/rules" || path == "/api/rules/replay" || path == "/api/exclusions" || path == "/api/ips"
+		return path == "/api/rules" || path == "/api/rules/replay" || path == "/api/rules/simulate" || path == "/api/exclusions" || path == "/api/ips"
 	case http.MethodPut:
 		return strings.HasPrefix(path, "/api/rules/") ||
 			(strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/api-policy"))

@@ -432,7 +432,7 @@ func (b *hourBucket) recordAttack(ev EvStat) {
 	if ev.Lat != 0 || ev.Lon != 0 {
 		label := ev.City
 		if label == "" {
-			label = countryName(ev.Country)
+			label = CountryDisplayName(ev.Country)
 		}
 		if label == "" {
 			label = ev.IP
@@ -779,11 +779,12 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	s.Page = topKV(pageM, trafficTopN)
 	for code, c := range cnM {
 		cent := countryCentroid[code]
-		s.Countries = append(s.Countries, GeoKV{Key: code, Name: countryName(code), Count: c, Blocked: cnB[code], Lat: cent[0], Lon: cent[1]})
+		s.Countries = append(s.Countries, GeoKV{Key: code, Name: CountryDisplayName(code), Count: c, Blocked: cnB[code], Lat: cent[0], Lon: cent[1]})
 	}
 	sort.Slice(s.Countries, func(i, j int) bool { return s.Countries[i].Count > s.Countries[j].Count })
 	for name, cnt := range provM {
-		s.Provinces = append(s.Provinces, GeoKV{Key: name, Name: name, Count: cnt, Blocked: provB[name]})
+		label := (GeoCity{Country: "CN", Region: name}).LocalizedRegion()
+		s.Provinces = append(s.Provinces, GeoKV{Key: name, Name: label, Count: cnt, Blocked: provB[name]})
 	}
 	sort.Slice(s.Provinces, func(i, j int) bool { return s.Provinces[i].Count > s.Provinces[j].Count })
 	if len(s.Provinces) > topN {
