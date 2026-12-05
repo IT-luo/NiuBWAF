@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for and optionally install stable NiuB WAF program releases
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

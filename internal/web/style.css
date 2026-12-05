@@ -93,6 +93,7 @@ input,select,textarea{
   transition:border-color .18s,box-shadow .18s,background .18s;
 }
 input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
 input:focus,select:focus,textarea:focus{border-color:var(--sky);box-shadow:0 0 0 3px #dceaff;background:#fff}
 select{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235d718d' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;padding-right:32px}
 select option{background:var(--panel-solid);color:var(--text)}
@@ -100,7 +101,7 @@ input[type=checkbox]{accent-color:var(--sky);width:16px;height:16px;cursor:point
 input[type=number]{font-variant-numeric:tabular-nums}
 
 table{width:100%;border-collapse:collapse;font-size:13px}
-th{color:var(--faint);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.8px;text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);white-space:nowrap;background:var(--surface)}
+th{color:var(--dim);font-weight:650;font-size:12px;text-transform:uppercase;letter-spacing:.8px;text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);white-space:nowrap;background:var(--surface)}
 td{padding:11px 14px;border-bottom:1px solid #edf1f6;vertical-align:middle}
 tbody tr{transition:background .15s}
 tbody tr:hover td{background:#f6faff}
@@ -160,6 +161,9 @@ tbody tr:last-child td{border-bottom:0}
   position:sticky;top:0;z-index:10;height:100vh;height:100dvh;display:flex;flex-direction:column;
   background:var(--panel);border-right:1px solid var(--border);
 }
+.skip-link{position:fixed;top:8px;left:8px;z-index:20;padding:10px 14px;background:var(--panel);border-radius:var(--r-md);transform:translateY(calc(-100% - 16px))}
+.skip-link:focus{transform:none}
+.console-nav-toggle.btn{display:none}
 .brand{display:grid;justify-items:start;gap:4px;padding:23px 17px 16px}
 .brand-logo{display:block;width:172px}
 .brand-logo img{display:block;width:100%;height:auto}
@@ -438,16 +442,24 @@ tbody tr:last-child td{border-bottom:0}
   .login-card{padding:25px 24px}
   #app{grid-template-columns:minmax(0,1fr)}
   .sidebar{
-    height:auto;display:grid;grid-template-columns:minmax(0,1fr) auto;
+    position:static;height:auto;display:grid;grid-template-columns:minmax(0,1fr) auto auto;
     border-right:0;border-bottom:1px solid var(--border);box-shadow:var(--shadow);
   }
   .brand{justify-items:start;align-content:center;padding:9px 12px}
   .brand-logo{width:130px}
-  .sidebar nav{grid-column:1/-1;grid-row:2;display:flex;overflow:auto;padding:1px 8px 6px;scrollbar-width:thin}
-  .sidebar nav a{flex:none;padding:7px 9px;min-height:34px;margin:0 2px;font-size:12px}
-  .sidebar nav a svg{width:15px;height:15px}
-  .sidebar nav a span{display:inline}
-  .sidebar-foot{grid-column:2;grid-row:1;padding:7px 9px;border:0;align-self:center}
+  .console-nav-toggle.btn{display:inline-flex;align-self:center;min-height:44px;padding-inline:14px}
+  .sidebar nav{grid-column:1/-1;display:none;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;padding:4px 12px 12px}
+  .console-nav-toggle[aria-expanded="true"] + nav{display:grid}
+  .sidebar nav a{justify-content:flex-start;min-height:44px;margin:0;padding:8px 10px;white-space:normal}
+  .sidebar nav a span,.sidebar .nav-label{display:block}
+  .sidebar .nav-label{grid-column:1/-1;padding:8px 0 0}
+  .sidebar-foot{grid-column:3;grid-row:1;padding:5px 8px;border:0;align-self:center}
+  .sidebar-foot .link{width:44px;min-height:44px}
+  .theme-control select{min-height:44px}
+  #main :is(input:not([type="checkbox"],[type="radio"]),select,textarea),.modal :is(input:not([type="checkbox"],[type="radio"]),select,textarea){font-size:16px;min-width:0;max-width:100%}
+  #main .page-actions .btn,.modal-actions .btn{min-height:44px}
+  .modal-actions{flex-wrap:wrap}
+  .modal{max-height:calc(100dvh - 40px)}
   #main{padding:13px 12px 24px}
   .dashboard-hero{align-items:flex-start;flex-direction:column;min-height:0;padding:18px;gap:14px}
   .hero-rings{right:-105px}

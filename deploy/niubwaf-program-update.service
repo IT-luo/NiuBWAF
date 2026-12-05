@@ -1,0 +1,12 @@
+[Unit]
+Description=Install a verified NiuB WAF program update
+After=network-online.target niubwaf.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
+EnvironmentFile=-/etc/niubwaf/program-update.conf
+ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update' niubwaf
+TimeoutStartSec=16min
+UMask=0077

@@ -4,7 +4,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party/coraza ./third_party/coraza
 RUN go mod download
-COPY main.go http_services.go maintenance.go data_permissions*.go hot_upgrade*.go ./
+COPY main.go http_services.go maintenance.go data_permissions*.go hot_upgrade*.go program_health.go program_update_command.go ./
+COPY deploy/niubwaf-program-update deploy/niubwaf-program-update@.service deploy/niubwaf-program-update.service deploy/niubwaf-program-update.timer ./deploy/
 COPY internal ./internal
 ARG NIUBWAF_INSTALL_STATS_RELEASE_URL
 ARG NIUBWAF_VERSION=dev
@@ -12,7 +13,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${NIUBWAF_V
 
 # ---------- 运行阶段 ----------
 FROM alpine:3.23
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 niubwaf \
     && adduser -S -D -H -u 10001 -G niubwaf niubwaf
 WORKDIR /app

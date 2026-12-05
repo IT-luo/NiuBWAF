@@ -174,3 +174,21 @@ test('idle monitoring renews only on trusted foreground activity and returns to 
   assert.deepEqual(requests,[['/api/session/activity','POST'],['/api/me','GET']]);
   assert.deepEqual(messages,['会话已结束，请重新登录。']);
 });
+test('changing the grouping range refreshes the snapshot and keeps applied filters', async () => {
+  const {run, pending, urls, nodes} = consolePages();
+  run('logGrouped = true; logs()');
+  assert.match(urls[0], /hours=24/);
+  nodes.get('#q-domain').value = 'applied.example';
+  run('searchAttackLogs()');
+  pending[1]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'old', hours: 24});
+  await new Promise(setImmediate);
+  nodes.get('#q-domain').value = 'draft.example';
+  run('changeAttackLogHours(168)');
+  assert.match(urls[2], /domain=applied\.example/);
+  assert.match(urls[2], /hours=168/);
+  assert.doesNotMatch(urls[2], /snapshot=/);
+  pending[2]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'fresh', hours: 168});
+  await new Promise(setImmediate);
+  assert.match(nodes.get('#log-group-summary').innerHTML, /最近 7 天/);
+  pending[0]({groups: [], total_groups: 0, total_events: 0, size: 20, snapshot: 'stale', hours: 24});
+});

@@ -127,10 +127,10 @@ function incidentGroupTable(result) {
   const summary = $('#log-group-summary');
   if (summary) {
     summary.hidden = false;
-    const qualifier = result.truncated ? '已显示最近一批匹配事件' : '最近一小时';
+    const qualifier = result.hours === 1 ? '最近 1 小时' : (result.hours === 168 ? '最近 7 天' : '最近 24 小时');
     summary.innerHTML = `<span>${qualifier}</span>
       <b>${result.truncated ? '至少 ' : ''}${fmtN(result.total_events)} 次拦截</b>
-      <span>${fmtN(result.total_groups)} 个事件组</span><span>每 5 分钟按站点、来源 IP 与拦截原因归组</span>`;
+      <span>${fmtN(result.total_groups)} 个事件组</span>${result.truncated ? '<span>仅统计最近一批匹配事件</span>' : ''}<span>每 5 分钟按站点、来源 IP 与拦截原因归组</span>`;
   }
   incidentGroupRows = (result.groups || []).map(group => ({
     ...group, snapshot:result.snapshot, filters:incidentGroupFilters,

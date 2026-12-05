@@ -33,6 +33,13 @@ type XDBStatus struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// SetActive discards a previously verified legacy match if the loaded contents changed.
+func (s *XDBStatus) SetActive(gitDigest, version string) {
+	if version != "" || gitDigest != s.Active {
+		s.Active = version
+	}
+}
+
 // Selection identifies the exact releases displayed by the shared update action.
 type Selection struct {
 	Version    string `json:"version,omitempty"`
@@ -40,10 +47,11 @@ type Selection struct {
 }
 
 type Runtime struct {
-	ActiveDBIP func() string
-	ActiveXDB  func() string
-	ApplyDBIP  func(string) error
-	ApplyXDB   func(path string, selectVersion func() error) error
+	ActiveDBIP         func() string
+	ActiveXDB          func() string
+	ActiveXDBGitDigest func() string
+	ApplyDBIP          func(string) error
+	ApplyXDB           func(path string, selectVersion func() error) error
 }
 
 // Refresh checks or updates both sources. A non-nil selection installs just
@@ -63,7 +71,7 @@ func (u *Updater) Refresh(ctx context.Context, runtime Runtime, selection *Selec
 		}
 	}
 	installDBIP, installXDB := auto || wanted.Version != "", auto || wanted.XDBVersion != ""
-	if (installDBIP || installXDB) && len(u.publicKey) != 0 {
+	if (installDBIP || installXDB) && u.canInstallUpdates() {
 		lock, err := lockUpdate(u.root)
 		if err != nil {
 			return err
@@ -184,19 +192,29 @@ func (u *Updater) updateXDB(ctx context.Context, runtime Runtime, install bool, 
 		err = ErrReleaseChanged
 	}
 	root := filepath.Join(u.root, xdbDir)
+	var previous string
+	if runtime.ActiveXDB != nil {
+		previous = runtime.ActiveXDB()
+	}
+	status := &XDBStatus{Latest: release.digest}
+	if err == nil && u.mirror == nil && release.digest != "" && previous == "" && runtime.ActiveXDBGitDigest != nil && runtime.ActiveXDBGitDigest() == release.digest {
+		status.Active = release.digest
+		if expected != "" {
+			err = ErrReleaseChanged
+		}
+	}
 	var newerSequence bool
 	if err == nil && release.sequence != 0 && len(u.publicKey) != 0 {
 		newerSequence, err = checkXDBSequence(root, release)
 	}
-	if err == nil && install && release.digest != "" && release.digest == runtime.ActiveXDB() && newerSequence {
+	if err == nil && install && release.digest != "" && release.digest == previous && newerSequence {
 		if err = ctx.Err(); err == nil {
 			err = selectXDB(root, release)
 		}
-	} else if err == nil && install && release.digest != "" && release.digest != runtime.ActiveXDB() {
+	} else if err == nil && install && release.digest != "" && release.digest != previous && status.Active == "" {
 		var path string
 		var staged bool
-		previous := runtime.ActiveXDB()
-		if len(u.publicKey) == 0 {
+		if !u.canInstallUpdates() {
 			err = ErrUntrustedUpdate
 		} else {
 			path, staged, err = u.stageXDB(ctx, release)
@@ -220,10 +238,9 @@ func (u *Updater) updateXDB(ctx context.Context, runtime Runtime, install bool, 
 	if ctx.Err() != nil && !applied {
 		return false, ctx.Err()
 	}
-	status := &XDBStatus{Latest: release.digest}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if applied || (err == nil && release.digest != "" && release.digest == runtime.ActiveXDB()) {
+	if applied || status.Active != "" || (err == nil && release.digest != "" && release.digest == previous) {
 		u.xdbInstallError = ""
 	} else if install && discoveryErr == nil && err != nil && !errors.Is(err, ErrReleaseChanged) {
 		u.xdbInstallError = err.Error()
@@ -250,7 +267,27 @@ func (u *Updater) stageXDB(ctx context.Context, release xdbRelease) (string, boo
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return "", false, err
 	}
-	body, err := u.get(ctx, release.url, maxXDB)
+	if release.url != xdbOfficial {
+		return u.downloadXDB(ctx, root, path, release, release.url, "")
+	}
+
+	primary, cancel := context.WithTimeout(ctx, 45*time.Second)
+	file, staged, err := u.downloadXDB(primary, root, path, release, release.url, "")
+	cancel()
+	if err == nil || ctx.Err() != nil {
+		return file, staged, err
+	}
+	// Both endpoints must return the exact blob identified during discovery.
+	const blobs = "https://api.github.com/repos/lionsoul2014/ip2region/git/blobs/"
+	file, staged, fallbackErr := u.downloadXDB(ctx, root, path, release, blobs+release.digest, "application/vnd.github.raw+json")
+	if fallbackErr != nil {
+		return "", false, errors.Join(fmt.Errorf("GitHub Raw: %w", err), fmt.Errorf("GitHub API: %w", fallbackErr))
+	}
+	return file, staged, nil
+}
+
+func (u *Updater) downloadXDB(ctx context.Context, root, path string, release xdbRelease, url, accept string) (string, bool, error) {
+	body, err := u.getWithAccept(ctx, url, maxXDB, accept)
 	if err != nil {
 		return "", false, err
 	}
@@ -319,19 +356,44 @@ func selectXDB(root string, release xdbRelease) error {
 	if !release.expiresAt.IsZero() && !time.Now().Before(release.expiresAt) {
 		return errors.New("ip2region 签名清单已过期")
 	}
-	temp, err := os.CreateTemp(root, ".active-*")
+	if release.sequence == 0 {
+		active, err := readXDBState(root)
+		if err != nil {
+			return err
+		}
+		if active.Sequence != 0 {
+			floor, err := readStoredXDBFloor(root)
+			if err != nil {
+				return err
+			}
+			if active.Sequence > floor.Sequence {
+				if err := writeXDBState(root, xdbSequenceFile, active, time.Time{}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return writeXDBState(root, "active", xdbAcceptance{Sequence: release.sequence, SHA256: release.digest}, release.expiresAt)
+}
+
+func writeXDBState(root, name string, state xdbAcceptance, expiresAt time.Time) error {
+	temp, err := os.CreateTemp(root, ".xdb-state-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp.Name())
-	err = json.NewEncoder(temp).Encode(xdbAcceptance{Sequence: release.sequence, SHA256: release.digest})
+	if state.Sequence == 0 {
+		_, err = fmt.Fprintln(temp, state.SHA256)
+	} else {
+		err = json.NewEncoder(temp).Encode(state)
+	}
 	if err := errors.Join(err, temp.Sync(), temp.Close()); err != nil {
 		return err
 	}
-	if !release.expiresAt.IsZero() && !time.Now().Before(release.expiresAt) {
+	if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
 		return errors.New("ip2region 签名清单已过期")
 	}
-	return publishSelection(temp.Name(), filepath.Join(root, "active"), statefile.SyncDirectory)
+	return publishSelection(temp.Name(), filepath.Join(root, name), statefile.SyncDirectory)
 }
 
 const xdbSequenceFile = "accepted.json"
@@ -347,23 +409,31 @@ func checkXDBSequence(root string, release xdbRelease) (bool, error) {
 		return false, err
 	}
 	if accepted.Sequence == 0 {
-		// An older update wrote the active version and replay floor separately.
-		file, err := os.Open(filepath.Join(root, xdbSequenceFile))
-		if errors.Is(err, os.ErrNotExist) {
-			return true, nil
-		}
+		accepted, err = readStoredXDBFloor(root)
 		if err != nil {
 			return false, err
-		}
-		defer file.Close()
-		if err := json.NewDecoder(io.LimitReader(file, 1024)).Decode(&accepted); err != nil || accepted.Sequence == 0 || !hexSHA256.MatchString(accepted.SHA256) {
-			return false, errors.New("ip2region 已接受的发布序号无效")
 		}
 	}
 	if release.sequence < accepted.Sequence || (release.sequence == accepted.Sequence && release.digest != accepted.SHA256) {
 		return false, errors.New("ip2region 清单发布序号早于已接受版本或与已接受摘要不符")
 	}
 	return release.sequence > accepted.Sequence, nil
+}
+
+func readStoredXDBFloor(root string) (xdbAcceptance, error) {
+	file, err := os.Open(filepath.Join(root, xdbSequenceFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return xdbAcceptance{}, nil
+	}
+	if err != nil {
+		return xdbAcceptance{}, err
+	}
+	defer file.Close()
+	var accepted xdbAcceptance
+	if err := json.NewDecoder(io.LimitReader(file, 1024)).Decode(&accepted); err != nil || accepted.Sequence == 0 || !hexSHA256.MatchString(accepted.SHA256) {
+		return xdbAcceptance{}, errors.New("ip2region 已接受的发布序号无效")
+	}
+	return accepted, nil
 }
 
 // LiveXDB resolves the persisted XDB selection for startup and hot-upgrade workers.

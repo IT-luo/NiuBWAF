@@ -32,6 +32,16 @@ func TestMetricsTokenAuth(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "niubwaf_requests_total") {
 		t.Fatalf("正确令牌应放行并输出指标: code=%d", rec.Code)
 	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("metrics responses must forbid caching")
+	}
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	req.Header.Set("Authorization", "s3cret")
+	unauthorized := httptest.NewRecorder()
+	a.metricsHandler(unauthorized, req)
+	if unauthorized.Code != http.StatusUnauthorized || unauthorized.Header().Get("WWW-Authenticate") != "Bearer" {
+		t.Fatal("metrics must require the Bearer authorization scheme")
+	}
 	// 错误令牌
 	r2 := httptest.NewRequest("GET", "/metrics", nil)
 	r2.Header.Set("Authorization", "Bearer wrong")

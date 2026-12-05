@@ -62,12 +62,13 @@ type artifact struct {
 }
 
 type Status struct {
-	LastCheck     time.Time  `json:"last_check"`
-	Latest        string     `json:"latest,omitempty"`
-	Staged        string     `json:"staged,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	XDB           *XDBStatus `json:"xdb,omitempty"`
-	SignedUpdates bool       `json:"signed_updates"`
+	LastCheck       time.Time  `json:"last_check"`
+	Latest          string     `json:"latest,omitempty"`
+	Staged          string     `json:"staged,omitempty"`
+	Error           string     `json:"error,omitempty"`
+	XDB             *XDBStatus `json:"xdb,omitempty"`
+	SignedUpdates   bool       `json:"signed_updates"`
+	OfficialUpdates bool       `json:"official_updates,omitempty"`
 }
 
 var (
@@ -112,11 +113,16 @@ func (u *Updater) Status() Status {
 	defer u.mu.RUnlock()
 	status := u.status
 	status.SignedUpdates = len(u.publicKey) != 0
+	status.OfficialUpdates = u.mirror == nil
 	if status.XDB != nil {
 		xdb := *status.XDB
 		status.XDB = &xdb
 	}
 	return status
+}
+
+func (u *Updater) canInstallUpdates() bool {
+	return u.mirror == nil || len(u.publicKey) != 0
 }
 
 // Run checks on startup and every 24 hours. A nil apply callback only discovers releases.
@@ -167,7 +173,7 @@ func (u *Updater) update(ctx context.Context, download bool, expected string, ap
 		return "", ErrBusy
 	}
 	defer u.task.Unlock()
-	if download && len(u.publicKey) != 0 {
+	if download && u.canInstallUpdates() {
 		lock, err := lockUpdate(u.root)
 		if err != nil {
 			return "", err
@@ -185,7 +191,7 @@ func (u *Updater) updateDBIP(ctx context.Context, download bool, expected string
 	if err == nil && download && (newerThan == nil || month > newerThan()) {
 		if expected != "" && month != expected {
 			err = ErrReleaseChanged
-		} else if len(u.publicKey) == 0 {
+		} else if !u.canInstallUpdates() {
 			err = ErrUntrustedUpdate
 		} else {
 			var previous string
@@ -387,22 +393,33 @@ func (u *Updater) mirrorRelease(ctx context.Context) (string, []artifact, error)
 type downloadResponseError int
 
 func (e downloadResponseError) Error() string {
-	return fmt.Sprintf("下载失败或超出大小上限（HTTP %d）", e)
+	return fmt.Sprintf("下载失败（HTTP %d）", e)
 }
 
 func (u *Updater) get(ctx context.Context, address string, limit int64) (io.ReadCloser, error) {
+	return u.getWithAccept(ctx, address, limit, "")
+}
+
+func (u *Updater) getWithAccept(ctx context.Context, address string, limit int64, accept string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 	res, err := u.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if res.StatusCode != http.StatusOK || res.ContentLength > limit {
+	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
 		return nil, downloadResponseError(res.StatusCode)
+	}
+	if res.ContentLength > limit {
+		res.Body.Close()
+		return nil, fmt.Errorf("下载文件超出大小上限（%d 字节，上限 %d 字节）", res.ContentLength, limit)
 	}
 	return res.Body, nil
 }

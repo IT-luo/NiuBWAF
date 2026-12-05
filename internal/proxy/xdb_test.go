@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -26,6 +28,14 @@ func TestReloadXDBChangesLookupsOnlyAfterSelection(t *testing.T) {
 	}
 	if got := g.CityInfo("112.96.1.1").City; got != "深圳市" {
 		t.Fatalf("loaded city = %q", got)
+	}
+	blob := fmt.Sprintf("blob %d\x00", len(data))
+	wantDigest := fmt.Sprintf("%x", sha1.Sum(append([]byte(blob), data...)))
+	if err := os.WriteFile(path, buildTestXDB(t, false), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath, gotDigest := g.XDBIdentity(); gotPath != path || gotDigest != wantDigest {
+		t.Fatalf("loaded XDB identity = %q, %q, want %q, %q", gotPath, gotDigest, path, wantDigest)
 	}
 	broken := filepath.Join(dir, "broken.xdb")
 	binary.LittleEndian.PutUint32(data[8:12], ^uint32(0))

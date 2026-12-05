@@ -110,6 +110,23 @@ func openUpgradeWorker(layout string, count int) (*upgradeWorker, error) {
 	return w, nil
 }
 
+func (w *upgradeWorker) receiveCommands() {
+	// Supervisor loss also stops this worker from taking new connections.
+	defer close(w.retired)
+	var cmd [1]byte
+	if _, err := io.ReadFull(w.control, cmd[:]); err != nil || cmd[0] != upgradeActivate {
+		return
+	}
+	_, err := w.ready.Write([]byte{upgradeActivate})
+	_ = w.ready.Close()
+	if err != nil {
+		return
+	}
+	close(w.active)
+	// The only following command is retirement. EOF takes the same path.
+	_, _ = io.ReadFull(w.control, cmd[:])
+}
+
 type upgradeProcess struct {
 	cmd     *exec.Cmd
 	control *os.File

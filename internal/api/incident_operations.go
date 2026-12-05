@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	eventGroupWindow = time.Hour
-	eventGroupLimit  = 10000
-	eventGroupPage   = 20
-	logTimeLayout    = "2006-01-02 15:04:05"
+	eventGroupLimit = 10000
+	eventGroupPage  = 20
+	logTimeLayout   = "2006-01-02 15:04:05"
 )
 
 // Keep on-demand log scans from exhausting the shared read pool.
@@ -53,6 +52,15 @@ func securityEventGroupKey(entry *store.AttackLog) (string, string) {
 
 func (a *API) securityEventGroups(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	hours := 24
+	if raw := q.Get("hours"); raw != "" {
+		var err error
+		hours, err = strconv.Atoi(raw)
+		if err != nil || (hours != 1 && hours != 24 && hours != 168) {
+			writeErr(w, http.StatusBadRequest, "事件归组时间范围无效")
+			return
+		}
+	}
 	now := time.Now()
 	end := now.Add(-time.Second)
 	var ids store.AttackLogIDs
@@ -110,7 +118,7 @@ func (a *API) securityEventGroups(w http.ResponseWriter, r *http.Request) {
 		snapshot = fmt.Sprintf("%d:%d:%d", end.Unix(), ids.SQLite, ids.File)
 	}
 	query := store.ReplayLogQuery{
-		From: end.Add(-eventGroupWindow).Format(logTimeLayout), To: end.Format(logTimeLayout),
+		From: end.Add(-time.Duration(hours) * time.Hour).Format(logTimeLayout), To: end.Format(logTimeLayout),
 		IP: q.Get("ip"), Domain: q.Get("domain"), Action: q.Get("action"), Limit: eventGroupLimit,
 		AttackOnly: true, Through: &ids,
 	}
@@ -168,7 +176,7 @@ func (a *API) securityEventGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"groups":       sorted[min(offset, len(sorted)):min(offset+eventGroupPage, len(sorted))],
 		"total_groups": len(sorted), "total_events": total, "truncated": truncated,
-		"page": page, "size": eventGroupPage, "snapshot": snapshot,
+		"page": page, "size": eventGroupPage, "snapshot": snapshot, "hours": hours,
 	})
 }
 

@@ -305,12 +305,18 @@ func (g *GeoIP) ReloadXDB(path string, selectVersion func() error) error {
 }
 
 func (g *GeoIP) XDBPath() string {
+	path, _ := g.XDBIdentity()
+	return path
+}
+
+// XDBIdentity describes the file contents currently serving lookups.
+func (g *GeoIP) XDBIdentity() (path, gitDigest string) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if g.xdb == nil {
-		return ""
+		return "", ""
 	}
-	return g.xdb.path
+	return g.xdb.path, g.xdb.gitDigest
 }
 
 // CloseMMDB releases the MMDB readers. The separately loaded XDB is unaffected.

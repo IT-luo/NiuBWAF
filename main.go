@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -38,6 +39,17 @@ import (
 var version = "dev"
 
 func main() {
+	if handled, err := runProgramUpdateCommand(os.Args[1:]); handled {
+		if err != nil {
+			var processErr *exec.ExitError
+			if errors.As(err, &processErr) && processErr.ExitCode() > 0 {
+				os.Exit(processErr.ExitCode())
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	showVersion := flag.Bool("version", false, "显示 NiuB WAF 版本")
 	checkPorts := flag.Bool("check-ports", false, "检查配置的监听地址能否绑定，然后退出")
 	proxyAddr := flag.String("proxy", ":80", "防护代理 HTTP 监听地址")
@@ -63,7 +75,7 @@ func main() {
 	screenEgressLocation := flag.Bool("screen-egress-location", false, "允许实时大屏在需要时通过公网出口 IP 估算归属地")
 	// Accept the retired option so existing service units can upgrade.
 	flag.String("acme-http", "", "deprecated compatibility option")
-	hotUpgrade := flag.Bool("hot-upgrade", false, "Linux 二进制热升级（SIGHUP）")
+	hotUpgrade := flag.Bool("hot-upgrade", os.Getenv("NIUBWAF_HOT_UPGRADE") == "1", "Linux 二进制热升级（SIGHUP）")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("NiuB WAF", version)
@@ -245,9 +257,10 @@ func main() {
 		defaultCertPath = *certFile
 	}
 	geoRuntime := geodata.Runtime{
-		ActiveDBIP: geo.CompleteMMDBBuildMonth,
-		ActiveXDB:  func() string { return geodata.XDBVersion(*dataDir, geo.XDBPath()) },
-		ApplyDBIP:  applyGeoUpdate,
+		ActiveDBIP:         geo.CompleteMMDBBuildMonth,
+		ActiveXDB:          func() string { return geodata.XDBVersion(*dataDir, geo.XDBPath()) },
+		ActiveXDBGitDigest: func() string { _, digest := geo.XDBIdentity(); return digest },
+		ApplyDBIP:          applyGeoUpdate,
 		ApplyXDB: func(path string, selectVersion func() error) error {
 			geoSwitchMu.Lock()
 			defer geoSwitchMu.Unlock()
@@ -287,7 +300,8 @@ func main() {
 			if status.XDB == nil {
 				status.XDB = &geodata.XDBStatus{}
 			}
-			status.XDB.Active = geoRuntime.ActiveXDB()
+			path, digest := geo.XDBIdentity()
+			status.XDB.SetActive(digest, geodata.XDBVersion(*dataDir, path))
 			return status
 		},
 		ActiveGeoBundle: geoRuntime.ActiveDBIP,
@@ -312,6 +326,7 @@ func main() {
 		}
 		return run(ctx)
 	}
+	a.ProgramUpdate = a.ProgramUpdateHandler(version, worker != nil)
 	a.GeoDiscover = func(ctx context.Context) error {
 		return geoRequest(ctx, func(ctx context.Context) error {
 			return geoUpdater.Refresh(ctx, geoRuntime, nil, false)
@@ -327,11 +342,15 @@ func main() {
 		return installed, err
 	}
 
-	console := http.FileServer(http.FS(web.FS))
+	consoleFiles := http.FileServer(http.FS(web.FS))
+	console := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		consoleFiles.ServeHTTP(w, r)
+	})
 
 	adminServer := &http.Server{
 		Addr:              *adminAddr,
-		Handler:           a.Handler(console),
+		Handler:           withProgramHealth(a.Handler(console), version, st.DB.PingContext),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -372,7 +391,7 @@ func main() {
 		upgrade = worker
 		settingsDone = watchSharedSettings(ctx, st, p)
 	}
-	var maintenanceDone, certificatesDone, installReportDone, geoUpdateDone, geoFollowDone <-chan struct{}
+	var maintenanceDone, certificatesDone, installReportDone, geoUpdateDone, geoFollowDone, programAuditDone <-chan struct{}
 	runErr := runHTTPServices(ctx, services, upgrade, func() {
 		installReportDone = installReporter.Start(maintenanceCtx)
 		p.ResumeBackgroundJobs()
@@ -386,6 +405,7 @@ func main() {
 		}
 		inspector.Start(maintenanceCtx)
 		maintenanceDone = runMaintenance(maintenanceCtx, st, a)
+		programAuditDone = a.RunProgramUpdateAudit(maintenanceCtx, version)
 		certificatesDone = a.Certificates.Run(maintenanceCtx)
 	}, func() {
 		stopMaintenance()
@@ -413,6 +433,9 @@ func main() {
 	}
 	if geoFollowDone != nil {
 		<-geoFollowDone
+	}
+	if programAuditDone != nil {
+		<-programAuditDone
 	}
 	st.Close()
 	if runErr != nil {

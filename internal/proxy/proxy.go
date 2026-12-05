@@ -1860,12 +1860,6 @@ func (c *countWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, fmt.Errorf("niubwaf: 底层 ResponseWriter 不支持连接劫持")
 }
 
-// multiReadCloser 把已缓冲字节与剩余上游流拼接回完整响应体，超限时原样透传不截断
-type multiReadCloser struct {
-	io.Reader
-	io.Closer
-}
-
 func (p *Proxy) logAttack(site *cachedSite, ip string, r *http.Request, action, msg string, ruleID, status int, reqID string) {
 	observation := status == http.StatusOK
 	if !observation {

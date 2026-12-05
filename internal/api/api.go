@@ -54,6 +54,7 @@ type API struct {
 	Proxy               *proxy.Proxy
 	Inspector           Inspector
 	GeoDiscover         func(context.Context) error
+	ProgramUpdate       http.Handler
 	GeoInstall          func(context.Context, geodata.Selection) (geodata.Selection, error)
 	AdminTLS            bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
 	DataDir             string // 数据目录，用于数据库热备份
@@ -702,11 +703,13 @@ func (a *API) Handler(console http.Handler) http.Handler {
 // metricsHandler 暴露 Prometheus 抓取端点：配置 metrics_token 时校验 Bearer，
 // 未配置时仅允许环回地址访问，避免指标（含站点/上游拓扑）泄露到公网。
 func (a *API) metricsHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	token := a.Store.GetSetting("metrics_token")
 	if token != "" {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-			writeErr(w, 401, "metrics token 无效")
+		scheme, got, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeErr(w, http.StatusUnauthorized, "metrics token 无效")
 			return
 		}
 	} else {
@@ -794,6 +797,12 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.inspections(w)
 	case path == "/api/inspections/run" && r.Method == "POST":
 		a.runInspections(w, r)
+	case path == "/api/program-update" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
+		if a.ProgramUpdate == nil {
+			writeErr(w, http.StatusServiceUnavailable, "程序更新尚未就绪")
+			return
+		}
+		a.ProgramUpdate.ServeHTTP(w, r)
 	case path == "/api/geo-data/check" && r.Method == http.MethodPost:
 		a.updateGeoData(w, r, false)
 	case path == "/api/geo-data/update" && r.Method == http.MethodPost:

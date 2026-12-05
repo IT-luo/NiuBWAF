@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestOfficialReleaseRejectsMissingEndpoint(t *testing.T) {
@@ -28,6 +29,7 @@ func TestOfficialReleaseRejectsMissingEndpoint(t *testing.T) {
 
 func TestReleaseArchivesIncludeCorazaNotices(t *testing.T) {
 	t.Chdir("../..")
+	packedAt := time.Date(2026, time.December, 5, 8, 12, 1, 0, time.UTC)
 	for _, tc := range []struct {
 		name, executable string
 		windows          bool
@@ -38,11 +40,11 @@ func TestReleaseArchivesIncludeCorazaNotices(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), tc.name)
 			binary := []byte("release binary fixture")
-			if err := writeArchive(path, tc.executable, binary, tc.windows); err != nil {
+			if err := writeArchive(path, tc.executable, binary, tc.windows, packedAt); err != nil {
 				t.Fatal(err)
 			}
 
-			entries := readReleaseEntries(t, path, tc.windows)
+			entries := readReleaseEntries(t, path, tc.windows, packedAt)
 			if !bytes.Equal(entries[tc.executable], binary) {
 				t.Errorf("missing or incorrect %s", tc.executable)
 			}
@@ -60,11 +62,14 @@ func TestReleaseArchivesIncludeCorazaNotices(t *testing.T) {
 	}
 }
 
-func readReleaseEntries(t *testing.T, path string, windows bool) map[string][]byte {
+func readReleaseEntries(t *testing.T, path string, windows bool, packedAt time.Time) map[string][]byte {
 	t.Helper()
 	entries := make(map[string][]byte)
-	read := func(name string, r io.Reader) {
+	read := func(name string, modified time.Time, r io.Reader) {
 		t.Helper()
+		if !modified.Equal(packedAt) {
+			t.Errorf("%s modification time = %v, want %v", name, modified, packedAt)
+		}
 		data, err := io.ReadAll(r)
 		if err != nil {
 			t.Fatal(err)
@@ -82,7 +87,7 @@ func readReleaseEntries(t *testing.T, path string, windows bool) map[string][]by
 			if err != nil {
 				t.Fatal(err)
 			}
-			read(entry.Name, r)
+			read(entry.Name, entry.Modified, r)
 			if err := r.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -108,6 +113,6 @@ func readReleaseEntries(t *testing.T, path string, windows bool) map[string][]by
 		if err != nil {
 			t.Fatal(err)
 		}
-		read(head.Name, archive)
+		read(head.Name, head.ModTime, archive)
 	}
 }

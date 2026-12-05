@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -20,12 +21,13 @@ const (
 )
 
 type xdbSearcher struct {
-	buff    []byte
-	v3      bool
-	lenPtr  int // 段索引内 dataLen 字段偏移（v2=12, v3=8）
-	ptrOff  int // 段索引内 dataPtr 字段偏移（v2=8, v3=10）
-	path    string
-	modTime time.Time
+	buff      []byte
+	v3        bool
+	lenPtr    int // 段索引内 dataLen 字段偏移（v2=12, v3=8）
+	ptrOff    int // 段索引内 dataPtr 字段偏移（v2=8, v3=10）
+	path      string
+	modTime   time.Time
+	gitDigest string
 }
 
 func loadXDB(path string) (*xdbSearcher, error) {
@@ -61,6 +63,12 @@ func loadXDB(path string) (*xdbSearcher, error) {
 	default:
 		return nil, fmt.Errorf("不支持的 xdb 版本: %d", v)
 	}
+	// GitHub identifies this file by its Git blob digest.
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(x.buff))
+	h.Write(x.buff)
+	x.gitDigest = fmt.Sprintf("%x", h.Sum(nil))
+
 	return x, nil
 }
 

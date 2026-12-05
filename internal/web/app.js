@@ -133,7 +133,53 @@ function showLogin(message = '') {
   $('#force-change').classList.add('hidden');
   $('#login-pass').focus({preventScroll: true});
 }
-function showApp() { $('#login').classList.add('hidden'); $('#force-change').classList.add('hidden'); $('#app').classList.remove('hidden'); route(); }
+let programUpdateNoticeTimer;
+let programUpdateNoticeSource;
+
+function startProgramUpdateNotice() {
+  clearTimeout(programUpdateNoticeTimer);
+  const account = currentAccount;
+  const notice = $('#program-update-notice');
+  if (!notice) return;
+  notice.hidden = true;
+  notice.textContent = '';
+  programUpdateNoticeSource = undefined;
+  if (account?.role !== 'admin') return;
+
+  const refresh = async () => {
+    if (currentAccount !== account) return;
+    try {
+      if (!document.hidden && $('#program-update')) {
+        const check = $('#program-update [data-update-check]');
+        if (check && !check.disabled) check.click();
+      } else if (!document.hidden) {
+        const capabilities = await api('/api/program-update');
+        if (currentAccount !== account || !capabilities.can_check) return;
+        let source = programUpdateNoticeSource || 'gitee';
+        const read = () => api('/api/program-update', {method: 'POST', body: {source}});
+        let release;
+        try {
+          release = await read();
+        } catch {
+          if (currentAccount !== account) return;
+          source = source === 'gitee' ? 'github' : 'gitee';
+          release = await read();
+        }
+        if (currentAccount !== account) return;
+        programUpdateNoticeSource = source;
+        notice.textContent = release.version ? ' · 新版 ' + release.version : '';
+        notice.hidden = !release.version;
+      }
+    } catch {
+      // A temporary failure is retried on the next scheduled check.
+    } finally {
+      if (currentAccount === account) programUpdateNoticeTimer = setTimeout(refresh, 30 * 60 * 1000);
+    }
+  };
+  void refresh();
+}
+
+function showApp() { $('#login').classList.add('hidden'); $('#force-change').classList.add('hidden'); $('#app').classList.remove('hidden'); route(); startProgramUpdateNotice(); }
 function showForceChange() { $('#login').classList.add('hidden'); $('#app').classList.add('hidden'); $('#force-change').classList.remove('hidden'); $('#fc-err').textContent = ''; setTimeout(() => $('#fc-new').focus(), 50); }
 
 let lastLoginPass = '';
@@ -223,6 +269,31 @@ function closeLive() {
   if (liveES) { liveES.close(); liveES = null; }
 }
 
+const consoleNav = $('#console-nav');
+const consoleNavToggle = $('#console-nav-toggle');
+const compactConsole = matchMedia('(max-width: 650px)');
+
+$('#skip-to-main').addEventListener('click', event => {
+  event.preventDefault();
+  $('#main').focus();
+});
+consoleNavToggle.addEventListener('click', () => {
+  const expanded = consoleNavToggle.getAttribute('aria-expanded') === 'true';
+  consoleNavToggle.setAttribute('aria-expanded', String(!expanded));
+});
+$('.sidebar').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !compactConsole.matches || consoleNavToggle.getAttribute('aria-expanded') !== 'true') return;
+  event.preventDefault();
+  consoleNavToggle.setAttribute('aria-expanded', 'false');
+  consoleNavToggle.focus();
+});
+consoleNav.addEventListener('click', event => {
+  const link = event.target.closest('a[data-view]');
+  if (!compactConsole.matches || !link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  consoleNavToggle.setAttribute('aria-expanded', 'false');
+  $('#main').focus();
+});
+
 function route() {
   if (!currentAccount || $('#app').classList.contains('hidden')) return;
   disposeCharts(); closeLive();
@@ -231,19 +302,11 @@ function route() {
   const requested = location.hash.replace('#/', '').split('?')[0];
   const views = {dashboard, traffic, posture, sites, logs, tuning, rules, ips, reputation, settings, certificates, operations, audit, accounts, profile, alerts:alertSubscriptions};
   const view = Object.hasOwn(views, requested) && canOpen(requested) ? requested : 'dashboard';
-  const nav = $('.sidebar nav');
-  nav.querySelectorAll('a[data-view]').forEach(a => {
+  consoleNav.querySelectorAll('a[data-view]').forEach(a => {
     a.classList.toggle('hidden', !canOpen(a.dataset.view));
     if (a.classList.toggle('active', a.dataset.view === view)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
-  if (matchMedia('(max-width: 650px)').matches) {
-    const bounds = nav.getBoundingClientRect();
-    const link = nav.querySelector('[aria-current]').getBoundingClientRect();
-    if (link.left < bounds.left || link.right > bounds.right) {
-      nav.scrollLeft += (link.left + link.right - bounds.left - bounds.right) / 2;
-    }
-  }
   views[view]();
 }
 window.addEventListener('hashchange', route);
@@ -287,7 +350,7 @@ async function dashboard() {
     const trendOpt = {
       tooltip: {trigger: 'axis', ...tipStyle},
       title: chartEmptyTitle(trend),
-      legend: {show: !!trend.length, data: ['请求', '拦截'], textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
+      legend: {show: !!trend.length, top: 4, data: ['请求', '拦截'], textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
       grid: {left: 50, right: 20, top: 40, bottom: 30},
       xAxis: {type: 'category', boundaryGap: false, data: trend.map(p => p.minute.slice(11)), ...axisStyle, show: !!trend.length},
       yAxis: {type: 'value', ...axisStyle, show: !!trend.length},
@@ -1090,6 +1153,7 @@ let logPage = 1;
 let appliedLogQuery = '';
 let logRows = [];
 let logGrouped = false;
+let logGroupHours = 24;
 let logRequest = 0;
 async function logs() {
   const m = $('#main');
@@ -1111,6 +1175,11 @@ async function logs() {
     </details>` : ''}
   </div>
   <div class="ops-view-controls"><label class="ops-switch"><input id="log-group-mode" type="checkbox" ${logGrouped ? 'checked' : ''} onchange="changeAttackLogMode(this.checked)">按事件归组</label>
+    <select id="log-group-hours" aria-label="归组时间范围" ${logGrouped ? '' : 'hidden'} onchange="changeAttackLogHours(Number(this.value))">
+      <option value="1" ${logGroupHours === 1 ? 'selected' : ''}>最近 1 小时</option>
+      <option value="24" ${logGroupHours === 24 ? 'selected' : ''}>最近 24 小时</option>
+      <option value="168" ${logGroupHours === 168 ? 'selected' : ''}>最近 7 天</option>
+    </select>
     <div id="log-group-summary" class="ops-summary" role="status" hidden></div></div>
   <div class="panel table-panel"><table>
   <thead id="log-head"><tr><th>时间</th><th>站点</th><th>IP</th><th>国家</th><th>城市</th><th>方法</th><th>URL</th><th>动作</th><th>描述</th><th>状态</th><th>操作</th></tr></thead>
@@ -1126,10 +1195,20 @@ function searchAttackLogs() {
 }
 function changeAttackLogMode(grouped) {
   logGrouped = grouped;
+  $('#log-group-hours').hidden = !grouped;
   $('#log-group-summary').hidden = true;
   $('#log-body').innerHTML = emptyHTML(11, '正在读取攻击日志…');
   $('#log-pager').textContent = '';
   searchAttackLogs();
+}
+function changeAttackLogHours(hours) {
+  logGroupHours = hours;
+  logPage = 1;
+  resetIncidentGroups();
+  $('#log-group-summary').hidden = true;
+  $('#log-body').innerHTML = emptyHTML(11, '正在读取事件分组…');
+  $('#log-pager').textContent = '';
+  loadLogs();
 }
 function logQuery() {
   return `ip=${encodeURIComponent($('#q-ip').value)}&domain=${encodeURIComponent($('#q-domain').value)}&action=${encodeURIComponent($('#q-action').value)}`;
@@ -1142,7 +1221,7 @@ async function loadLogs() {
   const request = ++logRequest;
   try {
     if (logGrouped) {
-      const d = await loadIncidentGroups(page, appliedLogQuery);
+      const d = await loadIncidentGroups(page, appliedLogQuery + "&hours=" + logGroupHours);
       if (!body.isConnected || request !== logRequest) return;
       incidentGroupSnapshot = d.snapshot;
       $('#log-head').innerHTML = '<tr><th colspan="3">最近发生 / 站点</th><th colspan="4">来源 IP</th><th>动作</th><th>命中规则</th><th>次数</th><th>操作</th></tr>';
@@ -1165,7 +1244,15 @@ async function loadLogs() {
         ${l.rule_id > 0 && (l.action === 'waf' || l.action === 'resp' || l.action === 'semantic') ? `<button class="btn ghost sm" onclick="exclFromLog(${i})">豁免</button>` : ''}</td></tr>`).join('')
       : emptyHTML(11, '暂无记录');
     renderAttackLogPager(pager, page, d.total, d.size, '条');
-  } catch (e) { if (body.isConnected && request === logRequest && e.message !== '未登录') toast(e.message, true); }
+  } catch (e) {
+    if (!body.isConnected || request !== logRequest || e.message === '未登录') return;
+    if (logGrouped) {
+      body.innerHTML = emptyHTML(11, esc(e.message));
+      pager.textContent = '';
+    } else {
+      toast(e.message, true);
+    }
+  }
 }
 function renderAttackLogPager(pager, page, total, size, unit) {
   const pages = Math.max(1, Math.ceil(total / size));
@@ -2053,6 +2140,130 @@ function renderCrawlerSources(config) {
     (config.bot_crawler_sources ? '已加载官方网段：' + config.bot_crawler_sources : '官方网段未就绪，暂按 UA 识别') : '来源验证已关闭';
 }
 
+async function initProgramUpdate(panel) {
+  const account = currentAccount;
+  const check = panel.querySelector('[data-update-check]');
+  const install = panel.querySelector('[data-update-install]');
+  const source = panel.querySelector('select');
+  const feedback = panel.querySelector('[role=status]');
+  const lastResult = panel.querySelector('[data-update-last-result]');
+  const active = () => panel.isConnected && currentAccount === account;
+  const pendingKey = 'niubwaf.program-update.pending';
+  const current = panel.querySelector('[data-update-current]');
+  let capabilities, release, busy = false, queued = false;
+  const render = () => {
+    check.disabled = busy || queued || !capabilities?.can_check;
+    install.disabled = busy || queued || !capabilities?.can_install || !release?.can_apply;
+    install.textContent = release?.can_apply ? '升级至 ' + release.version : '立即升级';
+    source.disabled = busy || queued;
+  };
+  const track = async job => {
+    queued = true;
+    render();
+    const params = new URLSearchParams({source: job.source, version: job.version});
+    const messages = {
+      succeeded: '已升级至 ' + job.version + '，新进程已接管并通过健康检查。',
+      rolled_back: '升级未通过验证，已自动回滚并恢复服务。',
+      rollback_failed: '升级失败，自动回滚未通过验证，请查看服务器日志。',
+      failed: '未能完成升级，请检查服务器的升级任务日志。',
+    };
+    while (active() && Date.now() < job.deadline) {
+      try {
+        const result = await api('/api/program-update?' + params);
+        if (!active()) return;
+        current.textContent = result.current;
+        if (messages[result.state]) {
+          lastResult.textContent = messages[result.state];
+          lastResult.hidden = false;
+          feedback.textContent = messages[result.state];
+          try { sessionStorage.removeItem(pendingKey); } catch {}
+          if (result.state === 'succeeded' && result.current === job.version) {
+            location.reload();
+            return;
+          }
+          queued = false;
+          release = null;
+          render();
+          return;
+        }
+        feedback.textContent = result.state === 'running'
+          ? '正在升级并验证新进程，请稍候…' : '升级任务已提交，正在等待执行…';
+      } catch {
+        if (!active()) return;
+        feedback.textContent = '服务可能正在切换，正在重新连接…';
+      }
+      await new Promise(resolve => setTimeout(resolve, 2500));
+    }
+    if (!active()) return;
+    try { sessionStorage.removeItem(pendingKey); } catch {}
+    queued = false;
+    release = null;
+    feedback.textContent = '暂未确认升级结果，请查看服务器日志或稍后刷新。';
+    render();
+  };
+  source.onchange = () => {
+    release = null;
+    feedback.textContent = capabilities?.reason || '';
+    render();
+  };
+  const action = async (apply) => {
+    if (!active() || (apply ? install.disabled : check.disabled)) return;
+    if (apply && !confirm('升级到 ' + release.version + '？升级后健康检查失败会自动回滚。')) return;
+    const body = {source: source.value};
+    if (apply) body.version = release.version;
+    else release = null;
+    busy = true;
+    feedback.textContent = apply ? '正在提交升级任务…' : '正在检查更新…';
+    render();
+    try {
+      const result = await api('/api/program-update', {method: 'POST', body});
+      if (!active()) return;
+      if (apply) {
+        const job = {...body, deadline: Date.now() + 17 * 60 * 1000};
+        try { sessionStorage.setItem(pendingKey, JSON.stringify(job)); } catch {}
+        feedback.textContent = '升级任务已提交，正在等待执行…';
+        void track(job);
+      } else {
+        release = result;
+        const resultText = !result.version ? '当前已是最新版本。'
+          : (result.can_apply ? '可用新版 ' : '需手动升级至 ') + result.version;
+        const installReason = result.version && result.can_apply ? capabilities.reason : '';
+        feedback.textContent = [resultText, installReason].filter(Boolean).join(' ');
+      }
+    } catch (error) {
+      if (active()) feedback.textContent = error.message;
+    } finally {
+      busy = false;
+      if (active()) render();
+    }
+  };
+  check.onclick = () => void action(false);
+  install.onclick = () => void action(true);
+  try {
+    capabilities = await api('/api/program-update');
+    if (!active()) return;
+    current.textContent = capabilities.current;
+    const previous = capabilities.last_result;
+    if (previous?.state === 'succeeded' && previous.version === capabilities.current) {
+      lastResult.textContent = '已升级至 ' + previous.version + '，新进程已接管并通过健康检查。';
+      lastResult.hidden = false;
+    }
+    feedback.textContent = capabilities.reason || '';
+    render();
+    let pending;
+    try { pending = JSON.parse(sessionStorage.getItem(pendingKey)); } catch {}
+    if (pending && pending.deadline > Date.now()) {
+      source.value = pending.source;
+      void track(pending);
+    } else if (capabilities.can_check) {
+      if (typeof programUpdateNoticeSource !== 'undefined') source.value = programUpdateNoticeSource;
+      await action(false);
+    }
+  } catch (error) {
+    if (active()) feedback.textContent = error.message;
+  }
+}
+
 async function operations() {
   $('#main').innerHTML = pageHead('运行维护', '引擎版本、运行巡检、配置迁移与备份') + `
   <div class="panel">
@@ -2063,6 +2274,25 @@ async function operations() {
       <div><dt>IP 地域 国家库</dt><dd id="ops-geo">—</dd></div>
     </dl>
   </div>
+  <section id="program-update" class="panel inspection-panel" aria-labelledby="program-update-title">
+    <div class="inspection-header">
+      <div><h2 id="program-update-title">程序更新</h2><p>检查并升级 NiuB WAF 主程序。</p></div>
+      <div class="inspection-actions">
+        <button class="btn ghost" type="button" data-update-check disabled>检查更新</button>
+        <button class="btn" type="button" data-update-install disabled>立即升级</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <label for="program-update-source">下载来源</label>
+      <select id="program-update-source">
+        <option value="gitee">国内（Gitee）</option>
+        <option value="github">海外（GitHub）</option>
+      </select>
+      <span>当前版本 <strong data-update-current>—</strong></span>
+    </div>
+    <p class="inspection-feedback" data-update-last-result aria-live="polite" hidden></p>
+    <p class="inspection-feedback" role="status">正在读取程序更新状态…</p>
+  </section>
   <section class="panel inspection-panel" aria-labelledby="inspection-title">
     <div class="inspection-header">
       <div>
@@ -2145,6 +2375,7 @@ async function operations() {
     <p class="hint">服务每 6 小时自动备份一次，保留最近 7 份，存放于 data/backups/。备份使用 VACUUM INTO 生成一致性副本，可在运行中安全执行；恢复时停止服务后用备份文件替换 data/niubwaf.db 再启动。</p>
   </div>`;
   const runtime = $('#ops-runtime');
+  void initProgramUpdate($('#program-update'));
   restoreConfigImportUI();
   inspectionSnapshot = null;
   void loadInspections();
@@ -2166,7 +2397,7 @@ async function operations() {
     if (!runtime.isConnected) return;
     $('#ops-version').textContent = stats.version === 'dev' ? '开发构建' : (stats.version || '未标记');
     $('#ops-crs').textContent = stats.crs_version || '—';
-    $('#ops-geo').textContent = stats.geoip_available ? '已加载' : '未加载';
+    $('#ops-geo').textContent = (stats.geoip_available || inspectionSnapshot?.active_geo_bundle) ? '已加载' : '未加载';
     const responseCounts = stats.response_inspection || {};
     const responseLabels = {complete:'完整检查',partial:'正文前缀',blocked:'检测拦截',no_body:'无正文',stream:'流式或升级（仅响应头）',
       range:'分段下载（仅响应头）',media_type:'其他类型（仅响应头）',encoding:'其他编码（仅响应头）',decode_error:'解码失败',read_error:'读取失败',engine_error:'检测未完成'};
@@ -2421,7 +2652,7 @@ function renderGeoDataUpdate() {
   const active = inspectionSnapshot?.active_geo_bundle || '';
   const selection = geoDataSelection();
   const available = !!(selection.version || selection.xdb_version);
-  const canInstall = available && update?.signed_updates !== false;
+  const canInstall = available && (update?.official_updates || update?.signed_updates !== false);
   check.disabled = !update || !!geoDataAction;
   $('#geo-data-install-slot').hidden = !available;
   install.disabled = !canInstall || !!geoDataAction;
@@ -2435,7 +2666,7 @@ function renderGeoDataUpdate() {
     if (update.error) status.push('操作失败：' + update.error);
     if (available && !canInstall) status.push('在线安装需要配置签名镜像和可信公钥');
     if (update.xdb) {
-      status.push('ip2region：' + (update.xdb.active?.slice(0, 12) || '未启用在线版本'));
+      status.push('ip2region：' + (update.xdb.active?.slice(0, 12) || '未记录在线版本'));
       if (selection.xdb_version) status.push('ip2region 可用新版：' + selection.xdb_version.slice(0, 12));
       if (update.xdb.error) status.push('ip2region 更新失败：' + update.xdb.error);
     }
@@ -2446,7 +2677,8 @@ async function runGeoDataAction(install) {
   if (geoDataAction || !inspectionSnapshot?.geo_update) return;
   const selection = geoDataSelection();
   const {version, xdb_version} = selection;
-  if (install && ((!version && !xdb_version) || inspectionSnapshot.geo_update.signed_updates === false)) return;
+  const update = inspectionSnapshot.geo_update;
+  if (install && ((!version && !xdb_version) || (update.signed_updates === false && !update.official_updates))) return;
   const account = currentAccount;
   const panel = $('#inspection-geo-update');
   const runRevision = inspectionRunRevision;
@@ -2484,6 +2716,8 @@ async function runGeoDataAction(install) {
 }
 function renderInspectionSnapshot(snapshot) {
   inspectionSnapshot = snapshot || {last_run: '', findings: [], errors: []};
+  const geoBadge = $('#ops-geo');
+  if (geoBadge && inspectionSnapshot.active_geo_bundle) geoBadge.textContent = '已加载';
   updateInspectionStatus();
   renderGeoDataUpdate();
   const box = $('#inspection-results');

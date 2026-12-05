@@ -214,3 +214,34 @@ func TestSecurityEventGroupsReturnsBusyBeforeScanning(t *testing.T) {
 		t.Fatalf("unexpected busy response: %d %s", response.Code, response.Body)
 	}
 }
+func TestSecurityEventGroupsIncludeOlderVisibleLogsByDefault(t *testing.T) {
+	a, request := operationsHandler(t)
+	stamp := time.Now().Add(-8 * time.Hour).Format(logTimeLayout)
+	if _, err := a.Store.DB.Exec(`INSERT INTO attack_logs(ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id)
+		VALUES(?,1,'api.example.com','203.0.113.25','','GET','/blocked','waf',1,'Blocked','HIGH',403,'req')`, stamp); err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "/api/logs/groups"
+	grouped := request(roleViewer, http.MethodGet, endpoint, "")
+	var result struct {
+		Hours    int
+		Snapshot string
+		Groups   []securityEventGroup
+	}
+	if err := json.Unmarshal(grouped.Body.Bytes(), &result); grouped.Code != 200 || err != nil || result.Hours != 24 || len(result.Groups) != 1 {
+		t.Fatalf("recent 24h groups = %d %s", grouped.Code, grouped.Body)
+	}
+	narrow := request(roleViewer, http.MethodGet, endpoint+"?hours=1", "")
+	if narrow.Code != 200 || !strings.Contains(narrow.Body.String(), `"total_events":0`) {
+		t.Fatalf("recent 1h groups = %d %s", narrow.Code, narrow.Body)
+	}
+	query := url.Values{"hours": {"24"}, "group": {result.Groups[0].Key}, "snapshot": {result.Snapshot}}
+	details := request(roleViewer, http.MethodGet, endpoint+"?"+query.Encode(), "")
+	if details.Code != 200 || !strings.Contains(details.Body.String(), `"total":1`) {
+		t.Fatalf("group details = %d %s", details.Code, details.Body)
+	}
+	invalid := request(roleViewer, http.MethodGet, endpoint+"?hours=10000", "")
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("invalid range = %d %s", invalid.Code, invalid.Body)
+	}
+}
