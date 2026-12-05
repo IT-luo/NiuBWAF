@@ -23,7 +23,7 @@ COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 COPY third_party/coraza/LICENSE third_party/coraza/LOCAL-CHANGES.md /app/licenses/coraza/
 RUN mkdir -p /app/data \
     && chown niubwaf:niubwaf /app/data \
-    && chmod +x /app/niubwaf /app/docker-entrypoint.sh
+    && chmod 0755 /app/niubwaf /app/docker-entrypoint.sh
 
 ENV TZ=Asia/Shanghai
 VOLUME /app/data
