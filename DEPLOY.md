@@ -56,7 +56,9 @@ curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s --
 
 ## 首次登录手工验收清单
 
-使用独立的测试数据目录，不要在已有站点或真实管理员数据上执行。以下示例仅绑定本机地址；端口被占用时换成其他空闲端口。Windows 可将 `./niubwaf` 换成 `.\niubwaf.exe`。
+使用独立的测试数据目录，不要在已有站点或真实管理员数据上执行。以下示例仅绑定本机地址；端口被占用时换成其他空闲端口。
+
+Bash 示例：
 
 ```bash
 ./niubwaf \
@@ -64,6 +66,12 @@ curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s --
   -proxy 127.0.0.1:18080 \
   -tls 127.0.0.1:18443 \
   -admin 127.0.0.1:19443
+```
+
+Windows PowerShell 示例（可直接复制）：
+
+```powershell
+.\niubwaf.exe -data .\.local-first-login -proxy 127.0.0.1:18080 -tls 127.0.0.1:18443 -admin 127.0.0.1:19443
 ```
 
 首次启动时，终端会显示一次性的 `admin` 初始密码。不要把真实密码写入文档、截图或 Issue；测试账号也应使用独立的临时密码。
