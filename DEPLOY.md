@@ -755,7 +755,7 @@ go run ./cmd/serviceupdate -signing-key /secure/niubwaf-program.key \
 **从 v1.5.0 过渡到 v1.5.1。** 适用于已启用热升级的标准 Linux amd64 systemd 安装。待正式发布后，从同一版本的发布页下载 `install.sh` 与 `SHA256SUMS`，在下载目录校验安装器，再选择对应来源运行：
 
 ```sh
-awk '$2 == "install.sh"' SHA256SUMS | sha256sum -c - &&
+sed 's/\r$//' SHA256SUMS | grep -E '^[[:xdigit:]]{64}  install[.]sh$' | sha256sum -c - &&
   sudo bash install.sh --upgrade --source github --version v1.5.1
 ```
 
