@@ -1,6 +1,6 @@
 # NiuB WAF（NiuBWAF）部署文档
 
-本指南介绍当前源码的部署方式。预编译包命令以公开版 `v1.4.0` 为例。该版本内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建 Linux AMD64 和 Windows x64 二进制。[发布页](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.4.0)
+本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。`v1.5.1` 过渡升级需等待所选平台正式发行附件齐全。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
 
 本地文件日志、各站点统计及证书删除、吊销和解绑适用于包含这些功能的构建。给现有服务配置 `-log-storage` 前，先用目标二进制的 `-h` 确认参数可用。使用旧版二进制时，沿用该版本的启动参数。
 
@@ -97,6 +97,31 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\niubwaf-offline-ip-data-2026-11
 - 从 [DB-IP Lite](https://db-ip.com/db/lite.php) 下载国家、城市和可选 ASN 的 MMDB 文件，解压后按用途重命名为 `dbip-country-lite.mmdb`、`dbip-city-lite.mmdb` 和 `dbip-asn-lite.mmdb`，放到实际 `-data` 目录。国内省市和运营商可使用 `ip2region_v4.xdb`。更换后重启服务，在「IP 信誉 → IP 情报源」核对加载状态。升级会继续读取已有的兼容文件，新增文件名优先。DB-IP Lite 数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
 - 大屏会在后台尝试通过网卡公网地址、云实例地域或公网出口自动定位。前两种方式不可用时，WAF 会请求 `https://api64.ipify.org/` 获取出口 IP，再用本地城市库定位，图例标为「公网出口归属地（估算）」。无法定位时仍会绘制已定位事件的线路，终点标为「WAF 示意落点」。
 - IDC / Tor 情报内置基线并自动在线刷新（缓存 `data/idc_cache.json`、`data/tor_cache.json`），无需手动放置。
+
+#### IP 离线库更新与提前通知
+
+新版本的 GeoIP 最大库龄默认 35 天，现有显式配置继续生效。地域库默认提前 5 天在「运行维护 → 运行巡检」提醒，设为 0 可关闭提前预警。要接收推送，在「安全设置」启用告警并配置企业微信、钉钉或通用 Webhook。地域库超龄和自动下载失败也使用这些通道。
+
+默认在启动时及之后每 24 小时检查 DB-IP Lite 和 ip2region IPv4。管理员可在「运行维护 → 运行巡检」查看生效版本，并点击「检查 IP 离线库更新」立即检查。有可用新版时可点击「更新 IP 离线库」或「更新至 <月份>」。DB-IP Lite 按月份校验国家、城市和 ASN 三库，ip2region 按文件摘要校验。各自通过校验并加载后热切换，无需重启。单个来源失败时继续使用该来源的原库。
+
+默认使用 DB-IP 和 ip2region 的官方 HTTPS 来源检查和安装更新，并按官方发布的摘要校验文件。使用自建 HTTPS 镜像安装时须配置签名清单和独立可信公钥。启动参数加 `-geo-auto-update`，或设置环境变量 `NIUBWAF_GEO_AUTO_UPDATE=on`，即可为两个来源启用自动安装。开关默认关闭。以下命令用于预下载 DB-IP Lite 并选择下次启动使用的版本，以 Linux systemd 为例。
+
+```bash
+set -e
+sudo -u niubwaf /opt/niubwaf/niubwaf -data /opt/niubwaf/data \
+  -geo-update-mirror https://updates.example.com/geo/ \
+  -geo-update-public-key "$GEO_MIRROR_PUBLIC_KEY" -geo-download
+sudo -u niubwaf /opt/niubwaf/niubwaf -data /opt/niubwaf/data -geo-activate 2026-12
+sudo systemctl restart niubwaf
+```
+
+激活命令中的月份以下载结果为准。从未保存下载摘要的旧版升级时，先用新二进制执行一次 `-geo-download`，为当前上游发布版本补齐摘要，再选择该版本。回滚前关闭自动更新，避免启动时再次应用最新版。使用 `-geo-activate` 选择保留的已校验月份，或使用 `-geo-activate legacy` 选回主数据目录，然后重启。启用地域访问策略后，国家和城市库均不可用时服务会拒绝请求，并在「运行维护」提示缺库。Windows 用同样参数调用服务对应的二进制。Docker Compose 可在环境配置中启用自动更新，在容器内用 `/app/niubwaf -data /app/data` 加下载或激活参数。
+
+内网镜像可用 `NIUBWAF_GEO_UPDATE_MIRROR` 或 `-geo-update-mirror` 指定 HTTPS 目录。目录需提供 `dbip.json`，其中 `month` 为 `YYYY-MM`，`sha256` 为以三个压缩包文件名为键、解压后 MMDB 的 SHA-256 为值的对象。压缩包与清单放在同一目录，例如国家库压缩包名为 `dbip-country-lite-2026-12.mmdb.gz`，城市和 ASN 分别使用 `city`、`asn`。
+
+同一镜像也可提供 `ip2region_v4.xdb` 和 `ip2region.json`。清单须包含文件的 SHA-256 十六进制摘要 `sha256`、随版本递增的正整数 `sequence`，以及 RFC 3339 格式的 `expires_at`。在线安装需要为清单附上 `dbip.json.sig` 或 `ip2region.json.sig`，其中存放对原始 JSON 字节计算的 Ed25519 签名（标准 Base64）。先发布数据文件，再发布清单和签名。通过独立的部署配置将 32 字节 Ed25519 公钥的标准 Base64 值设置为 `NIUBWAF_GEO_UPDATE_PUBLIC_KEY` 或 `-geo-update-public-key`，私钥保存在签名环境中。
+
+每种库保留当前版本和一个历史版本。预下载期间可以另有一个待激活版本。新下载的 DB-IP Lite 整套上限为 512 MiB，XDB 上限为 100 MiB。已选中的 DB-IP Lite 月份仅支持按原摘要修复，内容变更应使用新的发布月份。XDB 会拒绝过期清单、低于已接受记录的序号，以及同序号但摘要发生变化的清单。该记录在重启后仍生效。通过在线功能激活的 XDB 优先于数据目录下的手动安装文件。
 
 ---
 
@@ -542,6 +567,8 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 
 ## 11. systemd 升级与回滚
 
+从 `v1.5.0` 升级到 `v1.5.1`，请先看[过渡升级步骤](#linux-systemd-程序更新)。已完成过渡后，支持的后续版本可以通过控制台升级。以下是需要手动切换或回滚时的步骤。
+
 1. 用测试实例验证目标版本能读取现有数据，确认升级后的启动参数。保存当前二进制、配置和外部证书，并按 §10 保留可恢复的备份。若此前已替换过磁盘上的二进制，升级前也要核对实际运行进程对应的文件，确保回滚使用的是正在提供服务的版本。
 2. 按 §3 获取并校验目标版本。启用了热升级且启动参数一致时，可按 §5.5 切换。首次启用文件日志、切换日志方式或修改端口时，按 §5.6 在维护窗口完整停启。
 3. 检查服务、日志和管理入口，再按 §7 从外部验收业务站点。常规重启后重新登录控制台，并检查实时大屏、各站点统计和日志读取。
@@ -701,3 +728,71 @@ go run ./cmd/release -version v1.3.6 -out release-v1.3.6
 - 在干净环境完成安装、首次登录、首站接入和外部验收，记录测试了哪些架构和部署方式。
 - 使用已有数据完成一次升级、回滚和快照恢复。检查业务访问、站点证书、规则、各站点统计，以及切换日志模式后的历史读取。
 - 发布说明标明支持范围、兼容性变化、恢复步骤，以及实际验证过的性能条件；未完成的场景标明待验证。
+
+### Linux systemd 程序更新
+
+正式签名的 Linux amd64 构建支持通过 systemd 安装程序更新。管理员登录控制台后可看到经过验签的新版提示，并在「运行维护 → 程序更新」确认安装。安装完成且新进程通过健康检查后，控制台会自动刷新。也可从命令行检查或安装；定时自动安装默认关闭。
+
+**发版端。** 用现有发行命令生成 Linux amd64 包，在受控的签名环境生成一次密钥，再为每个正式版本签发清单：
+
+```sh
+go run ./cmd/serviceupdate -generate-key /secure/niubwaf-program
+go run ./cmd/serviceupdate -signing-key /secure/niubwaf-program.key \
+  -version v1.5.1 -archive /release/niubwaf-v1.5.1-linux-amd64.tar.gz \
+  -hot-upgrade-from v1.5.0 -sequence 1 -valid-for 720h
+```
+
+将同目录的 `linux-amd64-update.json` 和 `linux-amd64-update.json.sig` 与安装包同步到 GitHub、Gitee 相同标签的正式 Release。也可以在运行 `cmd/release` 时一并指定 `-update-signing-key`、`-update-sequence` 和 `-hot-upgrade-from`，一次生成安装包及签名附件。通过此方式构建的程序内置验签公钥，官方安装器可直接调用 `program-update --setup-console`。上述版本为示例，只有确认可热升级且可用旧程序安全读取现有数据库的来源版本才能加入允许列表。迁移不兼容的版本省略 `-hot-upgrade-from`，检查仍会报告版本和手动升级要求。私钥留在签名环境，服务器只接收独立分发的公钥。 每次签发使用递增的发布序号并在有效期内同步两边的相同附件。旧版无有效期和序号的清单需要重新签发。更新任务在 root 管理的目录保存历史最高序号，清单到期后拒绝安装。
+
+**从 v1.5.0 过渡到 v1.5.1。** 适用于已启用热升级的标准 Linux amd64 systemd 安装。待正式发布后，从同一版本的发布页下载 `install.sh` 与 `SHA256SUMS`，在下载目录校验安装器，再选择对应来源运行：
+
+```sh
+awk '$2 == "install.sh"' SHA256SUMS | sha256sum -c - &&
+  sudo bash install.sh --upgrade --source github --version v1.5.1
+```
+
+从 Gitee 下载时，把 `--source github` 换成 `--source gitee`。沿用原服务和数据目录。管理端口必须可通过本机环回地址访问；自定义端口时传入原来的 `--http-port`、`--https-port` 和 `--admin-port`。安装器先验证目标发布签名和来源版本，再备份、热切换并注册后续控制台升级能力。如果热切换成功但注册失败，修复配置问题后用同一目标版本重新执行该命令。该流程需要正式签名清单明确允许 `v1.5.0`；尚未启用热升级的实例需按 §5.6 过渡。
+
+**服务器端。** 程序更新已内置于 Linux amd64 的 `niubwaf`。现有服务需配置 `-hot-upgrade` 和 `ExecReload`，并由发版方提供独立分发的验签公钥。标准安装的公钥路径为 `/etc/niubwaf/program-update.pub`。
+
+官方 Linux amd64 安装器在写入标准 `niubwaf.service` 后、首次启动前，对内置验签公钥的发行包自动配置升级能力。服务器需装有支持 JavaScript 规则的 polkit。已有部署也可使用独立分发的官方公钥调用同一配置流程。
+
+```sh
+/opt/niubwaf/niubwaf program-update --setup-console /path/to/trusted-program-update.pub
+```
+
+这一步注册控制台升级任务和授予 `niubwaf` 服务账号启动该任务所需的权限，并为原服务添加热升级配置。已有实例在首次启用时随安装流程重启一次。后续兼容版本可在「运行维护 → 程序更新」直接切换，控制台确认新版通过健康检查后会自动刷新。
+
+```sh
+sudo /opt/niubwaf/niubwaf program-update --check
+sudo /opt/niubwaf/niubwaf program-update
+```
+
+自动更新默认关闭。标准 systemd 安装使用同一个程序启用或关闭定时更新，启用时会自动注册内置的 service 和 timer。
+
+```sh
+sudo /opt/niubwaf/niubwaf program-update --enable
+sudo /opt/niubwaf/niubwaf program-update --disable
+```
+
+任务默认使用 `/opt/niubwaf/niubwaf`、`/opt/niubwaf/data/niubwaf.db` 和本地 80、443、9443。官方安装器把所选端口保存在 `/etc/niubwaf/program-update-ports.conf`，管理员的配置优先。需要调整时，在 root 管理的 `/etc/niubwaf/program-update.conf` 设置 `NIUB_UPDATE_BINARY`、`NIUB_UPDATE_DB`、`NIUB_UPDATE_CONSOLE`、`NIUB_UPDATE_PROXY_HTTP` 或 `NIUB_UPDATE_PROXY_HTTPS`。手动检查若需使用同样的自定义设置，先把该配置中的变量导出到环境。更新器会跳过热升级工作进程未启用的代理监听。若上次更新中断，`--check` 只报告待恢复状态，常规更新任务负责恢复。
+
+更新任务要求安装目录、程序、公钥和更新状态路径由 root 持有，且其他账号不可写。管理台请求会固定检查时验签的版本和 SHA-256，并记录提交账号和最终结果。更新任务通过受限解包只提取程序文件。切换前在程序目录的 `.program-update/` 保存上一份二进制和经过 SQLite 一致性检查的备份。新程序通过本机版本、数据库和代理监听检查后才完成更新。失败时恢复上一份二进制，数据库备份保留供人工恢复，业务写入不会被自动覆盖。进程意外中断后，下次任务会先处理未完成的切换。
+
+**选择程序更新来源。** 在 `/etc/niubwaf/program-update.conf` 设置 `NIUB_UPDATE_SOURCE=gitee`（国内）或 `NIUB_UPDATE_SOURCE=github`（海外）。手动安装和定时更新使用同一个配置。显式选择后，检查、签名清单和安装包下载均限定在所选平台。所选源的附件不全、验签失败或下载失败时，任务报错并保留当前版本。命令行只检查 Gitee 时，可运行：
+
+```sh
+sudo env NIUB_UPDATE_SOURCE=gitee /opt/niubwaf/niubwaf program-update --check
+```
+
+**已有自定义镜像配置。** 仅当未设置 `NIUB_UPDATE_SOURCE` 时生效。 在 `/etc/niubwaf/program-update.conf` 设置 `NIUB_UPDATE_MIRROR=https://你的下载域名/releases`。更新器并行查询镜像和 GitHub，只采用验签通过的最新正式版，下载时优先使用镜像。镜像缺包、超时或摘要不一致时，自动从 GitHub 下载同一版本。未配置镜像时只访问 GitHub。
+
+镜像可由国内对象存储和 CDN 提供静态文件。原样同步官方清单、签名和安装包，镜像端无需私钥：
+
+```text
+/releases/latest/download/linux-amd64-update.json
+/releases/latest/download/linux-amd64-update.json.sig
+/releases/download/v1.5.1/niubwaf-v1.5.1-linux-amd64.tar.gz
+```
+
+先同步带版本号的安装包，再发布并刷新 `latest/download` 下的两个文件。带版本号的安装包可长期缓存，最新清单和签名使用短缓存。镜像应通过同一 HTTPS 域名直接提供文件，避免重定向到其他域名。清单查询最多等待 12 秒，每个下载源最多等待 6 分钟。
