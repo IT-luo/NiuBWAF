@@ -48,7 +48,7 @@ curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s --
 
 1. **准备两个地址。** 防护域名是访客打开的网站地址，例如 `www.example.com`。上游地址是 WAF 能访问的原网站服务，例如 `http://127.0.0.1:8081`。这个例子适用于网站服务与 WAF 同机、网站监听 8081 的情况。Docker 部署时可使用同一网络里的服务名。
 2. **添加站点。** 打开管理控制台，进入「防护站点 → 添加站点」，填入防护域名和上游地址，选「平衡」，勾选「启用防护」，然后保存。平衡模式会按规则检查和拦截匹配的 Web 攻击。
-3. **让访问经过 WAF。** 将业务域名的 DNS 或前置代理指向 WAF 的业务入口。使用 HTTPS 时，先给站点绑定覆盖该域名的证书。如果访客使用标准 80/443，确认入口已监听这两个端口，或由前置代理转发到 WAF 的 8080/8443。管理端口 9443 用于登录控制台。
+3. **让访问经过 WAF。** 将业务域名的 DNS 或前置代理指向 WAF 的业务入口。使用 HTTPS 时，先给站点绑定覆盖该域名的证书。业务入口默认 HTTP 80、HTTPS 443。若改用其他端口，同步调整前置代理和防火墙。管理端口 9443 用于登录控制台。
 4. **验证正常业务。** 用浏览器通过业务域名打开首页，测试登录、查询和上传等日常功能，再回到控制台检查「仪表盘」的请求量是否增加。流量未增加时，优先检查 DNS、前置代理、端口和上游地址。
 5. **按需开启反爬。** 第一次将「反爬防护」设为「观察」。用日常浏览器和正常 API 客户端访问网站，在「攻击日志」筛选「Bot 防护」，核对记录。常用客户端确认无误报后可切换到「拦截」。这两种动作使用内置规则，可直接使用。
 
@@ -60,11 +60,13 @@ curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s --
 
 | 端口 | 默认监听 | 用途 | 是否必须对外 |
 |---|---|---|---|
-| 8080 | `-proxy :8080` | 防护代理 HTTP（业务流量入口） | 按实际入站协议开放给客户端或前置代理 |
-| 8443 | `-tls :8443` | 防护代理 HTTPS（按站点 SNI 证书） | 按实际入站协议开放给客户端或前置代理 |
-| 9443 | `-admin` | 管理控制台（**仅 HTTPS**） | 一键安装默认监听所有 IPv4 地址；直接运行二进制默认仅环回。远程访问仅放行运维网段 |
+| 80 | `-proxy :80` | 防护代理 HTTP（业务流量入口） | 按实际入站协议开放给客户端或前置代理 |
+| 443 | `-tls :443` | 防护代理 HTTPS（按站点 SNI 证书） | 按实际入站协议开放给客户端或前置代理 |
+| 9443 | `-admin` | 管理控制台（**仅 HTTPS**） | 一键安装默认监听所有 IPv4 地址；直接运行默认仅环回。远程访问仅放行运维网段或使用 SSH 隧道 |
 
-数据流：`客户端 → [可选前置 LB/CDN] → NiuBWAF(8080/8443) → 上游源站`。管理面与业务面端口分离，互不影响。
+数据流：`客户端 → [可选前置 LB/CDN] → NiuBWAF(80/443) → 上游源站`。管理面与业务面端口分离，互不影响。
+
+支持 `-check-ports` 的版本可在首次安装前尝试绑定三个实际监听地址。预检不初始化数据目录，发现占用、权限不足或地址无效时报告对应参数并返回非零退出码。修改 `-proxy`、`-tls` 或 `-admin` 后，用新地址重新预检。预检结束会释放端口，服务启动时会再次实际绑定。现有服务升级时沿用已有监听参数，变更监听地址时安排重启。
 
 ---
 
@@ -89,21 +91,22 @@ curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s --
 
 ### 2.4 离线 IP 归属库
 
-从同一 Release 下载 `niubwaf-offline-ip-data-2026-11.tar.gz` 和 `SHA256SUMS`，校验后解压到实际的 `-data` 目录。安装包包含 ip2region IPv4、DB-IP Lite 国家、城市、ASN 库及许可说明。以下以 Linux systemd 为例，命令保留目录中已有的库文件。
+若该 Release 附带离线 IP 数据包，从同一 Release 下载数据包及 `SHA256SUMS`。数据包包含 ip2region IPv4、DB-IP Lite 国家、城市、ASN 库及许可说明。以下以 Linux systemd 为例，先按 §5.1 创建运行账号和数据目录，并用实际包名替换示例。命令会保留已有库文件。
 
 ```bash
 set -e
-sha256sum -c --ignore-missing SHA256SUMS
-sudo mkdir -p /opt/niubwaf/data
-sudo tar -xzf niubwaf-offline-ip-data-2026-11.tar.gz --skip-old-files -C /opt/niubwaf/data
-sudo systemctl restart niubwaf
+package=niubwaf-offline-ip-data-2026-11.tar.gz
+checksum=$(awk -v name="$package" '$2 == name {print}' SHA256SUMS)
+test -n "$checksum"
+printf '%s\n' "$checksum" | sha256sum -c -
+sudo -u niubwaf tar -xzf - --skip-old-files -C /opt/niubwaf/data < "$package"
 ```
 
-Windows 使用 `Get-FileHash -Algorithm SHA256 .\niubwaf-offline-ip-data-2026-11.tar.gz` 核对同名条目，解压后将库文件放到实际数据目录。Docker 部署将库文件放到数据卷。已有库如需更新，先备份旧文件。重启后在「IP 信誉 → IP 情报源」核对加载状态。
+Windows 使用 `Get-FileHash -Algorithm SHA256 .\niubwaf-offline-ip-data-2026-11.tar.gz` 核对同名条目，解压后将库文件放到实际数据目录。Docker 部署将库文件放到数据卷。已有库如需更新，先备份旧文件。启动或重启后在「IP 信誉 → IP 情报源」核对加载状态。
 
 - **ip2region（推荐）**：官方 `ip2region_v4.xdb`（旧名 `ip2region.xdb` 亦兼容）放到 `data/`，离线免费、无需注册；中国 IP 精确到省/市/运营商，仪表盘 Top 攻击 IP、攻击日志、情报页的城市展示优先用它。来源：github.com/lionsoul2014/ip2region 或 gitee.com/lionsoul/ip2region 的 `data/ip2region_v4.xdb`。
 - 从 [DB-IP Lite](https://db-ip.com/db/lite.php) 下载国家、城市和可选 ASN 的 MMDB 文件，解压后按用途重命名为 `dbip-country-lite.mmdb`、`dbip-city-lite.mmdb` 和 `dbip-asn-lite.mmdb`，放到实际 `-data` 目录。国内省市和运营商可使用 `ip2region_v4.xdb`。更换后重启服务，在「IP 信誉 → IP 情报源」核对加载状态。升级会继续读取已有的兼容文件，新增文件名优先。DB-IP Lite 数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
-- 大屏会在后台尝试通过网卡公网地址、云实例地域或公网出口自动定位。前两种方式不可用时，WAF 会请求 `https://api64.ipify.org/` 获取出口 IP，再用本地城市库定位，图例标为「公网出口归属地（估算）」。无法定位时仍会绘制已定位事件的线路，终点标为「WAF 示意落点」。
+- 大屏默认通过网卡公网地址和云实例地域自动定位。若需用公网出口估算，可显式设置 `-screen-egress-location=true`。前两种方式不可用且本地城市库已加载时，该选项允许 WAF 请求 `https://api64.ipify.org/` 获取出口 IP，图例标为「公网出口归属地（估算）」。定位完成前，大屏仅显示攻击来源，取得有效坐标后再绘制轨迹终点。
 - IDC / Tor 情报内置基线并自动在线刷新（缓存 `data/idc_cache.json`、`data/tor_cache.json`），无需手动放置。
 
 #### IP 离线库更新与提前通知
@@ -137,20 +140,19 @@ sudo systemctl restart niubwaf
 
 ### 3.1 下载发布包（Linux x86_64）
 
-从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载同一版本的 `niubwaf-<版本>-linux-amd64.tar.gz` 和 `SHA256SUMS`。以下以 `v1.4.0` 为例，在下载目录运行。成功时会报告压缩包 `OK`，并解压得到 `niubwaf`。
+从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载支持 `-check-ports` 的 `niubwaf-<版本>-linux-amd64.tar.gz` 和同一版本的 `SHA256SUMS`。将示例中的版本替换为实际版本，在下载目录运行。成功时会报告压缩包 `OK`，并解压得到 `niubwaf`。
 
 ```bash
-package=niubwaf-v1.4.0-linux-amd64.tar.gz
+package='niubwaf-<版本>-linux-amd64.tar.gz'
 checksum=$(awk -v name="$package" '$2 == name {print}' SHA256SUMS)
 test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$package"
 ```
 
-### 3.2 从版本标签编译
+### 3.2 从源码编译
 
-进入仓库，在 Bash 中执行以下命令。Windows PowerShell 可用 `$env:CGO_ENABLED='0'`、`$env:GOOS='linux'` 和 `$env:GOARCH='amd64'` 设置环境变量，再执行其中的 `go build`。
+进入包含目标改动的源码目录，用 Go 1.26.11 执行以下命令。使用指定标签或提交时，先确认它包含需要的功能。Windows PowerShell 可先用 `$env:CGO_ENABLED='0'`、`$env:GOOS='linux'` 和 `$env:GOARCH='amd64'` 设置环境变量，再执行其中的 `go build`。
 
 ```bash
-git checkout v1.4.0
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o niubwaf .
 # arm64 目标：GOARCH=arm64
 ```
@@ -165,33 +167,41 @@ git rev-parse HEAD
 
 ### 3.3 Docker 构建（备选）
 
-用待部署版本的 `Dockerfile` 和 `docker-compose.yml` 构建。当前源码可直接构建无 IP 归属库 数据的镜像。需要 IP 归属库 时把数据库放入运行时数据卷。[Docker 部署](#6-docker-部署备选)
+用待部署版本的 `Dockerfile` 和 `docker-compose.yml` 构建。按需将 IP 归属库放入运行时数据卷。[Docker 部署](#6-docker-部署备选)
 
 ### 3.4 Windows x64 原生部署
 
-从发布页下载同一版本的 `niubwaf-v1.4.0-windows-amd64.zip` 和 `SHA256SUMS`，在下载目录的 PowerShell 中执行。管理台默认仅绑定本机 HTTPS `9443`。
+从发布页下载支持 `-check-ports` 的 Windows x64 发布包和同一版本的 `SHA256SUMS`。在下载目录的 PowerShell 中将 `$package` 改为实际文件名后执行。管理台默认仅绑定本机 HTTPS `9443`。
 
 安装支持日志存储配置的版本时，先选择本地文件或 SQLite，再启动程序。[Windows 日志配置步骤](#windows-配置日志存储)
 
 ```powershell
-$package = 'niubwaf-v1.4.0-windows-amd64.zip'
+$package = 'niubwaf-<版本>-windows-amd64.zip'
 $expected = (Select-String -LiteralPath SHA256SUMS -Pattern ('^[0-9a-f]{64}  ' + [regex]::Escape($package) + '$')).Line -split '  '
 if (-not $expected -or (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $expected[0]) {
     throw 'SHA-256 校验失败'
 }
-Expand-Archive -LiteralPath $package -DestinationPath '.\niubwaf-v1.4.0'
-Set-Location '.\niubwaf-v1.4.0'
-.\niubwaf.exe -proxy ':8080' -tls ':8443' -admin '127.0.0.1:9443' -data 'C:\NiuBWAF\data'
+$packageDir = [IO.Path]::GetFileNameWithoutExtension($package)
+Expand-Archive -LiteralPath $package -DestinationPath $packageDir
+Set-Location -LiteralPath $packageDir
+$listen = @('-proxy', ':80', '-tls', ':443', '-admin', '127.0.0.1:9443')
+.\niubwaf.exe -check-ports @listen
+if ($LASTEXITCODE -ne 0) { throw '端口预检失败，请调整监听地址后重试' }
+.\niubwaf.exe @listen -data 'C:\NiuBWAF\data'
 ```
 
-如需自行构建，在同一版本标签的仓库目录执行。
+如需自行构建，在包含目标改动的仓库目录执行。
 
 ```powershell
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
 $env:CGO_ENABLED = '0'
 go build -trimpath -ldflags '-s -w' -o niubwaf.exe .
-.\niubwaf.exe -proxy ':8080' -tls ':8443' -admin '127.0.0.1:9443' -data 'C:\NiuBWAF\data'
+if ($LASTEXITCODE -ne 0) { throw '构建失败' }
+$listen = @('-proxy', ':80', '-tls', ':443', '-admin', '127.0.0.1:9443')
+.\niubwaf.exe -check-ports @listen
+if ($LASTEXITCODE -ne 0) { throw '端口预检失败，请调整监听地址后重试' }
+.\niubwaf.exe @listen -data 'C:\NiuBWAF\data'
 ```
 
 使用专用 NTFS 数据目录，以实际运行账号启动。程序会为数据目录、受管 SQLite 文件、生成的私钥及备份检查或收紧 ACL，允许当前运行账号、SYSTEM 与 Administrators 访问。权限修复失败会中止启动，可由管理员为实际运行账号预配目录权限。通过启动参数引用的外部证书和私钥由部署者设置权限。
@@ -214,6 +224,7 @@ go build -trimpath -ldflags '-s -w' -o niubwaf.exe .
     ├── dns-certificates.key                # DNS 凭据及 ACME 账号密钥的加密密钥
     ├── ip2region_v4.xdb                       # 可选，中国省市+运营商（推荐）
     ├── dbip-country-lite.mmdb / dbip-city-lite.mmdb / dbip-asn-lite.mmdb   # 可选，手动放置
+    ├── geo-data/                           # 在线下载的地域库、激活与回退记录、XDB 已接受序号
     ├── idc_cache.json / tor_cache.json      # 情报缓存（自动）
     └── backups/                             # 自动备份（0700，保留 7 份）
 ```
@@ -226,21 +237,23 @@ go build -trimpath -ldflags '-s -w' -o niubwaf.exe .
 
 ## 5. systemd 部署（推荐）
 
-### 5.1 创建运行用户与目录
+### 5.1 端口预检与创建运行目录
+
+在已解压并校验新二进制的目录执行以下步骤。按实际需要调整监听地址，并将同一组地址写入下方 unit。端口预检成功后才会创建用户和安装目录。
 
 ```bash
-id niubwaf >/dev/null 2>&1 || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin niubwaf
-sudo install -d -m 0755 -o root -g root /opt/niubwaf
-sudo install -d -m 0700 -o niubwaf -g niubwaf /opt/niubwaf/data
+sudo ./niubwaf -check-ports -proxy :80 -tls :443 -admin 127.0.0.1:9443 && (
+  set -e
+  id niubwaf >/dev/null 2>&1 || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin niubwaf
+  sudo install -d -m 0755 -o root -g root /opt/niubwaf
+  sudo install -d -m 0700 -o niubwaf -g niubwaf /opt/niubwaf/data
+  sudo install -m 0755 -o root -g root niubwaf /opt/niubwaf/niubwaf
+)
 ```
 
-### 5.2 安装已校验的二进制
+### 5.2 准备可选离线库
 
-```bash
-sudo install -m 0755 -o root -g root niubwaf /opt/niubwaf/niubwaf
-```
-
-可选 IP 归属库 数据放在 `/opt/niubwaf/data/`。默认业务端口和管理端口允许普通用户监听。配置监听 `:80` 或 `:443` 时，给服务配置 `CAP_NET_BIND_SERVICE`。
+按 §2.4 将需要的 IP 归属库放入 `/opt/niubwaf/data/`。以下 unit 为非 root 运行用户配置 `CAP_NET_BIND_SERVICE`，用于绑定默认业务端口 80 和 443。
 
 ### 5.3 systemd unit
 
@@ -258,7 +271,9 @@ User=niubwaf
 Group=niubwaf
 WorkingDirectory=/opt/niubwaf
 Environment=NIUBWAF_LOG_STORAGE=file
-ExecStart=/opt/niubwaf/niubwaf -proxy :8080 -tls :8443 -admin 127.0.0.1:9443 -data /opt/niubwaf/data
+ExecStart=/opt/niubwaf/niubwaf -proxy :80 -tls :443 -admin 127.0.0.1:9443 -data /opt/niubwaf/data
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=always
 RestartSec=3
 # 自愈与资源约束：崩溃 3s 拉起；内存软/硬上限防单请求大_body_ 撑爆主机
@@ -290,7 +305,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 sudo systemctl daemon-reload
 sudo systemctl enable --now niubwaf
 systemctl status niubwaf            # active (running)
-ss -ltn | grep -E '8080|8443|9443'  # 三个端口均在监听
+ss -ltn | grep -E ':(80|443|9443)[[:space:]]'  # 自定义端口时替换对应数字
 journalctl -u niubwaf -f            # 观察启动日志：引擎就绪 / IP 归属库 / 情报源 / 备份
 ```
 
@@ -312,7 +327,7 @@ journalctl -u niubwaf -f            # 观察启动日志：引擎就绪 / IP 归
 
 ```ini
 [Service]
-ExecStart=/opt/niubwaf/niubwaf -proxy :8080 -tls :8443 -admin 127.0.0.1:9443 -data /opt/niubwaf/data -hot-upgrade
+ExecStart=/opt/niubwaf/niubwaf -proxy :80 -tls :443 -admin 127.0.0.1:9443 -data /opt/niubwaf/data -hot-upgrade
 ExecReload=/bin/kill -HUP $MAINPID
 KillMode=mixed
 TimeoutStopSec=20s
@@ -329,7 +344,8 @@ sudo journalctl -u niubwaf -n 30 --no-pager
 ```
 
 - 日志出现「已接管新连接」代表切换完成。新工作进程启动失败时，当前版本继续接收流量。回滚可以原子放回兼容的旧二进制，再执行 `reload`。
-- 已建立的 HTTP/HTTPS、WebSocket 和 SSE 连接留在原工作进程，直到客户端或上游正常关闭。现有控制台登录可在该监听进程的后续工作进程中继续使用。
+- 已建立的业务 HTTP/HTTPS、WebSocket 和 SSE 连接留在原工作进程，直到客户端或上游正常关闭。支持管理连接排空的旧工作进程退役时，会关闭管理监听上的连接，让控制台和大屏连到新工作进程。现有控制台登录可在该监听进程的后续工作进程中继续使用。
+- 从 v1.4.0 首次更新且需要立即切走所有旧管理连接时，安排维护窗口做一次常规重启。退役行为由旧工作进程执行，v1.4.0 已建立的管理连接在热切换后可能仍留在旧进程。
 - 旧进程在连接排空之前仍占用内存和连接资源。配置 systemd 的内存和文件描述符上限时，要给并行运行的多个版本留出余量。活跃连接可能持续数小时，跨版本持久状态需要兼容旧进程。
 - 监听地址和启动参数属于启动配置，应安排常规重启。应用层尚未完成的人机验证和部分内存限流计数随工作进程管理。
 - `systemctl restart`、停止服务、整台主机重启和容器重建会关闭原进程。Windows 原生运行默认采用常规重启流程。
@@ -338,7 +354,7 @@ sudo journalctl -u niubwaf -n 30 --no-pager
 
 首次升级到支持本地文件日志的版本，或需要切换日志存储方式时，使用本节的完整停启流程。旧进程停止并刷完日志后再启动新版。仅换二进制且日志设置一致时，已启用热升级的服务可按 §5.5 操作。
 
-1. 执行 `sudo systemctl cat niubwaf` 核对实际的 `ExecStart`、运行账号和 `-data` 路径。下面使用 `/opt/niubwaf/niubwaf` 和 `/opt/niubwaf/data`，自定义部署请替换为实际路径。
+1. 执行 `sudo systemctl cat niubwaf` 核对实际的 `ExecStart`、运行账号和 `-data` 路径。若旧版依赖默认业务端口 8080/8443 且要保留原入口，在新版命令中显式填写 `-proxy :8080 -tls :8443`。如需改端口，在维护窗口停掉旧服务，再用新二进制和新地址做端口预检。下面使用 `/opt/niubwaf/niubwaf` 和 `/opt/niubwaf/data`，请按实际部署替换。
 2. 选定新日志的存储方式。新日志要写入本地 `.ndjson` 文件就填 `file`，要继续写 SQLite 就填 `sqlite`。新版未配置时默认使用 `file`。
 
 如果 `ExecStart` 没有 `-log-storage`，用 `sudo systemctl edit niubwaf` 添加下面的覆盖配置。已有 `-log-storage` 时，直接修改该参数，它优先于环境变量。通过 drop-in 覆盖 `ExecStart` 时先用空的 `ExecStart=` 清除原值，再填完整的启动命令，保留原有监听地址、证书和数据路径。
@@ -374,16 +390,22 @@ sudo journalctl -u niubwaf -b --no-pager | grep -F '攻击和审计日志存储:
 
 ## 6. Docker 部署（备选）
 
-使用支持日志存储配置的 Compose 版本时，在项目目录的 `.env` 里设置 `NIUBWAF_LOG_STORAGE=file` 或 `NIUBWAF_LOG_STORAGE=sqlite`，然后启动容器。
+首次部署时，在项目目录的 `.env` 中按需设置 `NIUBWAF_LOG_STORAGE`。需要改宿主机端口时，设置 `NIUBWAF_HTTP_PORT`、`NIUBWAF_HTTPS_PORT` 或 `NIUBWAF_ADMIN_PORT`。下面的临时容器使用与正式服务相同的端口映射，预检成功后才启动服务。
 
 ```bash
-docker compose up -d --build
+docker compose build &&
+  docker compose run --rm --service-ports --entrypoint /app/niubwaf niubwaf \
+    -check-ports -proxy :8080 -tls :8443 -admin :9443 &&
+  docker compose up -d
 ```
 
+预检临时容器在宿主机发布同一组端口，然后在容器内检查监听。它直接执行二进制，跳过入口脚本和应用数据初始化。Compose 可能在此步骤创建项目网络和命名卷。
+
 `docker-compose.yml` 要点：
-- 业务端口映射 8080/8443；管理端口仅发布到主机环回地址 `127.0.0.1:9443`，远程运维请用 SSH 隧道或自行限定运维网段。
+- 默认宿主机 HTTP 80 映射到容器 8080，HTTPS 443 映射到容器 8443。站点开启 HTTP 跳转时使用配置的宿主机 HTTPS 端口。管理端口仅发布到主机环回地址 `127.0.0.1:9443`，远程运维可用 SSH 隧道。
 - 容器使用 UID/GID 10001 的非 root 用户运行。新命名卷会继承镜像内 `/app/data` 的所有权；**从旧 root 容器升级已有命名卷，或挂载宿主机目录时**，需先由管理员执行 `chown -R 10001:10001` 使数据目录可写，再启动新版本。
 - 命名卷 `niubwaf-data → /app/data` 持久化状态。
+- 需要在线安装离线库时，在 Compose 环境中同时设置 `NIUBWAF_GEO_UPDATE_MIRROR` 和 `NIUBWAF_GEO_UPDATE_PUBLIC_KEY`。需要自动安装时再设置 `NIUBWAF_GEO_AUTO_UPDATE=on`，并重建容器使环境生效。镜像清单要求见 §2.4。
 - 正式证书：取消注释 `./certs:/app/certs:ro` 与 `command:` 覆盖块，把 `-cert/-key/-admin-cert/-admin-key` 指向 `/app/certs/…`。
 - 需要 IP 归属库 时把合法来源的数据文件放入运行时数据卷。当前构建将宿主机 `data/` 排除在镜像构建上下文之外。
 
@@ -399,7 +421,7 @@ volumes:
 
 后续通过宿主机在 `/opt/niubwaf-bin` 内原子替换 `niubwaf` 文件，再执行 `docker kill --signal HUP niubwaf`。目录挂载可见路径的新文件。若升级还涉及基础镜像、端口映射或环境变量，需按常规容器更新流程安排切换。
 
-升级镜像时先备份现有数据卷，再运行 `docker compose build && docker compose up -d`。保留原有项目和数据卷，数据库结构会在新版启动时迁移。只改日志方式时，使用 `docker compose up -d --force-recreate niubwaf` 让新环境变量生效，随后检查 `docker compose logs niubwaf` 中的实际存储方式。
+升级镜像时先备份现有数据卷。原先对外使用 8080/8443 的部署可在 `.env` 设置 `NIUBWAF_HTTP_PORT=8080` 和 `NIUBWAF_HTTPS_PORT=8443`，然后运行 `docker compose build && docker compose up -d`。保留原有项目和数据卷，数据库结构会在新版启动时迁移。只改日志方式时，使用 `docker compose up -d --force-recreate niubwaf` 让新环境变量生效，随后检查 `docker compose logs niubwaf` 中的实际存储方式。
 
 ---
 
@@ -411,19 +433,19 @@ volumes:
 4. 从 WAF 所在机器发一个普通请求验证本机路由。把 `app.example.test` 换成实际站点域名。若已开启 HTTP 跳转，也可改用业务 HTTPS 入口验证。
 
    ```bash
-   curl -sSi -H 'Host: app.example.test' http://127.0.0.1:8080/
+  curl -sSi -H 'Host: app.example.test' http://127.0.0.1/
    ```
 
 5. 切换域名解析或端口转发后，从用户所在网络访问实际入口，检查证书、状态码和预期页面。外部及回源端口分别配置。例如公众访问 `:9020` 时，路由器的目标端口应指向 WAF 的 HTTPS 监听端口，再由 WAF 转发到源站。
 6. 在支持接入验收的版本中，打开对应站点的「接入验收」。选择用户实际访问的协议、端口及可正常访问的 GET 路径，生成命令。要验证公网入口，请从站点所在局域网之外执行两条命令，回到控制台刷新结果。验收完成后核对 §8 的生产配置清单。
 
-在「防护站点」启用「HTTP 自动跳转 HTTPS」后，跳转保留站点域名、路径和查询参数，并使用 `-tls` 的监听端口。比如 `-proxy 10.206.0.16:10080 -tls 10.206.0.16:1443` 会将 `http://app.example.test:10080/` 跳转到 `https://app.example.test:1443/`。HTTPS 监听端口为 `443` 时使用标准 HTTPS URL。如果公网 HTTPS 端口与 WAF 本地监听端口不同，在对外的 CDN、负载均衡或 Nginx 上配置跳转到实际公网端口。
+在「防护站点」启用「HTTP 自动跳转 HTTPS」后，跳转保留站点域名、路径和查询参数，默认使用 `-tls` 的监听端口。公网 HTTPS 端口与本地监听端口不同时，可用 `-public-https-port` 或 `NIUBWAF_PUBLIC_HTTPS_PORT` 指定公网端口。例如 `-tls :1443 -public-https-port 9020` 会跳转到 `https://app.example.test:9020/`。公网端口为 `443` 时省略 URL 中的端口。Compose 自动使用 `NIUBWAF_HTTPS_PORT` 对应的宿主机端口。
 
 控制台写操作自动携带 CSRF 令牌。API 客户端先调用 `GET /api/csrf`，再为写请求添加 `X-NiuB-CSRF` 请求头。
 
 接口限流在「自定义规则」中配置。选定站点，加入路径和请求方法条件，选择「接口限流（429）」并填写每秒请求数与突发容量。生效规则按优先级选择第一个匹配项，额度按客户端 IP、站点和规则分别计算。其他请求继续使用站点 CC 限额。通过管理 API 配置时，使用 `action: "rate_limit"`，`action_param` 填每秒速率或用逗号分隔的速率与突发容量。
 
-「运行维护」显示实际加载的 CRS 版本、IP 归属库 状态、巡检、备份和配置导入导出。Prometheus 可用 `niubwaf_rate_limited_total` 区分站点及接口限流，用 `niubwaf_upstream_queue_requests` 和 `niubwaf_upstream_queue_duration_seconds` 查看上游排队，用 `niubwaf_upstream_timeouts_total` 和 `niubwaf_overload_rejections_total` 区分超时与过载拒绝。
+「运行维护」显示实际加载的 CRS 版本、IP 归属库状态、巡检、备份和配置导入导出。Prometheus 可用 `niubwaf_rate_limited_total` 区分站点及接口限流，用 `niubwaf_upstream_queue_requests` 和 `niubwaf_upstream_queue_duration_seconds` 查看上游排队，用 `niubwaf_upstream_timeouts_total` 和 `niubwaf_overload_rejections_total` 区分超时与过载拒绝。
 
 ### 接入验收与请求诊断
 
@@ -436,6 +458,8 @@ volumes:
 ### 响应检测覆盖
 
 启用站点的「响应内容检测」后，WAF 检查响应头，并在扫描上限内检查支持类型的 HTTP 正文，支持原始和 gzip 编码。超过上限时只检查正文前缀。流式响应、协议升级、分段下载和其他内容类型或编码只检查响应头。整体覆盖及失败原因可在「运行维护」和 Prometheus 的 `niubwaf_response_inspection_total` 中查看。
+
+每个 WAF 工作进程为响应正文检测和动态 HTML 注入共享 64 MiB 缓冲预算。预算不足时返回 `503` 和 `Retry-After: 1`，可通过 `niubwaf_overload_rejections_total` 的 `reason="response_budget"` 观察。SSE、协议升级和分段响应仍可沿用流式转发路径。热升级期间，每个工作进程各自计算预算。
 
 ### API 契约
 
@@ -533,6 +557,7 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 | 12 | IP 归属库 数据 | `data/` | ip2region_v4.xdb（中国城市展示）+ mmdb（地域策略/ASN/海外城市） | 缺失自动降级 |
 | 13 | 9443 防火墙 | 主机/云安全组 | 仅运维网段 | 管理面高权限 |
 | 14 | 攻击和审计日志存储 | 启动参数或服务环境变量 | 显式选择 `file` 或 `sqlite` | 升级前核对数据目录、采集方式和备份范围 |
+| 15 | 站点 Basic Auth | 防护站点 | 使用 HTTPS 入口 | TLS 在前置代理终止时，将直接连接 WAF 的代理加入 `trusted_proxies`，由该代理覆盖客户端传入的协议头，写入单个 `X-Forwarded-Proto: https` |
 
 ---
 
@@ -568,7 +593,7 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 
 - **自动**：每 6 小时 `VACUUM INTO` 热备份到受限的 `data/backups/` 目录，保留最近 7 份；运行中可安全执行。
 - **手动**：控制台「数据备份」→ 立即备份，或 `POST /api/backup`；列表 `GET /api/backups`。
-- **备份范围**：热备份生成 SQLite 快照。完整恢复还需要日志文件、`dns-certificates.key`、证书与私钥、IP 归属库 数据，以及 systemd unit、覆盖配置或 Compose 文件。升级前可按 §5.6 停止服务并备份整个 `data` 目录。包含凭据或私钥的备份应限制读取权限。
+- **备份范围**：热备份生成 SQLite 快照。完整恢复需备份整个 `data` 目录，包含文件日志、`dns-certificates.key`、证书与私钥、手动安装的 IP 归属库，以及保存已选版本和防回退记录的 `geo-data/`。另存 systemd unit、覆盖配置或 Compose 文件、环境配置和外部证书。升级前可按 §5.6 停服做完整备份。包含凭据或私钥的备份应限制读取权限。
 - **恢复**：选择与目标程序版本兼容的备份，先在独立目录或测试实例中核对站点、证书和规则。正式恢复时先停服务，再保留当前数据目录副本。只恢复 SQLite 时，将现有数据库以及存在的 `-wal`、`-shm` 文件一起移到备份目录，然后将已验证的快照复制为 `data/niubwaf.db`。恢复整套数据时，同时恢复与数据库配套的密钥和日志目录。确认运行账号具备数据目录权限，启动后重新执行 §7 的入口验收。
 
 ---
@@ -579,7 +604,7 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 
 1. 用测试实例验证目标版本能读取现有数据，确认升级后的启动参数。保存当前二进制、配置和外部证书，并按 §10 保留可恢复的备份。若此前已替换过磁盘上的二进制，升级前也要核对实际运行进程对应的文件，确保回滚使用的是正在提供服务的版本。
 2. 按 §3 获取并校验目标版本。启用了热升级且启动参数一致时，可按 §5.5 切换。首次启用文件日志、切换日志方式或修改端口时，按 §5.6 在维护窗口完整停启。
-3. 检查服务、日志和管理入口，再按 §7 从外部验收业务站点。常规重启后重新登录控制台，并检查实时大屏、各站点统计和日志读取。
+3. 检查服务、日志和管理入口，再按 §7 从外部验收业务站点。使用站点 Basic Auth 时，验证 HTTPS 登录和 HTTP 跳转。使用离线库更新镜像时，按 §2.4 核对签名、公钥及生效版本。常规重启后重新登录控制台，并检查实时大屏、各站点统计和日志读取。
 
    ```bash
    systemctl is-active niubwaf
@@ -589,7 +614,7 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 
    上例适用于默认环回地址和自签名管理证书。使用正式证书时，以正确主机名访问并启用证书校验。
 
-4. 回滚前检查旧版本能读取当前数据、接受当前启动参数，必要时先恢复原 unit 或覆盖配置。旧版没有 `-log-storage` 参数时，从 `ExecStart` 去掉该参数。若旧版无法读取新版数据，先停止服务并保存当前数据副本，再按 §10 恢复升级前的备份。将备份的旧二进制暂存到安装目录下的 `niubwaf.rollback`，保留可执行权限，再用 `mv -T` 原子替换 `niubwaf`。修改 unit 时先运行 `systemctl daemon-reload`，然后重启并重新验收。
+4. 回滚前检查旧版本能读取当前数据，并用其 `-h` 核对启动参数。必要时恢复旧版 unit 或覆盖配置，显式保留所需的 HTTP、HTTPS 和管理监听地址。若旧版无法读取新版数据，先停止服务并保存当前数据副本，再按 §10 恢复升级前的备份。将备份的旧二进制暂存到安装目录下的 `niubwaf.rollback`，保留可执行权限，再用 `mv -T` 原子替换 `niubwaf`。修改 unit 时先运行 `systemctl daemon-reload`，然后重启并重新验收。
 
 Docker 升级前保留旧镜像标签和已验收的数据快照。回滚时切回旧镜像，并按版本兼容性判断是否恢复数据，重新创建容器时保留数据卷。
 
@@ -600,7 +625,7 @@ Docker 升级前保留旧镜像标签和已验收的数据快照。回滚时切�
 - **进程日志**：使用 `journalctl -u niubwaf -f`（systemd）或 `docker compose logs -f niubwaf` 查看启动、存储和运行异常。攻击与审计日志的位置见[日志存储方式](#日志存储方式)。
 - **指标**：`GET https://<admin>:9443/metrics`（Prometheus 文本格式）。无 token 仅环回可抓；设 `metrics_token` 后需 `Authorization: Bearer <token>`。含请求量/时延直方图、攻击计数、上游健康、信誉封禁数、响应字节、Go 运行时。
 - **上游健康**：`GET /api/upstreams`；控制台站点表绿/红点。
-- **攻击日志/报表**：控制台「攻击日志」（筛选/导出 CSV/一键豁免误报）与「防护报告」。
+- **攻击日志/报表**：控制台「攻击日志」支持筛选、导出 CSV 和一键豁免误报。CSV 导出每个管理 API 实例最多并发 2 个，查询无进展或单次响应写入停滞超过 30 秒时终止。并发用尽时返回 `429` 和 `Retry-After: 5`。下载中途失败时会中止连接或响应流。
 - **实时大屏**：登录控制台后打开「实时大屏」或 `/screen.html`。大屏展示全球矢量地图、攻击轨迹和近期事件。基础统计与事件接收会在地图资源加载期间启动。
 - **各站点统计**：点击大屏顶部「防护站点」，查看域名、启用状态、今日请求、今日拦截和上分钟平均 QPS。数据每 10 秒刷新，按今日请求量排序。上分钟 QPS 使用上个完整分钟的请求量除以 60，零流量和停用的现有站点也会显示。对应接口为 `GET /api/stats/sites`，需登录控制台。
 - **流量分析 / 安全态势**：控制台 `#/traffic`、`#/posture`；聚合数据来自 `GET /api/analytics?hours=6|24|72|168`（小时桶内存累加 + SQLite 保留 7 天）。
@@ -615,13 +640,15 @@ Docker 升级前保留旧镜像标签和已验收的数据快照。回滚时切�
 |---|---|---|
 | 管理台浏览器告警 | 自签名证书 SAN 不含服务器 IP | 配正式证书（§9）；内网可继续访问 |
 | 登录后所有 API 403 `{must_change}` | 仍使用首次启动的初始口令 | 先改密（强制门禁） |
+| 端口预检失败 | 端口占用、监听地址无效或运行权限不足 | 按预检报告检查对应地址和参数。改用其他端口时同步修改启动配置、防火墙和上游转发 |
+| 启用站点认证后 HTTP 返回 403 | 站点 Basic Auth 要求 HTTPS | 使用 HTTPS 入口。若 TLS 在前置代理终止，限定可信代理并由它设置单个 `X-Forwarded-Proto: https` |
 | 启动报 `引擎初始化失败` | CRS 嵌入资源损坏/二进制不完整 | 重新编译/上传完整二进制 |
 | `未找到 IP 归属库` | 未放 mmdb | 放置 `data/dbip-country-lite.mmdb`（可选，功能降级不致命） |
 | 业务 502 | 上游不可达、证书不匹配或地址有误 | 检查站点源站地址和 TLS，再查看 `/api/upstreams`。现有主动探测收到 HTTP 响应即判定连接可用，业务健康还需用预期路径和状态码验证 |
 | 状态为「防护中」，请求没有拦截记录 | 站点配置已启用，正常放行也可能没有拦截记录 | 按 §7 比对本机和外部入口，检查公网目标端口与测试规则 |
 | 请求返回 403 | WAF 或源站可能返回 403 | 查看响应是否含 `X-NiuB-WAF: blocked`，并用拦截页的请求 ID 和时间核对攻击日志 |
 | 大上传返回 413 | 超过 WAF 有效上限，或被前置代理、源站等环节拒绝 | 若有 WAF 拦截页，先看站点上传策略是否命中方法和路径，再核对通用检查上限。否则查前置代理与源站日志 |
-| 请求返回 503 | 上游连接队列饱和、上传额度用尽，或业务端拒绝请求 | 对照 `Retry-After`、访问时间和过载指标，结合源站日志确定发生的位置 |
+| 请求返回 503 | 上游连接队列饱和、上传或响应缓冲额度用尽，或业务端拒绝请求 | 对照 `Retry-After`、访问时间和过载指标，结合源站日志确定发生的位置 |
 | `text/plain` POST 被 403（规则 920420） | 已启用内容类型白名单，该类型不在允许范围 | 按业务需要增补「允许的 Content-Type」，或让客户端使用站点已支持的格式 |
 | 真实客户端 IP 显示为代理 IP | 前置 LB 未配 `trusted_proxies` | 安全设置填真实代理 CIDR（勿填 0.0.0.0/0） |
 | 覆盖二进制报 `ETXTBSY` | 直接覆盖运行中文件 | 按 §5.6 在安装目录暂存并原子替换 |
@@ -651,14 +678,22 @@ Docker 使用 `docker compose down` 停止并移除容器。数据目录、卷�
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-proxy` | `:8080` | 防护代理 HTTP 监听 |
-| `-tls` | `:8443` | 防护代理 HTTPS 监听 |
+| `-proxy` | `:80` | 防护代理 HTTP 监听 |
+| `-tls` | `:443` | 防护代理 HTTPS 监听 |
+| `-public-https-port` | `-tls` 配置的端口 | HTTP 跳转使用的对外 HTTPS 端口，也可用 `NIUBWAF_PUBLIC_HTTPS_PORT` 设置 |
+| `-check-ports` | 关闭 | 尝试绑定配置的监听地址后退出，用于首次安装预检 |
 | `-cert` / `-key` | 空 | 代理默认证书/私钥 PEM；留空自动生成自签名 |
 | `-admin` | `127.0.0.1:9443` | 管理控制台监听（恒 HTTPS；远程运维建议 SSH 隧道） |
 | `-admin-cert` / `-admin-key` | 空 | 管理台证书/私钥；留空自动生成自签名 |
 | `-data` | `./data` | 数据目录 |
 | `-log-storage` | `file` | `file` 或 `sqlite`，可用 `NIUBWAF_LOG_STORAGE` 设置默认值 |
 | `-upstream-connections` | `256` | 每个源站的连接和代理并发上限，`0` 取消该上限 |
+| `-screen-egress-location` | `false` | 允许大屏使用第三方服务获取公网出口 IP 并估算归属地 |
+| `-geo-update-mirror` | 空 | HTTPS 镜像目录，可用 `NIUBWAF_GEO_UPDATE_MIRROR` 设置 |
+| `-geo-update-public-key` | 空 | 镜像签名的 Base64 Ed25519 公钥，可用 `NIUBWAF_GEO_UPDATE_PUBLIC_KEY` 设置 |
+| `-geo-auto-update` | 关闭 | 自动检查并安装两个来源的新版，可用 `NIUBWAF_GEO_AUTO_UPDATE=on` 启用 |
+| `-geo-download` | 关闭 | 下载并校验 DB-IP Lite 后退出，需配签名镜像和可信公钥 |
+| `-geo-activate` | 空 | 选择下次启动使用的 DB-IP Lite 月份 `YYYY-MM` 或 `legacy` 后退出 |
 | `-hot-upgrade` | 关闭 | Linux 上启用 SIGHUP 二进制热升级 |
 
 ## 附录 B：控制台设置项（`GET/PUT /api/settings`）
@@ -690,7 +725,7 @@ Docker 使用 `docker compose down` 停止并移除容器。数据目录、卷�
 - 将组件的 Site Key 和 Secret Key 分别写入 WAF 启动环境的 `NIUBWAF_TURNSTILE_SITE_KEY` 和 `NIUBWAF_TURNSTILE_SECRET_KEY`。systemd 可通过权限为 `0600` 的 `EnvironmentFile` 注入，Compose 会传入这两个变量。重启 WAF 后，进入「防护站点 → 编辑站点 → 反爬 Bot 防护」，选择「人机验证」并保存。
 - 浏览器与 WAF 需要能访问 `challenges.cloudflare.com`。缺少密钥或服务验证失败时，请求保持拦截。
 - 人机通行证绑定站点、客户端 IP 和触发规则，仅在同一用途下生效。CC 限流及动态令牌检查继续执行。动态令牌分别限制每个站点和每个客户端的未消费额度。
-- 对外代理会删除管理会话 Cookie。站点启用 Basic Auth 时，WAF 验证并消耗认证头。管理控制台使用独立主机名能进一步隔离浏览器会话。
+- 对外代理会删除管理会话 Cookie。通过站点 Basic Auth 后，WAF 会移除发往源站的站点认证头。明文请求若到达站点认证环节，会直接收到 `403`，且不会收到 `WWW-Authenticate`。管理控制台使用独立主机名能进一步隔离浏览器会话。
 - 新攻击日志只写入 URL 路径。历史日志、CSV 与回放样本显示时隐藏查询串，回放仍可使用库内已有数据评估旧记录。新记录缺少查询串时，依赖完整 URL 或参数值的条件标记为不可判定。旧 SQLite 文件及已有备份中保存的数据仍需按保留策略处理。
 
 ## 附录 C：已知限制（生产评估用）
@@ -713,9 +748,9 @@ Docker 使用 `docker compose down` 停止并移除容器。数据目录、卷�
 在安装了 [hey](https://github.com/rakyll/hey) 的同一主机运行以下命令。先验证业务通过 WAF 转发，再测直连源站和经过 WAF 的结果。所有命令仅请求本机的普通页面。
 
 ```bash
-curl -fsS -H 'Host: perf.example.test' http://127.0.0.1:8080/ >/dev/null
+curl -fsS -H 'Host: perf.example.test' http://127.0.0.1/ >/dev/null
 hey -z 60s -c 32 -disable-redirects http://127.0.0.1:8081/
-hey -z 60s -c 32 -disable-redirects -host perf.example.test http://127.0.0.1:8080/
+hey -z 60s -c 32 -disable-redirects -host perf.example.test http://127.0.0.1/
 ```
 
 记录 Git 标签和提交、CRS 版本、CPU、内存、系统、并发、测试持续时间、请求特征、QPS、P95/P99、状态码分布、超时和错误率。重复运行并区分预热与正式结果。若要评估生产容量，再加入实际的 HTTPS、上传、长连接及回源延迟，并测试预期高峰下的持续运行。单机普通 HTTP 结果只对应本节测试配置。
@@ -725,7 +760,8 @@ hey -z 60s -c 32 -disable-redirects -host perf.example.test http://127.0.0.1:808
 正式的 Linux 和 Windows 发行包使用同一个命令生成。在仓库根目录执行，输出目录须为新目录。
 
 ```bash
-go run ./cmd/release -version v1.3.6 -out release-v1.3.6
+release_version='<实际发行版本>'
+go run ./cmd/release -version "$release_version" -out "release-$release_version"
 ```
 
 该命令为两个 amd64 产物写入并验证官方 HTTPS 装机上报地址，再生成原格式压缩包及 `SHA256SUMS`。任何一个产物缺少地址或平台不符都会停止出包。正式发行构建和普通源码构建均默认在服务启动后自动登记，只发送用于去重的摘要。普通源码构建也可通过 `NIUBWAF_INSTALL_STATS_URL` 和 `NIUBWAF_INSTALL_STATS_TOKEN` 配置自定义接收端。

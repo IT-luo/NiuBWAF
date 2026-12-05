@@ -52,7 +52,7 @@ var (
 		"bot_verify_crawlers": "off", "bot_path_limit": "0",
 		"inspect_interval_sec": "60", "inspect_cert_warn_days": "14", "inspect_upstream_failures": "3",
 		"inspect_disk_free_percent": "10", "inspect_disk_free_mb": "1024", "inspect_backup_max_age_hours": "26",
-		"inspect_geoip_max_age_days": "30", "inspect_ip2region_max_age_days": "90", "inspect_cooldown_sec": "21600",
+		"inspect_geoip_max_age_days": "35", "inspect_ip2region_max_age_days": "90", "inspect_geo_warn_days": "5", "inspect_cooldown_sec": "21600",
 	}
 )
 
@@ -932,6 +932,8 @@ func normalizeConfigSetting(key, value string) (string, error) {
 		return number(7, 8760)
 	case "inspect_geoip_max_age_days", "inspect_ip2region_max_age_days":
 		return number(1, 3650)
+	case "inspect_geo_warn_days":
+		return number(0, 3650)
 	case "inspect_cooldown_sec":
 		return number(300, 604800)
 	case "geoip_countries":

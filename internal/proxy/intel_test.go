@@ -96,7 +96,10 @@ func TestGeoGracefulDegradation(t *testing.T) {
 	if g.ASNInfo("8.8.8.8").Number != 0 {
 		t.Error("无库时 ASN 应为 0")
 	}
-	if !g.Check("8.8.8.8", "block", "US") {
-		t.Error("无库时 Check 应放行")
+	if g.Check("8.8.8.8", "block", "US") || g.Check("8.8.8.8", "allow", "US") {
+		t.Error("启用地域策略且无库时应拒绝请求")
+	}
+	if !g.Check("8.8.8.8", "off", "US") {
+		t.Error("关闭地域策略时应放行")
 	}
 }

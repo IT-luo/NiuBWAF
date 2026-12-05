@@ -15,14 +15,17 @@ import (
 )
 
 type httpService struct {
-	name           string
-	server         *http.Server
-	useTLS         bool
-	certFile       string
-	keyFile        string
-	maxConnections int
-	optional       bool
+	name             string
+	server           *http.Server
+	useTLS           bool
+	certFile         string
+	keyFile          string
+	maxConnections   int
+	optional         bool
+	shutdownOnRetire bool
 }
+
+const httpShutdownTimeout = 5 * time.Second
 
 type serviceUpgrade interface {
 	Listener(index int) (net.Listener, error)
@@ -105,6 +108,30 @@ func (s boundService) serve(l net.Listener) error {
 	return fmt.Errorf("%s服务失败: %w", s.name, err)
 }
 
+func checkListenPorts(proxyAddr, tlsAddr, adminAddr string) error {
+	// Hold successful binds until all checks finish to detect overlapping settings.
+	var listeners []net.Listener
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+	var failures []error
+	for _, target := range []struct{ name, flag, address string }{
+		{"防护代理 HTTP", "-proxy", proxyAddr},
+		{"防护代理 HTTPS", "-tls", tlsAddr},
+		{"管理控制台", "-admin", adminAddr},
+	} {
+		listener, err := net.Listen("tcp", target.address)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s（%s %q）: %w", target.name, target.flag, target.address, err))
+			continue
+		}
+		listeners = append(listeners, listener)
+	}
+	return errors.Join(failures...)
+}
+
 func runHTTPServices(ctx context.Context, services []httpService, upgrade serviceUpgrade, onActive, onRetire func()) error {
 	var bound []boundService
 	closeListeners := func() {
@@ -169,10 +196,17 @@ func runHTTPServices(ctx context.Context, services []httpService, upgrade servic
 	}
 	remaining, retired, runErr := waitForServiceChange(ctx, upgrade, ready, retire, results, len(bound), onActive)
 	if retired {
-		// Closing listeners stops Accept without canceling any accepted TCP
-		// connection, including HTTP/2 and hijacked WebSocket connections.
+		// Preserve accepted business connections. Management listeners stop
+		// serving old requests and streams so clients reconnect to the new worker.
 		closeListeners()
 		onRetire()
+		retireCtx, cancelRetire := context.WithTimeout(ctx, httpShutdownTimeout)
+		for _, service := range bound {
+			if service.shutdownOnRetire {
+				service.shutdown(retireCtx)
+			}
+		}
+		cancelRetire()
 		for ; remaining > 0; remaining-- {
 			runErr = errors.Join(runErr, <-results)
 		}
@@ -188,15 +222,12 @@ func runHTTPServices(ctx context.Context, services []httpService, upgrade servic
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer cancel()
 	shutdown := make(chan struct{}, len(bound))
 	for _, service := range bound {
 		go func() {
-			if err := service.server.Shutdown(shutdownCtx); err != nil {
-				log.Printf("%s停机等待超时: %v", service.name, err)
-				service.server.Close()
-			}
+			service.shutdown(shutdownCtx)
 			shutdown <- struct{}{}
 		}()
 	}
@@ -209,6 +240,13 @@ func runHTTPServices(ctx context.Context, services []httpService, upgrade servic
 	// http.Server does not own connections that a handler hijacked.
 	all.close()
 	return runErr
+}
+
+func (s boundService) shutdown(ctx context.Context) {
+	if err := s.server.Shutdown(ctx); err != nil {
+		log.Printf("%s停机等待超时: %v", s.name, err)
+		s.server.Close()
+	}
 }
 
 func waitForServiceChange(ctx context.Context, upgrade serviceUpgrade, ready, retire <-chan struct{}, results <-chan error, remaining int, onActive func()) (int, bool, error) {

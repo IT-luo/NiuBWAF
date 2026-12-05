@@ -1,17 +1,58 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 )
+
+const (
+	consoleEventCookie     = "niub_admin"
+	maxEventStreams        = 64
+	maxSessionEventStreams = 4
+)
+
+// eventStreamSlots caps the combined console and wallboard subscriptions of a worker.
+type eventStreamSlots struct {
+	mu       sync.Mutex
+	active   int
+	sessions map[[sha256.Size]byte]int
+}
+
+func (s *eventStreamSlots) acquire(key [sha256.Size]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active >= maxEventStreams || s.sessions[key] >= maxSessionEventStreams {
+		return false
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[[sha256.Size]byte]int)
+	}
+	s.active++
+	s.sessions[key]++
+	return true
+}
+
+func (s *eventStreamSlots) release(key [sha256.Size]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active--
+	if s.sessions[key] == 1 {
+		delete(s.sessions, key)
+	} else {
+		s.sessions[key]--
+	}
+}
 
 // eventSession verifies the session at subscription time. Local sessions also
 // have a revocation channel. Shared sessions are checked against the database
 // before each event or heartbeat.
 func (a *API) eventSession(r *http.Request) (<-chan struct{}, time.Time, bool) {
-	cookie, err := r.Cookie("niub_admin")
+	cookie, err := r.Cookie(consoleEventCookie)
 	if err != nil {
 		return nil, time.Time{}, false
 	}
@@ -38,17 +79,33 @@ func (a *API) eventSession(r *http.Request) (<-chan struct{}, time.Time, bool) {
 }
 
 func (a *API) events(w http.ResponseWriter, r *http.Request) {
+	a.streamEvents(w, r, a.eventSession, consoleEventCookie, false)
+}
+
+func (a *API) streamEvents(w http.ResponseWriter, r *http.Request, session func(*http.Request) (<-chan struct{}, time.Time, bool), cookieName string, wallboard bool) {
+	w.Header().Set("Cache-Control", "no-store")
 	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, http.StatusInternalServerError, "不支持 SSE")
 		return
 	}
-	revoked, expires, ok := a.eventSession(r)
+	cookie, err := r.Cookie(cookieName)
+	if err != nil || cookie.Value == "" {
+		writeErr(w, http.StatusUnauthorized, "会话已过期或撤销")
+		return
+	}
+	revoked, expires, ok := session(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "会话已过期或撤销")
 		return
 	}
+	key := sha256.Sum256([]byte(cookieName + "\x00" + cookie.Value))
+	if !a.eventStreams.acquire(key) {
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusTooManyRequests, "实时事件连接已达上限，请关闭其他标签页后重试")
+		return
+	}
+	defer a.eventStreams.release(key)
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
 	controller := http.NewResponseController(w)
 	defer controller.SetWriteDeadline(time.Time{})
 	send := func(format string, args ...any) bool {
@@ -59,7 +116,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 			return false
 		default:
 		}
-		_, currentExpiry, valid := a.eventSession(r)
+		_, currentExpiry, valid := session(r)
 		if !valid {
 			return false
 		}
@@ -87,7 +144,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		case <-revoked:
 			return
 		case <-expiry.C:
-			_, currentExpiry, valid := a.eventSession(r)
+			_, currentExpiry, valid := session(r)
 			if !valid {
 				return
 			}
@@ -95,6 +152,12 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case data := <-ch:
+			if wallboard {
+				var event struct{ Type string }
+				if json.Unmarshal(data, &event) != nil || (event.Type != "attack" && event.Type != "qps") {
+					continue
+				}
+			}
 			if !send("data: %s\n\n", data) {
 				return
 			}

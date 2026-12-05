@@ -144,6 +144,20 @@ func verifyReportURL(path string, binary []byte) error {
 }
 
 func writeArchive(path, executable string, payload []byte, windows bool) (err error) {
+	type entry struct {
+		name string
+		data []byte
+		mode int64
+	}
+	entries := []entry{{name: executable, data: payload, mode: 0755}}
+	for _, name := range []string{"LICENSE", "LOCAL-CHANGES.md"} {
+		data, err := os.ReadFile(filepath.Join("third_party", "coraza", name))
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry{name: "licenses/coraza/" + name, data: data, mode: 0644})
+	}
+
 	file, err := os.Create(path)
 	if err != nil {
 		return err
@@ -153,20 +167,28 @@ func writeArchive(path, executable string, payload []byte, windows bool) (err er
 	if windows {
 		archive := zip.NewWriter(file)
 		defer func() { err = errors.Join(err, archive.Close()) }()
-		entry, err := archive.Create(executable)
-		if err != nil {
-			return err
+		for _, entry := range entries {
+			writer, err := archive.Create(entry.name)
+			if err != nil {
+				return err
+			}
+			if _, err := writer.Write(entry.data); err != nil {
+				return err
+			}
 		}
-		_, err = entry.Write(payload)
-		return err
+		return nil
 	}
 	compressed := gzip.NewWriter(file)
 	defer func() { err = errors.Join(err, compressed.Close()) }()
 	archive := tar.NewWriter(compressed)
 	defer func() { err = errors.Join(err, archive.Close()) }()
-	if err := archive.WriteHeader(&tar.Header{Name: executable, Mode: 0755, Size: int64(len(payload))}); err != nil {
-		return err
+	for _, entry := range entries {
+		if err := archive.WriteHeader(&tar.Header{Name: entry.name, Mode: entry.mode, Size: int64(len(entry.data))}); err != nil {
+			return err
+		}
+		if _, err := archive.Write(entry.data); err != nil {
+			return err
+		}
 	}
-	_, err = archive.Write(payload)
-	return err
+	return nil
 }

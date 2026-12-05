@@ -20,6 +20,8 @@ const (
 	kindBackupStale       = "backup_stale"
 	kindGeoIPStale        = "geoip_stale"
 	kindIP2RegionStale    = "ip2region_stale"
+	kindGeoIPAgeWarning   = "geoip_age_warning"
+	kindRegionAgeWarning  = "ip2region_age_warning"
 
 	diskFailureThreshold = 2
 )
@@ -33,6 +35,7 @@ type inspectionSettings struct {
 	backupMaxAge     time.Duration
 	geoIPMaxAge      time.Duration
 	ip2regionMaxAge  time.Duration
+	geoWarn          time.Duration
 	cooldown         time.Duration
 	alertEnabled     bool
 }
@@ -41,8 +44,9 @@ func (m *Monitor) readSettings() inspectionSettings {
 	intervalSec := settingInt(m.store, "inspect_interval_sec", 60, 30, 3600)
 	certWarnDays := settingInt(m.store, "inspect_cert_warn_days", 14, 1, 90)
 	backupAgeHours := settingInt(m.store, "inspect_backup_max_age_hours", 26, 7, 8760)
-	geoIPAgeDays := settingInt(m.store, "inspect_geoip_max_age_days", 30, 1, 3650)
+	geoIPAgeDays := settingInt(m.store, "inspect_geoip_max_age_days", 35, 1, 3650)
 	ip2regionAgeDays := settingInt(m.store, "inspect_ip2region_max_age_days", 90, 1, 3650)
+	geoWarnDays := settingInt(m.store, "inspect_geo_warn_days", 5, 0, 3650)
 	cooldownSec := settingInt(m.store, "inspect_cooldown_sec", 21600, 300, 604800)
 	return inspectionSettings{
 		interval:         time.Duration(intervalSec) * time.Second,
@@ -53,6 +57,7 @@ func (m *Monitor) readSettings() inspectionSettings {
 		backupMaxAge:     time.Duration(backupAgeHours) * time.Hour,
 		geoIPMaxAge:      time.Duration(geoIPAgeDays) * 24 * time.Hour,
 		ip2regionMaxAge:  time.Duration(ip2regionAgeDays) * 24 * time.Hour,
+		geoWarn:          time.Duration(geoWarnDays) * 24 * time.Hour,
 		cooldown:         time.Duration(cooldownSec) * time.Second,
 		alertEnabled:     m.store.GetSetting("alert_enabled") == "on",
 	}
@@ -81,7 +86,32 @@ func (m *Monitor) collect(ctx context.Context, now time.Time, settings inspectio
 	m.collectDisk(now, settings, collected)
 	m.collectBackup(now, settings, collected)
 	m.collectGeo(ctx, now, settings, collected)
+	m.collectGeoUpdate(collected)
 	return collected
+}
+
+func (m *Monitor) collectGeoUpdate(collected *collection) {
+	const dbipKey = "geo_update:dbip"
+	const xdbKey = "geo_update:ip2region"
+	collected.covered = append(collected.covered, dbipKey, xdbKey)
+	if m.geoUpdateStatus == nil {
+		return
+	}
+	status := m.geoUpdateStatus()
+	if status.Error != "" {
+		collected.observations[dbipKey] = geoUpdateFailure(dbipKey, "DB-IP Lite", status.Error)
+	}
+	if status.XDB != nil && status.XDB.Error != "" {
+		collected.observations[xdbKey] = geoUpdateFailure(xdbKey, "ip2region", status.XDB.Error)
+	}
+}
+
+func geoUpdateFailure(key, resource, message string) observation {
+	return observation{
+		finding: Finding{Key: key, Kind: "geo_update_failed", Severity: SeverityWarning,
+			Resource: resource, Message: "地域库更新失败：" + message},
+		required: 1,
+	}
 }
 
 func (m *Monitor) collectCertificates(ctx context.Context, now time.Time, settings inspectionSettings, collected *collection) {
@@ -386,6 +416,25 @@ func (m *Monitor) collectGeo(ctx context.Context, now time.Time, settings inspec
 		return
 	}
 	collected.covered = append(collected.covered, "geo:")
+	mode := m.store.GetSetting("geoip_mode")
+	if mode == "allow" || mode == "block" {
+		available := false
+		for _, item := range items {
+			switch strings.ToLower(filepath.Base(item.Path)) {
+			case "dbip-country-lite.mmdb", "geoip.mmdb", "geolite2-country.mmdb",
+				"dbip-city-lite.mmdb", "geoip_city.mmdb", "geolite2-city.mmdb":
+				available = true
+			}
+		}
+		if !available {
+			const key = "geo:policy:missing"
+			collected.observations[key] = observation{
+				finding: Finding{Key: key, Kind: "geoip_missing", Severity: SeverityWarning,
+					Resource: "GeoIP", Message: "地域访问策略已启用，但国家和城市数据库均不可用"},
+				required: 1,
+			}
+		}
+	}
 	for _, item := range items {
 		canonical, kind, maxAge := geoKind(item.Kind, settings)
 		if canonical == "" {
@@ -405,15 +454,26 @@ func (m *Monitor) collectGeo(ctx context.Context, now time.Time, settings inspec
 			continue
 		}
 		age := now.Sub(dataTime)
-		if age <= maxAge {
-			continue
-		}
 		key := "geo:" + canonical + ":" + item.Path
+		message := fmt.Sprintf("%s 数据已过期：%s，数据时间 %s（已 %d 天，阈值 %d 天）",
+			canonical, item.Path, dataTime.UTC().Format(time.RFC3339), int(age/(24*time.Hour)), int(maxAge/(24*time.Hour)))
+		if age <= maxAge {
+			lead := min(settings.geoWarn, maxAge-24*time.Hour)
+			if lead <= 0 || age < maxAge-lead {
+				continue
+			}
+			if kind == kindGeoIPStale {
+				kind = kindGeoIPAgeWarning
+			} else {
+				kind = kindRegionAgeWarning
+			}
+			key = "geo:age_warning:" + canonical + ":" + item.Path
+			message = fmt.Sprintf("%s 数据即将超龄：%s，数据时间 %s，阈值时间 %s",
+				canonical, item.Path, dataTime.UTC().Format(time.RFC3339), dataTime.Add(maxAge).UTC().Format(time.RFC3339))
+		}
 		collected.observations[key] = observation{
 			finding: Finding{
-				Key: key, Kind: kind, Severity: SeverityWarning, Resource: item.Path,
-				Message: fmt.Sprintf("%s 数据已过期：%s，数据时间 %s（已 %d 天，阈值 %d 天）",
-					canonical, item.Path, dataTime.UTC().Format(time.RFC3339), int(age/(24*time.Hour)), int(maxAge/(24*time.Hour))),
+				Key: key, Kind: kind, Severity: SeverityWarning, Resource: item.Path, Message: message,
 			},
 			required: 1,
 			fields: map[string]any{

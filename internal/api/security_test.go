@@ -245,19 +245,30 @@ func TestConcurrentLoginLockAndAudit(t *testing.T) {
 	wg.Wait()
 	close(codes)
 
-	unauthorized, throttled := 0, 0
+	unauthorized := 0
 	for code := range codes {
 		switch code {
 		case http.StatusUnauthorized:
 			unauthorized++
-		case http.StatusTooManyRequests:
-			throttled++
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		default:
 			t.Fatalf("并发错误登录出现意外状态码 %d", code)
 		}
 	}
-	if unauthorized != loginMaxFails || throttled != attempts-loginMaxFails {
-		t.Fatalf("12 路并发只能有 5 次真实校验，其余应 429: 401=%d 429=%d", unauthorized, throttled)
+	if unauthorized < 1 || unauthorized > loginMaxFails || a.loginInFlight.Load() != 0 {
+		t.Fatalf("并发登录应遵守单来源失败阈值并释放容量，实际校验 %d 次", unauthorized)
+	}
+	if auditCount()-initialAudits != unauthorized {
+		t.Fatal("容量或限频拒绝不应写入登录失败审计")
+	}
+	for i := unauthorized; i < loginMaxFails; i++ {
+		rec := httptest.NewRecorder()
+		r := testJSONRequest("POST", "/api/login", `{"password":"wrong"}`)
+		r.RemoteAddr = "203.0.113.77:10000"
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("失败阈值内应正常校验，状态 %d", rec.Code)
+		}
 	}
 	if !a.loginLocked("203.0.113.77") {
 		t.Fatal("第五次真实失败后应进入锁定状态")
@@ -277,5 +288,28 @@ func TestConcurrentLoginLockAndAudit(t *testing.T) {
 	}
 	if after := auditCount(); after != before {
 		t.Fatalf("重复 429 不应永久追加审计: before=%d after=%d", before, after)
+	}
+}
+
+func TestConsoleLoginCapacityLeavesSourceStateUntouched(t *testing.T) {
+	a := hardenAPI(t)
+	h := a.Handler(http.NotFoundHandler())
+	a.loginInFlight.Store(maxConsoleLoginJobs)
+	for _, addr := range []string{"192.0.2.1:10000", "192.0.2.2:10000"} {
+		r := testJSONRequest(http.MethodPost, "/api/login", `{"password":"admin123"}`)
+		r.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("容量用尽时应拒绝新校验，状态 %d", rec.Code)
+		}
+	}
+	if len(a.fails) != 0 || a.loginInFlight.Load() != maxConsoleLoginJobs {
+		t.Fatal("容量拒绝不应消耗名额或新建来源记录")
+	}
+	a.loginInFlight.Store(0)
+	loginCookie(t, h, "admin123")
+	if a.loginInFlight.Load() != 0 {
+		t.Fatal("完成登录后应释放名额")
 	}
 }

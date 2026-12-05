@@ -2,15 +2,87 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"niubwaf/internal/store"
 )
+
+func TestInspectionBudgetReleasedWhileOriginResponseStreams(t *testing.T) {
+	continueResponse := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got, err := io.ReadAll(r.Body); err != nil || string(got) != "a=example" {
+			t.Errorf("origin received %q, %v", got, err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: ready\n\n")
+		http.NewResponseController(w).Flush()
+		<-continueResponse
+	}))
+	defer origin.Close()
+	p := newSecurityTestProxy(t, store.Site{Domain: "inspection.test", Upstream: origin.URL, Enabled: true}, nil)
+	front := httptest.NewServer(p)
+	defer front.Close()
+	defer close(continueResponse)
+	req, err := http.NewRequest(http.MethodPost, front.URL+"/resource", strings.NewReader("a=example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "inspection.test"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := front.Client().Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || p.inspectionBytes.Load() != 0 {
+		t.Fatalf("stream status %d, request storage still reserved: %d", resp.StatusCode, p.inspectionBytes.Load())
+	}
+}
+
+func TestOrdinaryInspectionBodyCapacity(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, err := io.ReadAll(r.Body); err != nil || string(body) != "a=example" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	p := newSecurityTestProxy(t, store.Site{Domain: "inspection.test", Upstream: origin.URL, Enabled: true}, nil)
+	request := func(method string, body io.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://inspection.test/resource", body)
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, r)
+		return rec
+	}
+	p.inspectionBytes.Store(inspectionBodyBudget)
+	if rec := request(http.MethodPost, iotest.ErrReader(errors.New("should not read"))); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("预留耗尽时应在读取前返回可重试的 503，状态 %d", rec.Code)
+	}
+	if p.inspectionBytes.Load() != inspectionBodyBudget {
+		t.Fatal("被拒绝的请求不应占用额度")
+	}
+	p.inspectionBytes.Store(0)
+	if rec := request(http.MethodPost, iotest.ErrReader(io.ErrUnexpectedEOF)); rec.Code != http.StatusBadRequest || p.inspectionBytes.Load() != 0 {
+		t.Fatalf("读取失败后应释放额度，状态 %d", rec.Code)
+	}
+	if rec := request(http.MethodPost, strings.NewReader("a=example")); rec.Code != http.StatusNoContent || p.inspectionBytes.Load() != 0 {
+		t.Fatalf("正常表单应完整回源且释放额度，状态 %d", rec.Code)
+	}
+}
 
 func TestReadRequestBodyPreservesBytesAndErrors(t *testing.T) {
 	content := bytes.Repeat([]byte("a"), 2435)
