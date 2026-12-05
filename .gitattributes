@@ -1,1 +1,3 @@
 install.sh text eol=lf
+docker-entrypoint.sh text eol=lf
+deploy/niubwaf-program-update text eol=lf

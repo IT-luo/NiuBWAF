@@ -390,6 +390,8 @@ sudo journalctl -u niubwaf -b --no-pager | grep -F '攻击和审计日志存储:
 
 ## 6. Docker 部署（备选）
 
+镜像以非 root 用户 `niubwaf`（UID/GID 均为 `10001`）运行。默认将宿主机的 80 和 443 映射到容器内的 8080 和 8443。容器需能进入和写入 `/app/data`，直接挂载宿主机目录时也需预先设置相应权限。IP 离线库可在控制台检查和安装更新。主程序按镜像版本升级，控制台程序更新需要 Linux systemd 安装。
+
 首次部署时，在项目目录的 `.env` 中按需设置 `NIUBWAF_LOG_STORAGE`。需要改宿主机端口时，设置 `NIUBWAF_HTTP_PORT`、`NIUBWAF_HTTPS_PORT` 或 `NIUBWAF_ADMIN_PORT`。下面的临时容器使用与正式服务相同的端口映射，预检成功后才启动服务。
 
 ```bash
@@ -776,6 +778,8 @@ go run ./cmd/release -version "$release_version" -out "release-$release_version"
 ### Linux systemd 程序更新
 
 正式签名的 Linux amd64 构建支持通过 systemd 安装程序更新。管理员登录控制台后可看到经过验签的新版提示，并在「运行维护 → 程序更新」确认安装。安装完成且新进程通过健康检查后，控制台会自动刷新。也可从命令行检查或安装；定时自动安装默认关闭。
+
+**自定义安装路径。** 过渡升级支持识别正在运行的 NiuB WAF systemd 工作进程，并复用其二进制路径、SQLite 数据库和监听端口。程序及其父目录须由 root 管理，服务使用 `niubwaf` 账号运行，管理端口须可通过 IPv4 环回地址访问。
 
 **发版端。** 用现有发行命令生成 Linux amd64 包，在受控的签名环境生成一次密钥，再为每个正式版本签发清单：
 
