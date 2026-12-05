@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NiuB WAF 管理控制台</title>
 <script src="theme.js?v=2"></script>
-<link rel="stylesheet" href="style.css?v=theme">
+<link rel="stylesheet" href="style.css?v=console-accessibility">
+<link rel="stylesheet" href="incident-operations.css?v=1">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 </head>
 <body>
@@ -54,6 +55,7 @@
 </div>
 
 <div id="app" class="hidden">
+  <a id="skip-to-main" class="skip-link" href="#main">跳转到主要内容</a>
   <aside class="sidebar">
     <div class="brand">
       <picture class="brand-logo">
@@ -63,7 +65,8 @@
       <span class="brand-sub">Management Console</span>
       <a class="brand-sub" href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>
     </div>
-    <nav aria-label="控制台导航">
+    <button id="console-nav-toggle" class="btn ghost console-nav-toggle" type="button" aria-controls="console-nav" aria-expanded="false">导航</button>
+    <nav id="console-nav" aria-label="控制台导航">
       <div class="nav-label">概览</div>
       <a href="#/dashboard" data-view="dashboard" aria-label="仪表盘" title="仪表盘"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>仪表盘</span></a>
       <a href="#/traffic" data-view="traffic" aria-label="流量分析" title="流量分析"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15v3M12 9v9M17 5v13"/></svg><span>流量分析</span></a>
@@ -79,7 +82,8 @@
       <div class="nav-label">系统</div>
       <a href="#/certificates" data-view="certificates" aria-label="证书管理" title="证书管理"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span>证书管理</span></a>
       <a href="#/settings" data-view="settings" aria-label="安全设置" title="安全设置"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg><span>安全设置</span></a>
-      <a href="#/operations" data-view="operations" aria-label="运行维护" title="运行维护"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 12h18M7 8h.01M7 16h.01M11 8h6M11 16h6"/></svg><span>运行维护</span></a>
+      <a href="#/alerts" data-view="alerts" aria-label="告警订阅" title="告警订阅"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 5-2 6-3 8h18c-1-2-3-3-3-8M10 20a2 2 0 0 0 4 0"/></svg><span>告警订阅</span></a>
+      <a href="#/operations" data-view="operations" aria-label="运行维护" title="运行维护"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 12h18M7 8h.01M7 16h.01M11 8h6M11 16h6"/></svg><span>运行维护<span id="program-update-notice" hidden></span></span></a>
       <a href="#/accounts" data-view="accounts" aria-label="账号管理" title="账号管理"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7" r="4"/><path d="M2 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2M16 3a4 4 0 0 1 0 8M22 21v-2a4 4 0 0 0-3-3.87"/></svg><span>账号管理</span></a>
       <a href="#/profile" data-view="profile" aria-label="我的账号" title="我的账号"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2"/></svg><span>我的账号</span></a>
       <a href="#/audit" data-view="audit" aria-label="审计日志" title="审计日志"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg><span>审计日志</span></a>
@@ -95,13 +99,17 @@
         <select data-theme-picker><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select>
       </label>
     </div>
-    <main id="main"></main>
+    <main id="main" tabindex="-1"></main>
   </div>
 </div>
 
 <div id="modal-root"></div>
 <div id="toast" role="status"></div>
-<script src="echarts.min.js"></script>
-<script src="app.js?v=theme"></script>
+<script src="echarts.min.js?v=6.1.0"></script>
+<script src="incident-operations.js?v=group-range"></script>
+<script src="ip-policy.js?v=1"></script>
+<script src="site-diagnostics.js?v=1"></script>
+<script src="alert-subscriptions.js?v=1"></script>
+<script src="app.js?v=group-range"></script>
 </body>
 </html>

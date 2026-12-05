@@ -19,12 +19,41 @@ func TestLocalizedCity(t *testing.T) {
 		{GeoCity{Country: "CN", City: "桂林市", Region: "Guangxi"}, "桂林市"},
 		{GeoCity{Country: "MO", City: "Unknown locality"}, "中国澳门"},
 		{GeoCity{Country: "TW", City: "Taipei"}, "台北市"},
-		{GeoCity{Country: "US", City: "Sheung Wan"}, "Sheung Wan"},
-		{GeoCity{Country: "DE", City: "Berlin"}, "Berlin"},
+		{GeoCity{Country: "US", City: "Sheung Wan"}, "美国"},
+		{GeoCity{Country: "US", City: "Los Angeles (Downtown Los Angeles)"}, "洛杉矶（市中心）"},
+		{GeoCity{Country: "US", City: "Berkeley (North Berkeley)"}, "伯克利（北伯克利）"},
+		{GeoCity{Country: "US", City: "San Jose (Tasman and Zanker)"}, "圣何塞"},
+		{GeoCity{Country: "US", City: "Mountain View"}, "山景城"},
+		{GeoCity{Country: "FR", City: "Roubaix"}, "鲁贝"},
+		{GeoCity{Country: "TH", City: "Khwaeng Thung Song Hong"}, "曼谷"},
+		{GeoCity{Country: "US", Region: "California", City: "Unknown locality"}, "加利福尼亚州"},
+		{GeoCity{Country: "se", City: " STOCKHOLM "}, "斯德哥尔摩"},
+		{GeoCity{Country: "NZ", City: "Auckland"}, "奥克兰"},
+		{GeoCity{Country: "DE", City: "柏林"}, "柏林"},
+		{GeoCity{Country: "GB", City: "London"}, "伦敦"},
+		{GeoCity{Country: "CA", City: "Unknown locality"}, "加拿大"},
+		{GeoCity{City: "Unknown locality"}, "Unknown locality"},
 		{GeoCity{}, ""},
 	} {
 		if got := tc.geo.LocalizedCity(); got != tc.want {
 			t.Errorf("LocalizedCity(%+v) = %q, want %q", tc.geo, got, tc.want)
+		}
+	}
+}
+
+func TestLocalizedRegionUsesCountryContext(t *testing.T) {
+	for _, tc := range []struct {
+		geo  GeoCity
+		want string
+	}{
+		{GeoCity{Country: "US", Region: "California"}, "加利福尼亚州"},
+		{GeoCity{Country: "SE", Region: "Stockholm County"}, "斯德哥尔摩省"},
+		{GeoCity{Country: "NZ", Region: "Auckland"}, "奥克兰大区"},
+		{GeoCity{Country: "CN", Region: "Guangdong Province"}, "广东省"},
+		{GeoCity{Country: "GB", Region: "California"}, "California"},
+	} {
+		if got := tc.geo.LocalizedRegion(); got != tc.want {
+			t.Errorf("LocalizedRegion(%+v) = %q, want %q", tc.geo, got, tc.want)
 		}
 	}
 }

@@ -184,7 +184,6 @@ func (a *API) replayRule(w http.ResponseWriter, r *http.Request) {
 			resp.Invalid++
 		}
 		if len(resp.Samples) < req.SampleLimit {
-			l.RedactQuery()
 			resp.Samples = append(resp.Samples, replaySample{Result: result, Log: describeAttackLog(*l)})
 		}
 		return nil

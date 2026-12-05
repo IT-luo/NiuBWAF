@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"niubwaf/internal/geodata"
 	"niubwaf/internal/store"
 )
 
@@ -45,9 +46,11 @@ type CheckError struct {
 
 // Snapshot is an immutable-by-convention copy of the current inspection state.
 type Snapshot struct {
-	LastRun  time.Time    `json:"last_run"`
-	Findings []Finding    `json:"findings"`
-	Errors   []CheckError `json:"errors"`
+	LastRun         time.Time       `json:"last_run"`
+	Findings        []Finding       `json:"findings"`
+	Errors          []CheckError    `json:"errors"`
+	GeoUpdate       *geodata.Status `json:"geo_update,omitempty"`
+	ActiveGeoBundle string          `json:"active_geo_bundle,omitempty"`
 }
 
 // TargetStatus and UpstreamStatus deliberately mirror the small part of the
@@ -124,6 +127,8 @@ type Config struct {
 	AdminCertFile   string
 	UpstreamSource  UpstreamSource
 	GeoSource       GeoSource
+	GeoUpdateStatus func() geodata.Status
+	ActiveGeoBundle func() string
 	Notifier        Notifier
 	DiskUsage       DiskUsageFunc
 	Now             func() time.Time
@@ -146,6 +151,8 @@ type Monitor struct {
 	adminCertFile   string
 	upstreamSource  UpstreamSource
 	geoSource       GeoSource
+	geoUpdateStatus func() geodata.Status
+	activeGeoBundle func() string
 	notifier        Notifier
 	diskUsage       DiskUsageFunc
 	now             func() time.Time
@@ -188,6 +195,7 @@ func New(cfg Config) (*Monitor, error) {
 		store: cfg.Store, dataDir: cfg.DataDir,
 		defaultCertFile: cfg.DefaultCertFile, adminCertFile: cfg.AdminCertFile,
 		upstreamSource: cfg.UpstreamSource, geoSource: cfg.GeoSource,
+		geoUpdateStatus: cfg.GeoUpdateStatus, activeGeoBundle: cfg.ActiveGeoBundle,
 		notifier: cfg.Notifier, diskUsage: cfg.DiskUsage, now: cfg.Now,
 		done: make(chan struct{}), alerts: map[string]*alertState{}, pending: map[string]*pendingState{},
 		errors: []CheckError{},
@@ -247,16 +255,22 @@ func (m *Monitor) Wait() {
 
 // Run performs one complete inspection. Concurrent callers are serialized.
 // Source and notification failures are exposed through Snapshot.Errors.
-func (m *Monitor) Run(ctx context.Context) {
+func (m *Monitor) Run(ctx context.Context) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	m.runMu.Lock()
 	defer m.runMu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 
 	now := m.now()
 	settings := m.readSettings()
 	collected := m.collect(ctx, now, settings)
+	if ctx.Err() != nil {
+		return false
+	}
 	notifications, dirty := m.reconcile(now, settings, collected)
 
 	if settings.alertEnabled && m.notifier != nil && ctx.Err() == nil {
@@ -301,6 +315,7 @@ func (m *Monitor) Run(ctx context.Context) {
 	m.lastRun = now
 	m.errors = append([]CheckError(nil), collected.errors...)
 	m.mu.Unlock()
+	return true
 }
 
 // Snapshot returns a deep copy; callers may mutate any returned slice safely.
@@ -310,6 +325,13 @@ func (m *Monitor) Snapshot() Snapshot {
 	out := Snapshot{
 		LastRun: m.lastRun, Findings: make([]Finding, 0, len(m.alerts)),
 		Errors: append(make([]CheckError, 0, len(m.errors)), m.errors...),
+	}
+	if m.activeGeoBundle != nil {
+		out.ActiveGeoBundle = m.activeGeoBundle()
+	}
+	if m.geoUpdateStatus != nil {
+		status := m.geoUpdateStatus()
+		out.GeoUpdate = &status
 	}
 	for _, state := range m.alerts {
 		out.Findings = append(out.Findings, state.Finding)

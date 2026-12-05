@@ -10,6 +10,7 @@ test('wallboard starts data feeds before map assets and renders stats without an
   const nodes = new Map();
   const requested = [];
   const streams = [];
+  const stats = {today_reqs: 69, today_blocks: 4, sites_enabled: 1, total_blocks: 4};
   const node = key => {
     if (!nodes.has(key)) nodes.set(key, {textContent: '', addEventListener() {}, getContext() { return {}; }, querySelectorAll() { return []; }});
     return nodes.get(key);
@@ -18,14 +19,20 @@ test('wallboard starts data feeds before map assets and renders stats without an
     document: {querySelector: node, createElement: () => ({}), head: {append() {}}},
     window: {addEventListener() {}}, matchMedia: () => ({}),
     setInterval() {}, requestAnimationFrame() {}, console, AbortSignal, performance,
-    EventSource: class { constructor(url) { requested.push(url); streams.push(this); } },
+    EventSource: class {
+      static CLOSED = 2;
+      readyState = 0;
+      constructor(url) { requested.push(url); streams.push(this); }
+      close() { this.readyState = 2; }
+    },
     fetch(url) {
       requested.push(url);
       const data = {
-        '/api/stats': {today_reqs: 69, today_blocks: 4, sites_enabled: 1, total_blocks: 4},
-        '/api/stats/sites': [{domain: 'api.example.com', enabled: true, today_reqs: 69, today_blocks: 4, previous_minute_qps: 1.25}],
-        '/api/logs?screen=1': {list: [history]},
-        '/api/qps': {qps: 0, peak: 1},
+        '/api/screen/stats': stats,
+        '/api/screen/sites': [{domain: 'api.example.com', enabled: true, today_reqs: 69, today_blocks: 4, previous_minute_qps: 1.25}],
+        '/api/screen/history': {list: [history]},
+        '/api/screen/qps': {qps: 0, peak: 1},
+        '/api/screen/session': {expires_at:null, can_start:true},
       };
       return url in data ? Promise.resolve({ok: true, json: async () => data[url]}) : new Promise(() => {});
     }
@@ -35,12 +42,27 @@ test('wallboard starts data feeds before map assets and renders stats without an
   await new Promise(setImmediate);
   assert.equal(node('#s-sites').textContent, 1);
   assert.equal(node('#s-reqs').textContent, '69');
+  assert.equal(node('#map-target-key').hidden, true);
+  assert.equal(node('#map-path-key').hidden, true);
+  assert.match(node('#map-target-status').textContent, /暂未定位/);
+  stats.screen_target = [-118.24, 34.05];
+  stats.screen_egress_city = '洛杉矶';
+  vm.runInContext('refresh()', context);
+  await new Promise(setImmediate);
+  assert.equal(node('#map-target-key').hidden, false);
+  assert.equal(node('#map-path-key').hidden, false);
+  assert.equal(node('#map-target-status').textContent, '公网出口归属地（估算）：洛杉矶');
+  stats.screen_target = [0, 0];
+  vm.runInContext('refresh()', context);
+  await new Promise(setImmediate);
+  assert.equal(node('#map-target-key').hidden, true);
+  assert.equal(node('#map-path-key').hidden, true);
   assert.equal(node('#site-stats-table').hidden, false);
   assert.match(node('#site-stats-rows').innerHTML, /api\.example\.com/);
   assert.match(node('#site-stats-rows').innerHTML, />1\.25</);
   assert.ok(node('#clock').textContent);
-  assert.ok(requested.includes('/api/events'));
-  assert.ok(requested.includes('/api/logs?screen=1'));
+  assert.ok(requested.includes('/api/screen/events'));
+  assert.ok(requested.includes('/api/screen/history'));
   assert.equal(vm.runInContext('timeline.recent.length', context), 1);
   vm.runInContext('renderFeed()', context);
   assert.match(node('#feed').innerHTML, /等待实时攻击事件/);
@@ -109,6 +131,21 @@ test('live traffic takes priority and remains one row when history catches up', 
   assert.equal(screen.take(10400, 4).length, 0);
 });
 
+test('history backfills Chinese place names to live rows and queued flights without losing coordinates', () => {
+  const screen = timeline();
+  const original = {...live, city:'Moscow', country:'RU', country_name:undefined, lat:55.75, lon:37.61};
+  const persisted = {...original, city:'莫斯科', country_name:'俄罗斯', lat:undefined, lon:undefined};
+  assert.equal(screen.addLive(original, 1000), true);
+  assert.equal(screen.mergeHistory([persisted]), true);
+  assert.equal(screen.liveRecent[0].city, '莫斯科');
+  assert.equal(screen.recent[0].city, '莫斯科');
+  assert.equal(screen.recent[0].lat, 55.75);
+  assert.equal(screen.take(1001, 4)[0].event.city, '莫斯科');
+  assert.equal(screen.mergeHistory([original]), false);
+  assert.equal(screen.liveRecent[0].city, '莫斯科');
+  assert.equal(screen.recent[0].city, '莫斯科');
+});
+
 test('unlocated attacks stay in the feed and observations stay out', () => {
   const screen = timeline();
   assert.equal(screen.addLive({ ...live, lat: 0, lon: 0 }, 200), true);
@@ -146,7 +183,7 @@ test('wallboard staggers four trajectories and keeps them visible together', () 
   const context = vm.createContext({
     $: key => key === '#map-flight-template' ? template : {append() {}, getBoundingClientRect: () => ({})},
     boxW:800, boxH:420, matchMedia:() => ({}), requestAnimationFrame() {},
-    screenTarget:null, fallbackTarget:[0,0], project:(lon,lat) => [300 + lon, 180 + lat],
+    screenTarget:null, project:(lon,lat) => [300 + lon, 180 + lat],
     mapCtx:{clearRect() { rendered.length = paths.length = colors.length = 0; },
       createLinearGradient:() => ({addColorStop(at, color) { if (at === 1) colors.push(color); }}),
       beginPath() {}, moveTo() {}, save() {}, restore() {}, stroke() {}, arc() {},
@@ -172,6 +209,9 @@ test('wallboard staggers four trajectories and keeps them visible together', () 
     assert.deepEqual(rendered, wanted);
   }
   vm.runInContext('frame(3000)', context);
+  assert.equal(paths.length, 0, 'no trajectories without a resolved target');
+  assert.equal(rendered.length, 4, 'source events remain visible');
+  vm.runInContext('screenTarget = [-118.24, 34.05]; mapDirty = true; frame(3001);', context);
   assert.equal(new Set(paths.map(path => path.join(','))).size, 4);
   assert.equal(new Set(colors).size, 4);
   assert.equal(vm.runInContext('flights[0].card.children.map(node => node.textContent).join(" ")', context), '香港上环 45.138.12.88');
@@ -293,12 +333,17 @@ test('history reports expired login and reconnects the wallboard after login', a
     evCount: 0,
   });
   const start = page.indexOf('let historyLoading = false;');
-  vm.runInContext(page.slice(start, page.indexOf('function loadVisualScript(', start)), context);
+  vm.runInContext(page.slice(start, page.indexOf('const displayDialog', start)), context);
   streams[0].readyState = EventSource.CLOSED;
   streams[0].onerror();
   await new Promise(setImmediate);
   assert.equal(connection.hidden, false);
   assert.match(connection.textContent, /重新登录/);
+
+  status = 503;
+  await polls[0]();
+  assert.match(connection.textContent, /重新登录/);
+  assert.equal(mapStatus.textContent, '');
 
   status = 200;
   await polls[0]();
@@ -313,4 +358,34 @@ test('history reports expired login and reconnects the wallboard after login', a
   await polls[0]();
   assert.equal(connection.hidden, true);
   assert.match(mapStatus.textContent, /地图回放日志暂不可用/);
+});
+
+test('clearing an expired display removes the deployment marker and egress label', () => {
+  const page = readFileSync(path.join(__dirname, '../internal/web/screen.html'), 'utf8');
+  const elements = new Map([
+    ['#map-target-key', { hidden: false }],
+    ['#map-path-key', { hidden: false }],
+    ['#map-target-legend', { textContent: '公网出口归属地（估算）' }],
+    ['#map-target-status', { textContent: '公网出口归属地（估算）：洛杉矶' }],
+  ]);
+  const context = vm.createContext({
+    $: id => elements.get(id) || {},
+    screenTarget: [-118.2437, 34.0522],
+    ScreenAttackTimeline: class {},
+    es: { close() {} },
+    flights: [],
+    updateMapPoints() {},
+    renderFeed() {},
+    renderIPs() {},
+    renderCountries() {},
+    renderSiteStats() {},
+  });
+  const start = page.indexOf('function clearWallboardData()');
+  vm.runInContext(page.slice(start, page.indexOf('let historyLoading', start)), context);
+  vm.runInContext('clearWallboardData()', context);
+  assert.equal(context.screenTarget, null);
+  assert.equal(elements.get('#map-target-key').hidden, true);
+  assert.equal(elements.get('#map-path-key').hidden, true);
+  assert.equal(elements.get('#map-target-legend').textContent, '');
+  assert.equal(elements.get('#map-target-status').textContent, '');
 });

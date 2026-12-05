@@ -19,7 +19,7 @@ import (
 
 const CRSVersion = crs.Version
 
-var ruleFiles = mergefs.Merge(corazaConfig.FS, crs.FS)
+var ruleFiles = embeddedRuleFS{mergefs.Merge(corazaConfig.FS, crs.FS)}
 
 type Result struct {
 	Blocked  bool
@@ -182,6 +182,7 @@ func (e *Engine) buildWAF(mode string, excl []Exclusion, extraCT []string, bodyL
 	// 响应体扫描在代理层限长，给 Coraza 的阈值多留一字节，避免正好达到上限时被标为截断。
 	directives := fmt.Sprintf(`
 Include @coraza.conf-recommended
+SecRxPreFilter Off
 SecRuleRemoveById 200004 200005
 SecRuleEngine On
 SecRequestBodyAccess On
@@ -202,8 +203,7 @@ SecAction "id:900000,phase:1,nolog,pass,t:none,setvar:tx.blocking_paranoia_level
 SecAction "id:900001,phase:1,nolog,pass,t:none,setvar:tx.inbound_anomaly_score_threshold=5,setvar:tx.outbound_anomaly_score_threshold=4"
 SecAction "id:900003,phase:1,nolog,pass,t:none,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"
 %s%sSecRule ARGS|ARGS_NAMES|REQUEST_URI|REQUEST_BODY "(?:;|\||\x60|&&|\$\()\s*(?:cat|wget|curl|bash|sh|nc|netcat|python|perl|ruby|php|chmod|chown|rm|dd|mkfifo|telnet)(?:[\s/\\;|&]|$)" "id:100001,phase:2,block,t:none,t:urlDecodeUni,t:lowercase,setvar:tx.anomaly_score=+5,setvar:tx.inbound_anomaly_score_pl1=+5,setvar:tx.inbound_anomaly_score_pl2=+5,msg:'NiuB WAF: Unix 命令注入尝试',logdata:'Matched Data: %%{MATCHED_VAR} found within %%{MATCHED_VAR_NAME}',severity:'CRITICAL'"
-Include @owasp_crs_lts/*.conf
-`, bodyLimit, maxScanLimit+1, pl, pl, contentTypeDirectives(extraCT), exclusionDirectives(append(defaultExclusions(extraCT), excl...)))
+%s`, bodyLimit, maxScanLimit+1, pl, pl, contentTypeDirectives(extraCT), exclusionDirectives(append(defaultExclusions(extraCT), excl...)), crsIncludeDirectives)
 	return coraza.NewWAF(coraza.NewWAFConfig().
 		WithRootFS(ruleFiles).
 		WithErrorCallback(func(mr types.MatchedRule) {

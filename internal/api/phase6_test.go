@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -268,6 +269,28 @@ func TestExportCSVStreamsRows(t *testing.T) {
 	a.exportCSV(rec3, httptest.NewRequest("GET", "/api/logs/export?domain=a.local", nil))
 	if n := len(strings.Split(strings.TrimSpace(rec3.Body.String()), "\n")); n != 31 {
 		t.Fatalf("按域名过滤应导出 30 条, got %d 行", n-1)
+	}
+}
+
+func TestExportCSVLimitsConcurrentDownloads(t *testing.T) {
+	a := fullTestAPI(t)
+	a.logExports.Store(2)
+	defer a.logExports.Store(0)
+	busy := httptest.NewRecorder()
+	a.exportCSV(busy, httptest.NewRequest("GET", "/api/logs/export", nil))
+	if busy.Code != http.StatusTooManyRequests || a.logExports.Load() != 2 {
+		t.Fatalf("并行导出已达上限时应拒绝新导出，status=%d", busy.Code)
+	}
+}
+
+func TestExportCSVQueryFailureDoesNotReturnAttachment(t *testing.T) {
+	a := fullTestAPI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := httptest.NewRecorder()
+	a.exportCSV(rec, httptest.NewRequest(http.MethodGet, "/api/logs/export", nil).WithContext(ctx))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Content-Disposition") != "" || a.logExports.Load() != 0 {
+		t.Fatalf("failed export returned an attachment or leaked a slot: HTTP %d, headers %v", rec.Code, rec.Header())
 	}
 }
 

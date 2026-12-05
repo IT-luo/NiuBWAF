@@ -1,12 +1,51 @@
 package proxy
 
 import (
+	"crypto/sha1"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestReloadXDBChangesLookupsOnlyAfterSelection(t *testing.T) {
+	dir := t.TempDir()
+	data := buildTestXDB(t, true)
+	path := filepath.Join(dir, "new.xdb")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := NewGeoIP(dir)
+	commitErr := errors.New("cannot persist selection")
+	if err := g.ReloadXDB(path, func() error { return commitErr }); !errors.Is(err, commitErr) || g.XDBAvailable() {
+		t.Fatalf("failed activation changed lookup state: %v", err)
+	}
+	if err := g.ReloadXDB(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.CityInfo("112.96.1.1").City; got != "深圳市" {
+		t.Fatalf("loaded city = %q", got)
+	}
+	blob := fmt.Sprintf("blob %d\x00", len(data))
+	wantDigest := fmt.Sprintf("%x", sha1.Sum(append([]byte(blob), data...)))
+	if err := os.WriteFile(path, buildTestXDB(t, false), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath, gotDigest := g.XDBIdentity(); gotPath != path || gotDigest != wantDigest {
+		t.Fatalf("loaded XDB identity = %q, %q, want %q, %q", gotPath, gotDigest, path, wantDigest)
+	}
+	broken := filepath.Join(dir, "broken.xdb")
+	binary.LittleEndian.PutUint32(data[8:12], ^uint32(0))
+	if err := os.WriteFile(broken, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ReloadXDB(broken, nil); err == nil || g.XDBPath() != path {
+		t.Fatalf("invalid input replaced the XDB: %v", err)
+	}
+}
 
 func ip2u32(s string) uint32 { return binary.BigEndian.Uint32(net.ParseIP(s).To4()) }
 
@@ -109,12 +148,16 @@ func TestCityInfoFromXDB(t *testing.T) {
 // 本地 data/ 放有官方 xdb 时做真实数据自检（data/ 不入库，CI 自动跳过）
 func TestCityInfoRealXDB(t *testing.T) {
 	dir := filepath.Join("..", "..", "data")
-	if _, err := os.Stat(filepath.Join(dir, "ip2region_v4.xdb")); err != nil {
+	path := os.Getenv("NIUBWAF_TEST_XDB")
+	if path == "" {
+		path = filepath.Join(dir, "ip2region_v4.xdb")
+	}
+	if _, err := os.Stat(path); err != nil {
 		t.Skip("无真实 ip2region_v4.xdb，跳过")
 	}
 	g := NewGeoIP(dir)
-	if !g.XDBAvailable() {
-		t.Fatal("真实 xdb 应加载成功")
+	if err := g.ReloadXDB(path, nil); err != nil {
+		t.Fatalf("真实 xdb 应热加载成功: %v", err)
 	}
 	ci := g.CityInfo("112.97.81.30")
 	if ci.Country != "CN" || ci.Region != "广东省" || ci.City != "深圳市" || ci.ISP == "" {

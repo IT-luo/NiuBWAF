@@ -70,6 +70,9 @@ th{background:#eef3fb}
 	}
 	b.WriteString(`</table>`)
 	kvTable("五、受攻击站点 Top10", topDomains)
+	for i := range topCountries {
+		topCountries[i].Key = proxy.CountryDisplayName(topCountries[i].Key)
+	}
 	kvTable("六、攻击来源国家/地区 Top10", topCountries)
 
 	fmt.Fprintf(&b, `<h2>七、最近攻击事件（共 %d 条，展示最近 50 条）</h2>`, total)

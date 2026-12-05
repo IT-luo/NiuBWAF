@@ -1,10 +1,12 @@
 package api
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +29,28 @@ func TestWallboardLocalizesStoredHongKongCity(t *testing.T) {
 	got = locateAttackLog(entry, proxy.GeoCity{Country: "HK", City: "中国香港"})
 	if got.City != "香港上环" {
 		t.Fatalf("coarse lookup hid the historical place: %+v", got)
+	}
+}
+
+func TestWallboardLocalizesStoredOverseasCity(t *testing.T) {
+	entry := store.AttackLog{Country: "US", City: "Los Angeles (Downtown Los Angeles)"}
+	geo := proxy.GeoCity{Country: "US", Latitude: 34.05, Longitude: -118.24}
+	got := locateAttackLog(entry, geo)
+	if got.City != "洛杉矶（市中心）" || got.Country != "US" || got.Lat == nil || got.Lon == nil || *got.Lat != geo.Latitude || *got.Lon != geo.Longitude {
+		t.Fatalf("unexpected display location: %+v", got)
+	}
+}
+
+func TestHistoricalAttackLocationKeepsRecordedCountry(t *testing.T) {
+	entry := store.AttackLog{Country: "DE"}
+	current := proxy.GeoCity{Country: "US", City: "山景城"}
+	got := historicalAttackLocation(entry, current)
+	if got.Country != "DE" || got.City != "" {
+		t.Fatalf("history mixed two countries: %+v", got)
+	}
+	entry.Country = "us"
+	if got := historicalAttackLocation(entry, current); got.City != "山景城" {
+		t.Fatalf("history did not fill a matching city: %+v", got)
 	}
 }
 
@@ -71,6 +95,12 @@ func TestAttackLogResponsesLocalizeStoredCityWithoutRewritingHistory(t *testing.
 				t.Fatalf("the standard log response should omit coordinates: %+v", entry)
 			}
 		})
+	}
+	export := httptest.NewRecorder()
+	a.exportCSV(export, httptest.NewRequest("GET", "/api/logs/export", nil))
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(export.Body.String(), "\uFEFF"))).ReadAll()
+	if err != nil || len(rows) != 2 || len(rows[1]) != 15 || rows[1][3] != "中国香港" || rows[1][4] != "香港上环" || rows[1][14] != "HK" {
+		t.Fatalf("unexpected CSV location: %v, %v", rows, err)
 	}
 	stored, _, err := logs.QueryLogs(ip, "", "", 1, 0)
 	if err != nil || len(stored) != 1 || stored[0].City != "Sheung Wan" {

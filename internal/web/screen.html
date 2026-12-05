@@ -76,9 +76,15 @@
 .map-flight strong{padding:1px 4px;border-radius:4px;background:var(--blue-soft);color:var(--sky)}
 .map-flight-ip{font-family:var(--mono)}
 .map-note{margin-top:-6px;color:var(--faint);font-size:11px}
-.china-map-dialog{width:min(820px,calc(100% - 24px));max-height:calc(100% - 24px);margin:auto;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:var(--shadow-raised)}
-.china-map-dialog::backdrop{background:var(--overlay)}
-.china-map-dialog h2{margin:0;font-size:17px}
+.china-map-dialog,.display-dialog{width:min(820px,calc(100% - 24px));max-height:calc(100% - 24px);margin:auto;padding:16px;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:var(--shadow-raised)}
+.china-map-dialog::backdrop,.display-dialog::backdrop{background:var(--overlay)}
+.china-map-dialog h2,.display-dialog h2{margin:0;font-size:17px}
+.display-dialog{width:min(420px,calc(100% - 24px))}
+.display-dialog p{margin:0 0 14px;color:var(--dim)}
+.display-options:not([hidden]){display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.display-dialog .display-message{margin-top:12px}
+#end-display[hidden]{display:none}
+#display-expires{font-size:12px;color:var(--dim)}
 .china-map-dialog figure{margin:0}
 .china-map-dialog img{display:block;width:100%;height:auto;max-height:calc(100dvh - 168px);object-fit:contain;background:#fff}
 .china-map-dialog figcaption{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin-top:12px;color:var(--dim);font-size:12px}
@@ -113,6 +119,8 @@
     <label class="theme-control">主题
       <select data-theme-picker><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select>
     </label>
+    <span id="display-expires" role="status" hidden></span>
+    <button id="open-display" class="btn ghost sm" type="button" aria-haspopup="dialog" aria-controls="display-dialog">只读展示</button>
     <a class="btn ghost sm" href="./">返回控制台</a>
   </div>
 </header>
@@ -148,7 +156,7 @@
             <span class="map-flight-ip"></span>
           </div>
         </template>
-        <div class="map-legend"><span><i class="source"></i>攻击来源</span><span><i class="target"></i><span id="map-target-legend">WAF 示意落点</span></span><span><i class="path"></i>攻击轨迹</span></div>
+        <div class="map-legend"><span><i class="source"></i>攻击来源</span><span id="map-target-key" hidden><i class="target"></i><span id="map-target-legend">WAF 部署城市</span></span><span id="map-path-key" hidden><i class="path"></i>攻击轨迹</span></div>
         <div class="map-source">Natural Earth · 110m</div>
       </div>
       <p class="map-note">来源按 IP 归属地估算。 <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>。<span id="map-unlocated"></span> <span id="map-target-status"></span> <span id="map-assets-status" role="status">正在加载地图…</span> <span id="map-history-status" role="status"></span></p>
@@ -167,6 +175,20 @@
   </section>
 </div>
 <footer class="wall-footer">NiuB WAF · Coraza 智能语义分析引擎 + OWASP CRS 规则集 · 数据每 10 秒刷新</footer>
+<dialog id="display-dialog" class="display-dialog" aria-labelledby="display-title">
+  <div class="wall-map-heading">
+    <h2 id="display-title">只读展示</h2>
+    <form method="dialog"><button class="btn ghost sm" autofocus>关闭</button></form>
+  </div>
+  <p>开启后，大屏会持续更新。管理控制台仍在 10 分钟无操作后退出。</p>
+  <div id="display-options" class="display-options">
+    <label for="display-duration">展示时长</label>
+    <select id="display-duration"><option value="8">8 小时</option><option value="24">24 小时</option></select>
+    <button id="start-display" class="btn ghost sm" type="button" disabled>开启展示</button>
+  </div>
+  <button id="end-display" class="btn ghost sm" type="button" hidden>结束展示</button>
+  <p id="display-message" class="display-message" role="status" hidden></p>
+</dialog>
 <dialog id="china-map-dialog" class="china-map-dialog" aria-labelledby="china-map-title">
   <div class="wall-map-heading">
     <h2 id="china-map-title">中国全图</h2>
@@ -181,7 +203,7 @@
     </figcaption>
   </figure>
 </dialog>
-<script src="screen-events.js?v=live-feed"></script>
+<script src="screen-events.js?v=history-labels"></script>
 <script>
 const $ = s => document.querySelector(s);
 $('#open-china-map').addEventListener('click', () => $('#china-map-dialog').showModal());
@@ -210,7 +232,6 @@ let latestIPs, latestCountries;
 /* ---- 离线矢量世界地图 + 实时攻击轨迹（Natural Earth 110m，公共领域数据） ---- */
 const mapCv=$('#c-map'),mapCtx=mapCv.getContext('2d');
 let screenTarget = null;
-const fallbackTarget = [104, 34];
 let boxW=0,boxH=0;
 function initMap(){
   if (!mapCtx) throw new Error('Canvas 2D unavailable');
@@ -303,7 +324,7 @@ function scheduleFlight(cue, now) {
   const { event } = cue;
   const card = $('#map-flight-template').content.firstElementChild.cloneNode(true);
   const [place, ip] = card.children;
-  place.textContent = event.city || event.country || '攻击来源';
+  place.textContent = screenEventPlace(event) || '攻击来源';
   ip.textContent = event.ip;
   $('#map-box').append(card);
   const usedLanes = new Set(flights.map(flight => flight.lane));
@@ -404,7 +425,7 @@ function drawMap(now) {
     const projected = project(point.lon, point.lat);
     if (projected?.every(Number.isFinite)) dot(...projected, 2.7, mapPalette.sourceDim);
   }
-  const home = project(...(screenTarget ?? fallbackTarget));
+  const home = screenTarget && project(...screenTarget);
   if (home?.every(Number.isFinite)) {
     dot(...home, 9, mapPalette.halo);
     dot(...home, 5, mapPalette.target);
@@ -467,27 +488,30 @@ function refresh() {
       console.warn('大屏数据加载失败', path, error);
       failed?.();
     });
-  update('/api/stats', st => {
-    screenTarget = st.screen_target ?? null;
+  update('/api/screen/stats', st => {
+    const point = st.screen_target;
+    screenTarget = Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)
+      && Math.abs(point[0]) <= 180 && Math.abs(point[1]) <= 90 && (point[0] !== 0 || point[1] !== 0) ? point : null;
     const egressCity = screenTarget && st.screen_egress_city;
-    $('#map-target-legend').textContent = egressCity ? '公网出口归属地（估算）' : screenTarget ? 'WAF 部署城市' : 'WAF 示意落点';
+    $('#map-target-key').hidden = $('#map-path-key').hidden = !screenTarget;
+    $('#map-target-legend').textContent = egressCity ? '公网出口归属地（估算）' : 'WAF 部署城市';
     $('#map-target-status').textContent = egressCity ? '公网出口归属地（估算）：' + egressCity
-      : screenTarget ? '' : '部署城市未知，攻击轨迹终点为示意位置。';
+      : screenTarget ? '' : '暂未定位 WAF，仅显示攻击来源。';
     mapDirty = true;
     $('#s-reqs').textContent = st.today_reqs.toLocaleString();
     $('#s-blocks').textContent = st.today_blocks.toLocaleString();
     $('#s-sites').textContent = st.sites_enabled;
     $('#s-total').textContent = st.total_blocks.toLocaleString();
   });
-  update('/api/analytics?hours=24', an => {
+  update('/api/screen/analytics', an => {
     $('#m-blocked').textContent = ((an.totals && an.totals.blocked) || 0).toLocaleString();
     $('#m-srcs').textContent = an.arc_srcs || (an.arcs || []).length;
     aggregateSources = an.arcs || [];
     updateMapPoints();
   });
-  update('/api/top/ips', ips => { latestIPs = ips; renderIPs(); });
-  update('/api/top/countries', geo => { latestCountries = geo; renderCountries(); });
-  update('/api/stats/sites', renderSiteStats, () => {
+  update('/api/screen/ips', ips => { latestIPs = ips; renderIPs(); });
+  update('/api/screen/countries', geo => { latestCountries = geo; renderCountries(); });
+  update('/api/screen/sites', renderSiteStats, () => {
     const message = $('#site-stats-message');
     message.textContent = '站点统计更新失败，正在重试。';
     message.hidden = false;
@@ -528,7 +552,7 @@ function renderCountries() {
     title:emptyTitle(geo,color),
     tooltip:{trigger:'item',...tip(color)},
     color:['#3b71df','#5364da','#805cca','#bc771e','#d14c6b','#168a70','#16899e','#bb5a9b'],
-    series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.key,value:k.count})),
+    series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.name || k.key,value:k.count})),
       label:{color:color('--faint'),fontSize:11},itemStyle:{borderColor:color('--panel'),borderWidth:2,borderRadius:5}}]
   });
 }
@@ -541,7 +565,7 @@ window.addEventListener('niub-theme-change', () => {
 });
 refresh();
 setInterval(refresh, 10000);
-j('/api/qps').then(d => { if (historyStatus === 401 || historyStatus === 403) return; $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
+j('/api/screen/qps').then(d => { if (historyStatus === 401 || historyStatus === 403) return; $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
 
 const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',auto_shield:'<span class="tag orange">自动加盾</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
 
@@ -549,7 +573,7 @@ function renderFeed() {
   const feed = $('#feed');
   const openEvents = new Set([...feed.querySelectorAll('details[open]')].map(detail => detail.closest('.ev').dataset.event));
   feed.innerHTML = timeline.liveRecent.map(event => {
-    const place = event.city || event.country;
+    const place = screenEventPlace(event);
     const location = place ? ' · ' + esc(place) : '';
     const unknown = event.located ? '' : '<span class="unlocated"> · 未定位</span>';
     const summary = event.description || event.msg || '—';
@@ -576,6 +600,10 @@ function clearWallboardData() {
   streamInterrupted = true;
   timeline = new ScreenAttackTimeline();
   aggregateSources = [];
+  screenTarget = null;
+  $('#map-target-key').hidden = $('#map-path-key').hidden = true;
+  $('#map-target-legend').textContent = '';
+  $('#map-target-status').textContent = '';
   updateMapPoints();
   for (const flight of flights) flight.card.remove();
   flights = [];
@@ -612,12 +640,20 @@ function showFeedStatus() {
   feedConnection.hidden = !message;
 }
 
-async function refreshHistory() {
-  if (historyLoading) return;
-  historyLoading = true;
+async function refreshHistory(restart = false) {
+  if (historyLoading && !restart) return;
+  const request = {};
+  historyLoading = request;
   try {
-    const result = await j('/api/logs?screen=1', { cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(8000) });
-    timeline.mergeHistory(result.list);
+    const result = await j('/api/screen/history', { cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(8000) });
+    if (historyLoading !== request) return;
+    if (timeline.mergeHistory(result.list)) {
+      feedDirty = true;
+      for (const flight of flights) {
+        const place = screenEventPlace(flight.event);
+        if (place) flight.card.children[0].textContent = place;
+      }
+    }
     updateMapPoints();
     if (historyStatus === 401 || historyStatus === 403) $('#m-events').textContent = evCount;
     $('#map-history-status').textContent = '';
@@ -625,15 +661,19 @@ async function refreshHistory() {
     // EventSource does not retry a connection closed by an HTTP error.
     if (es.readyState === EventSource.CLOSED) connectFeed();
   } catch (e) {
+    if (historyLoading !== request) return;
     const status = e.status || 503;
-    if ((status === 401 || status === 403) && historyStatus !== 401 && historyStatus !== 403) clearWallboardData();
-    historyStatus = status;
     const unavailable = status !== 401 && status !== 403;
+    if (!unavailable && historyStatus !== 401 && historyStatus !== 403) clearWallboardData();
+    if (unavailable && (historyStatus === 401 || historyStatus === 403)) return;
+    historyStatus = status;
     $('#map-history-status').textContent = unavailable ? '地图回放日志暂不可用，正在重试。' : '';
     if (unavailable) console.warn('地图回放日志加载失败', e);
   } finally {
-    historyLoading = false;
-    showFeedStatus();
+    if (historyLoading === request) {
+      historyLoading = false;
+      showFeedStatus();
+    }
   }
 }
 
@@ -652,22 +692,115 @@ function handleFeedEvent(ev) {
 }
 
 function connectFeed() {
-  es = new EventSource('/api/events');
-  es.onopen = () => {
+  const stream = es = new EventSource('/api/screen/events');
+  stream.onopen = () => {
+    if (stream !== es) return;
     streamInterrupted = false;
     showFeedStatus();
     refreshHistory();
   };
-  es.onerror = () => {
+  stream.onerror = () => {
+    if (stream !== es) return;
     streamInterrupted = true;
     showFeedStatus();
   };
-  es.onmessage = handleFeedEvent;
+  stream.onmessage = event => { if (stream === es) handleFeedEvent(event); };
 }
 
 connectFeed();
 refreshHistory();
-setInterval(refreshHistory, 10000);
+setInterval(() => refreshHistory(), 10000);
+
+const displayDialog = $('#display-dialog');
+const displayOptions = $('#display-options');
+const displayMessage = $('#display-message');
+const displayExpiry = $('#display-expires');
+const startDisplay = $('#start-display');
+const endDisplay = $('#end-display');
+const displaySessionPath = '/api/screen/session';
+let displayState;
+let displayBusy = false;
+let displayRequest = 0;
+
+function showDisplayState(message = '') {
+  const active = Boolean(displayState?.expires_at);
+  const deadline = active ? new Date(displayState.expires_at).toLocaleString('zh-CN', {hour12: false}) : '';
+  displayExpiry.hidden = !active;
+  displayExpiry.textContent = active ? '只读展示至 ' + deadline : '';
+  displayOptions.hidden = active;
+  startDisplay.disabled = displayBusy || !displayState?.can_start;
+  endDisplay.hidden = !active && !displayState?.recover;
+  endDisplay.disabled = displayBusy;
+  displayMessage.textContent = message || (active ? displayExpiry.textContent : displayState?.recover ? '当前登录已有展示会话，请先结束展示后重新开启。' :
+    displayState?.can_start ? '' : '请先在管理控制台登录管理员账号。');
+  displayMessage.hidden = !displayMessage.textContent;
+}
+
+async function reconnectWallboard() {
+  es.close();
+  connectFeed();
+  await refreshHistory(true);
+  refresh();
+}
+
+async function refreshDisplayState(showError = false) {
+  if (displayBusy) return;
+  const request = ++displayRequest;
+  try {
+    const status = await j(displaySessionPath, {cache:'no-store', signal:globalThis.AbortSignal?.timeout?.(8000)});
+    if (request !== displayRequest) return;
+    const changed = displayState && displayState.expires_at !== status.expires_at;
+    const ended = changed && !status.expires_at;
+    displayState = status;
+    showDisplayState(ended ? '只读展示已结束或到期。' : '');
+    if (changed) await reconnectWallboard();
+  } catch {
+    if (showError && request === displayRequest) showDisplayState('无法读取展示状态，请稍后重试。');
+  }
+}
+
+async function changeDisplaySession(start) {
+  if (displayBusy) return;
+  displayBusy = true;
+  displayRequest++;
+  showDisplayState();
+  let message = '';
+  try {
+    const options = {method: start ? 'POST' : 'DELETE', signal:globalThis.AbortSignal?.timeout?.(8000)};
+    if (start || displayState?.recover) {
+      const {token} = await j('/api/csrf', {cache:'no-store', signal:options.signal});
+      options.headers = {'X-NiuB-CSRF':token};
+    }
+    if (start) {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify({duration_hours:Number($('#display-duration').value)});
+    }
+    const response = await fetch(displaySessionPath, options);
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw Object.assign(new Error(detail.error), {status:response.status});
+    }
+    displayState = await response.json();
+    displayDialog.close();
+    await reconnectWallboard();
+  } catch (error) {
+    message = error.status === 401 ? '请先在管理控制台重新登录。'
+      : error.status === 403 ? '登录已失效或账号无权开启展示，请重新登录管理员账号。'
+      : error.message && error.status ? error.message : '操作失败，请稍后重试。';
+  } finally {
+    displayBusy = false;
+    showDisplayState(message);
+  }
+}
+
+$('#open-display').addEventListener('click', () => {
+  displayDialog.showModal();
+  refreshDisplayState(true);
+});
+startDisplay.addEventListener('click', () => changeDisplaySession(true));
+endDisplay.addEventListener('click', () => changeDisplaySession(false));
+refreshDisplayState();
+setInterval(() => refreshDisplayState(), 10000);
 
 // Visual assets load independently of the clock, API requests and event stream.
 function loadVisualScript(path) {
@@ -679,7 +812,7 @@ function loadVisualScript(path) {
     document.head.append(script);
   });
 }
-const chartLibrary = loadVisualScript('echarts.min.js');
+const chartLibrary = loadVisualScript('echarts.min.js?v=6.1.0');
 chartLibrary.then(() => {
   ipsC = echarts.init($('#c-ips'));
   geoC = echarts.init($('#c-geo'));

@@ -20,6 +20,8 @@ type localLogs struct {
 	audit     fileLog
 	summaryMu sync.Mutex
 	summaries map[string]*attackSummary
+	alertMu   sync.Mutex
+	alerts    map[string]*fileAlertCounts
 }
 
 func openLocalLogs(dir string) (*localLogs, error) {
