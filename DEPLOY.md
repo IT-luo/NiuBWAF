@@ -483,7 +483,7 @@ volumes:
 4. 从 WAF 所在机器发一个普通请求验证本机路由。把 `app.example.test` 换成实际站点域名。若已开启 HTTP 跳转，也可改用业务 HTTPS 入口验证。
 
    ```bash
-  curl -sSi -H 'Host: app.example.test' http://127.0.0.1/
+   curl -sSi -H 'Host: app.example.test' http://127.0.0.1/
    ```
 
 5. 切换域名解析或端口转发后，从用户所在网络访问实际入口，检查证书、状态码和预期页面。外部及回源端口分别配置。例如公众访问 `:9020` 时，路由器的目标端口应指向 WAF 的 HTTPS 监听端口，再由 WAF 转发到源站。
