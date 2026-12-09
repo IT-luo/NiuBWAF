@@ -136,18 +136,21 @@ detect_upgrade_service() {
 from pathlib import Path
 import os
 import re
+import ssl
 import stat
 import sys
+import urllib.request
 
 pid = sys.argv[1]
 if not pid.isdecimal() or int(pid) < 1:
     raise SystemExit("Cannot identify the NiuBWAF supervisor")
 supervisor = Path("/proc", pid)
-executable = os.readlink(supervisor / "exe")
-deleted_suffix = " (deleted)"
-if executable.endswith(deleted_suffix):
-    executable = executable[:-len(deleted_suffix)]
-binary = Path(executable)
+def executable_path(process):
+    executable = os.readlink(process / "exe")
+    suffix = " (deleted)"
+    return Path(executable[:-len(suffix)] if executable.endswith(suffix) else executable)
+
+binary = executable_path(supervisor)
 if not binary.is_absolute() or ".." in binary.parts:
     raise SystemExit("Invalid installed program path")
 for path in (*reversed(binary.parents), binary):
@@ -156,17 +159,48 @@ for path in (*reversed(binary.parents), binary):
     if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
         raise SystemExit("Installed program and parent directories must be controlled by root")
 children = (supervisor / "task" / pid / "children").read_text().split()
-workers = [Path("/proc", child) for child in children
-           if Path("/proc", child, "exe").exists() and Path("/proc", child, "exe").samefile(binary)]
-if len(workers) != 1:
-    raise SystemExit("Cannot identify exactly one worker using the installed binary")
-worker = workers[0]
-args = iter((worker / "cmdline").read_bytes().decode().rstrip("\0").split("\0")[1:])
-flags = {"data": "./data", "admin": "127.0.0.1:9443", "proxy": ":80", "tls": ":443"}
-for arg in args:
-    key, sep, value = arg.lstrip("-").partition("=")
-    if arg.startswith("-") and key in flags:
-        flags[key] = value if sep else next(args)
+def worker_flags(worker):
+    args = iter((worker / "cmdline").read_bytes().decode().rstrip("\0").split("\0")[1:])
+    flags = {"data": "data", "proxy": "", "tls": "", "admin": "127.0.0.1:9443"}
+    for arg in args:
+        key, sep, value = arg.lstrip("-").partition("=")
+        if arg.startswith("-") and key in flags:
+            flags[key] = value if sep else next(args)
+    return flags
+
+workers = {}
+for child in children:
+    process = Path("/proc", child)
+    try:
+        if executable_path(process) == binary:
+            workers[child] = (process, worker_flags(process))
+    except (OSError, StopIteration, UnicodeError):
+        continue
+if not workers:
+    raise SystemExit("No NiuBWAF worker matches the supervisor executable path: " + str(binary))
+if len(workers) == 1:
+    worker, flags = next(iter(workers.values()))
+else:
+    # The listener identifies the active worker while older workers drain.
+    selected = set()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+    )
+    for address in {flags["admin"] for _, flags in workers.values()}:
+        host, sep, port = address.rpartition(":")
+        if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            continue
+        try:
+            with opener.open("https://127.0.0.1:" + port + "/_niubwaf/health", timeout=2) as response:
+                active = response.headers.get("X-NiuBWAF-Worker-PID", "")
+                if active in workers and workers[active][1]["admin"] == address:
+                    selected.add(active)
+        except OSError:
+            continue
+    if len(selected) != 1:
+        raise SystemExit("Cannot identify active NiuBWAF worker among " + str(len(workers)) + " matching processes")
+    worker, flags = workers[next(iter(selected))]
 db = (worker / "cwd" / flags["data"] / "niubwaf.db").resolve()
 for path in (binary, db):
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)) or not path.is_file():
