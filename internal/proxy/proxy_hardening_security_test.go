@@ -292,8 +292,8 @@ func TestSecurityUnknownHostsShareUnknownMetric(t *testing.T) {
 	u, _ := url.Parse(upstream.URL)
 	p := &Proxy{sites: map[string]*cachedSite{
 		"configured.test": {
-			Site:    store.Site{Domain: "configured.test", Enabled: false},
-			targets: []*upstreamTarget{{u: u}},
+			Site:            store.Site{Domain: "configured.test", Enabled: false},
+			upstreamManager: upstreamManager{targets: []*upstreamTarget{{u: u}}},
 		},
 	}}
 
@@ -416,7 +416,7 @@ func TestClientCancellationKeepsUpstreamHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := &upstreamTarget{u: u}
-	site := &cachedSite{targets: []*upstreamTarget{target}}
+	site := &cachedSite{upstreamManager: upstreamManager{targets: []*upstreamTarget{target}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req := httptest.NewRequest(http.MethodGet, "/normal", nil).WithContext(ctx)
@@ -452,8 +452,8 @@ func TestUpstreamPoolBackpressureLeavesOriginHealthy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := &upstreamTarget{u: u, slots: make(chan struct{}, 1)}
-	site := &cachedSite{targets: []*upstreamTarget{target}}
+	target := &upstreamTarget{u: u, pool: &upstreamPool{slots: make(chan struct{}, 1)}}
+	site := &cachedSite{upstreamManager: upstreamManager{targets: []*upstreamTarget{target}}}
 	p := &Proxy{upstreamTransport: newUpstreamTransport(1)}
 	defer p.upstreamTransport.CloseIdleConnections()
 
@@ -466,7 +466,7 @@ func TestUpstreamPoolBackpressureLeavesOriginHealthy(t *testing.T) {
 	rejectMetric := `niubwaf_overload_rejections_total{reason="origin_queue"}`
 	waitMetric := "niubwaf_upstream_queue_duration_seconds_count"
 	before := metrics.Default.Render()
-	target.slots <- struct{}{}
+	target.pool.slots <- struct{}{}
 	busy := httptest.NewRecorder()
 	p.forward(busy, httptest.NewRequest("GET", "/normal", nil), site, "192.0.2.1", "busy", false)
 	if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") == "" {
@@ -482,10 +482,10 @@ func TestUpstreamPoolBackpressureLeavesOriginHealthy(t *testing.T) {
 		t.Fatal("origin queue saturation was not reported")
 	}
 
-	<-target.slots
+	<-target.pool.slots
 	ok := httptest.NewRecorder()
 	p.forward(ok, httptest.NewRequest("GET", "/normal", nil), site, "192.0.2.1", "released", false)
-	if ok.Code != http.StatusNoContent || hits.Load() != 1 || len(target.slots) != 0 {
+	if ok.Code != http.StatusNoContent || hits.Load() != 1 || len(target.pool.slots) != 0 {
 		t.Fatalf("expected normal forwarding after capacity was released, got %d", ok.Code)
 	}
 }
@@ -547,7 +547,7 @@ func TestUpstreamSlotsSharedAcrossSitesAndReload(t *testing.T) {
 	p := newSecurityTestProxy(t, store.Site{
 		Name: "first", Domain: "first.test", Upstream: "http://origin.test", Enabled: true,
 	}, nil)
-	slots := p.sites["first.test"].targets[0].slots
+	slots := p.sites["first.test"].targets[0].pool.slots
 	if err := p.Store.CreateSite(&store.Site{
 		Name: "second", Domain: "second.test", Upstream: "http://ORIGIN.test:80/nested", Enabled: true,
 	}); err != nil {
@@ -555,8 +555,8 @@ func TestUpstreamSlotsSharedAcrossSitesAndReload(t *testing.T) {
 	}
 	p.Reload()
 	if cap(slots) != DefaultUpstreamConnections ||
-		p.sites["first.test"].targets[0].slots != slots ||
-		p.sites["second.test"].targets[0].slots != slots {
+		p.sites["first.test"].targets[0].pool.slots != slots ||
+		p.sites["second.test"].targets[0].pool.slots != slots {
 		t.Fatal("same origin must share its connection budget across sites and reloads")
 	}
 }
@@ -573,7 +573,7 @@ func TestUnlimitedUpstreamKeepsIdlePool(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Reload()
-	if p.sites["second.test"].targets[0].slots != nil {
+	if p.sites["second.test"].targets[0].pool != nil {
 		t.Fatal("unlimited upstream must have no proxy concurrency slots")
 	}
 	transport := p.upstreamTransport

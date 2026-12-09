@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,7 +27,7 @@ func TestProbeUpstreamUserAgent(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
-	if err := probeUpstream(upstream.Client(), upstream.URL); err != nil {
+	if err := probeUpstream(t.Context(), upstream.Client(), upstream.URL); err != nil {
 		t.Fatal(err)
 	}
 	if got := <-ua; got != healthCheckUserAgent {
@@ -50,13 +52,100 @@ func TestCheckUpstreamsOnlyProbesEnabledTargetsWithoutRedirects(t *testing.T) {
 	disabledSite := mkSite(disabled.URL)
 	disabledSite.Domain = "disabled.example"
 	proxy := &Proxy{sites: map[string]*cachedSite{enabledSite.Domain: enabledSite, disabledSite.Domain: disabledSite}}
-	results := proxy.checkUpstreams()
+	results := proxy.checkUpstreams(t.Context())
 	if len(results) != 1 || results[0].Site != enabledSite.Domain || !results[0].Up {
 		t.Fatalf("应仅报告启用站点，且 HTTP 重定向视为源站可达: %+v", results)
 	}
 	if enabledHits.Load() != 1 || disabledHits.Load() != 0 {
 		t.Fatalf("探测请求次数不匹配，启用站点 %d，停用站点 %d", enabledHits.Load(), disabledHits.Load())
 	}
+}
+
+func TestHealthProbeConcurrencyAndCancellation(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{}, healthProbeWorkers*3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	site := mkSite()
+	site.Enabled = true
+	for range cap(started) {
+		target := mkSite(server.URL).targets[0]
+		target.downUntil = 123
+		site.targets = append(site.targets, target)
+	}
+	p := &Proxy{sites: map[string]*cachedSite{"origin": site}}
+	done := make(chan int, 1)
+	go func() { done <- len(p.checkUpstreams(ctx)) }()
+	deadline := time.After(time.Second)
+	for range healthProbeWorkers {
+		select {
+		case <-started:
+		case <-deadline:
+			t.Fatal("probe pool did not fill")
+		}
+	}
+	cancel()
+	select {
+	case n := <-done:
+		if n != 0 || hits.Load() != healthProbeWorkers {
+			t.Fatalf("samples=%d requests=%d", n, hits.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight probes did not cancel")
+	}
+	for _, target := range site.targets {
+		if target.downUntil != 123 {
+			t.Fatal("cancellation changed target health")
+		}
+	}
+}
+
+func TestWorkerRetireAndFinishJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		worker, stopWorker := context.WithCancel(t.Context())
+		active, stopActive := context.WithCancel(t.Context())
+		p := &Proxy{stopWorker: stopWorker, stopBackground: stopActive}
+		start := func(ctx context.Context) (func(), chan struct{}) {
+			release := make(chan struct{})
+			return func() { <-ctx.Done(); <-release }, release
+		}
+		activeJob, releaseActive := start(active)
+		workerJob, releaseWorker := start(worker)
+		p.activeJobs.Go(activeJob)
+		p.workerJobs.Go(workerJob)
+		retired := make(chan struct{})
+		go func() { p.RetireBackgroundJobs(); close(retired) }()
+		synctest.Wait()
+		if active.Err() == nil || worker.Err() != nil {
+			t.Fatal("incorrect retirement scopes")
+		}
+		select {
+		case <-retired:
+			t.Fatal("retire returned before active job exited")
+		default:
+		}
+		close(releaseActive)
+		<-retired
+		finished := make(chan struct{})
+		go func() { p.FinishBackgroundJobs(t.Context()); close(finished) }()
+		synctest.Wait()
+		if worker.Err() == nil {
+			t.Fatal("worker not canceled")
+		}
+		select {
+		case <-finished:
+			t.Fatal("finish returned before worker exited")
+		default:
+		}
+		close(releaseWorker)
+		<-finished
+	})
 }
 
 func TestPickRoundRobin(t *testing.T) {
@@ -95,5 +184,22 @@ func TestPickSkipsDown(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("摘除过期后应恢复选择")
+	}
+}
+
+func TestProbePreservesUpstreamPathAndQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/service%2Fready?mode=live" {
+			t.Errorf("unexpected probe URL %q", r.URL.RequestURI())
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	site := mkSite(server.URL + "/service%2Fready?mode=live")
+	target := site.targets[0]
+	if !target.probe(t.Context(), server.Client()) || target.healthStatus().CheckedAt == nil {
+		t.Fatal("missing healthy observation")
 	}
 }

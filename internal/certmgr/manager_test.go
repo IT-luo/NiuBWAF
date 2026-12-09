@@ -13,6 +13,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"niubwaf/internal/background"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,10 +93,22 @@ func TestManagedCertificateRenewalUpdatesBoundSNI(t *testing.T) {
 		cert, key := testCertificate(t, serial, c.Domains, time.Now().Add(time.Duration(60+serial)*24*time.Hour))
 		return cert, key, nil
 	}
+	var tasks background.Registry
+	ctx := tasks.Context(context.Background())
+	task := background.Open(ctx, "cert.issue")
+	defer task.Close()
 	process := func() {
 		t.Helper()
-		if worked, err := m.processNext(context.Background()); err != nil || !worked {
+		if worked, err := m.processNextObserved(ctx, task); err != nil || !worked {
 			t.Fatalf("task worked=%v err=%v", worked, err)
+		}
+		s := tasks.Snapshot()[0]
+		if fail && s.LastError.IsZero() || !fail && s.LastSuccess.IsZero() {
+			t.Fatal(s)
+		}
+		data, err := json.Marshal(s)
+		if err != nil || bytes.Contains(data, []byte(testSecret)) {
+			t.Fatal("unsafe certificate task snapshot")
 		}
 	}
 	if err := m.Queue(Certificate{AccountID: accounts[0].ID, Domains: []string{"example.com", "*.example.com"}, Email: "admin@example.com"}); err != nil {

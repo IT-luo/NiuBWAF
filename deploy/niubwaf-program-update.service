@@ -8,5 +8,5 @@ Type=oneshot
 EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
 EnvironmentFile=-/etc/niubwaf/program-update.conf
 ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update' niubwaf
-TimeoutStartSec=16min
+TimeoutStartSec=22min
 UMask=0077

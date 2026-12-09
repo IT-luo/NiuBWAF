@@ -139,7 +139,7 @@ function incidentGroupTable(result) {
     const row = group.latest;
     return `<tr class="ops-incident-row">
       <td colspan="3"><div class="ops-event-time"><time class="mono">${esc(row.ts)}</time><span>${esc(row.domain)}</span></div></td>
-      <td colspan="4"><button class="ops-link mono" onclick="openIPPolicyLookup(incidentGroupRows[${index}].latest.client_ip,incidentGroupRows[${index}].latest.site_id)">${esc(row.client_ip)}</button></td>
+      <td colspan="4"><button class="ops-link mono" onclick="openIPPolicyLookup(incidentGroupRows[${index}].latest.client_ip,incidentGroupRows[${index}].latest.site_id)">${esc(row.client_ip)}</button>${row.external_intel ? ` <span class="tag orange" title="按当前名单匹配">${esc(row.external_intel.source)}</span>` : ''}</td>
       <td>${actionTag(row.action)}</td><td>${attackDescriptionCell(row)}</td>
       <td><span class="ops-count mono" aria-label="${esc(group.count)} 次">×${esc(group.count)}</span></td>
       <td><button class="btn ghost sm" aria-expanded="false" aria-controls="incident-detail-${index}" onclick="toggleIncidentDetail(${index},this)">查看明细</button></td></tr>

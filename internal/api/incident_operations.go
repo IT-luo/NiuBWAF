@@ -133,7 +133,9 @@ func (a *API) securityEventGroups(w http.ResponseWriter, r *http.Request) {
 			if key == selected {
 				if matched >= offset && len(entries) < eventGroupPage {
 					entry.RedactQuery()
-					entries = append(entries, describeAttackLog(*entry))
+					row := describeAttackLog(*entry)
+					row.ExternalIntel = a.Proxy.ExternalBlocklistMatch(entry.ClientIP)
+					entries = append(entries, row)
 				}
 				matched++
 			}
@@ -161,6 +163,7 @@ func (a *API) securityEventGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	sorted := make([]*securityEventGroup, 0, len(groups))
 	for _, group := range groups {
+		group.Latest.ExternalIntel = a.Proxy.ExternalBlocklistMatch(group.Latest.ClientIP)
 		sorted = append(sorted, group)
 	}
 	sort.Slice(sorted, func(i, j int) bool {

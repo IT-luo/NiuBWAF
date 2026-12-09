@@ -139,9 +139,10 @@ type GaugeItem struct {
 
 // UpstreamSample 上游健康样本。
 type UpstreamSample struct {
-	Site string
-	URL  string
-	Up   bool
+	CheckedAt time.Time
+	Site      string
+	URL       string
+	Up        bool
 }
 
 // Registry 指标注册表。
@@ -157,6 +158,7 @@ type Registry struct {
 	respBytes          uint64
 	duration           histogram
 	upstreams          gaugeVec
+	upstreamChecked    gaugeVec
 	repBanned          int64
 	start              time.Time
 }
@@ -171,6 +173,7 @@ func New() *Registry {
 		responseInspection: counterVec{help: "按检测覆盖结果统计的响应总数", names: []string{"coverage"}, series: map[string]*sample{}},
 		duration:           histogram{help: "代理请求处理时延（秒）", buckets: durationBuckets, counts: make([]uint64, len(durationBuckets))},
 		upstreamWait:       histogram{help: "进入上游请求名额队列后的等待时长（秒）", buckets: durationBuckets, counts: make([]uint64, len(durationBuckets))},
+		upstreamChecked:    gaugeVec{help: "上游最近探测完成时间（Unix 秒）", names: []string{"site", "url"}, series: map[string]*int64{}, labels: map[string]string{}},
 		upstreams:          gaugeVec{help: "上游健康状态（1=健康 0=故障）", names: []string{"site", "url"}, series: map[string]*int64{}, labels: map[string]string{}},
 		start:              time.Now(),
 	}
@@ -226,14 +229,19 @@ func (r *Registry) SetRepBanned(n int) { atomic.StoreInt64(&r.repBanned, int64(n
 // SetUpstreams 以全量健康样本替换上游 gauge 族。
 func (r *Registry) SetUpstreams(items []UpstreamSample) {
 	gi := make([]GaugeItem, 0, len(items))
+	checked := make([]GaugeItem, 0, len(items))
 	for _, it := range items {
 		v := int64(0)
 		if it.Up {
 			v = 1
 		}
 		gi = append(gi, GaugeItem{Vals: []string{it.Site, it.URL}, V: v})
+		if !it.CheckedAt.IsZero() {
+			checked = append(checked, GaugeItem{Vals: []string{it.Site, it.URL}, V: it.CheckedAt.Unix()})
+		}
 	}
 	r.upstreams.replace(gi)
+	r.upstreamChecked.replace(checked)
 }
 
 // Render 输出 Prometheus 文本暴露格式。
@@ -250,6 +258,7 @@ func (r *Registry) Render() string {
 	fmt.Fprintf(&b, "# HELP niubwaf_response_bytes_total 转发响应字节累计\n# TYPE niubwaf_response_bytes_total counter\nniubwaf_response_bytes_total %d\n", atomic.LoadUint64(&r.respBytes))
 	r.duration.render(&b, "niubwaf_request_duration_seconds")
 	r.upstreams.render(&b, "niubwaf_upstream_up")
+	r.upstreamChecked.render(&b, "niubwaf_upstream_last_checked_timestamp_seconds")
 	fmt.Fprintf(&b, "# HELP niubwaf_reputation_banned 当前信誉自动封禁 IP 数\n# TYPE niubwaf_reputation_banned gauge\nniubwaf_reputation_banned %d\n", atomic.LoadInt64(&r.repBanned))
 	fmt.Fprintf(&b, "# HELP niubwaf_build_info 构建信息\n# TYPE niubwaf_build_info gauge\nniubwaf_build_info{version=\"1.0\",goversion=%q} 1\n", runtime.Version())
 	fmt.Fprintf(&b, "# HELP process_start_time_seconds 进程启动 Unix 时间\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds %d\n", r.start.Unix())

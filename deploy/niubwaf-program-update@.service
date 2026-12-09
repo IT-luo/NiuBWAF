@@ -4,10 +4,11 @@ After=network-online.target niubwaf.service
 Wants=network-online.target
 
 [Service]
+# Instance format: release_attempt (also accepts a legacy release without a suffix).
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
 EnvironmentFile=-/etc/niubwaf/program-update.conf
-ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update --apply "$$1"' niubwaf %i
-TimeoutStartSec=16min
+ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update --apply "$${1%%_*}"' niubwaf %i
+TimeoutStartSec=22min
 UMask=0077

@@ -64,9 +64,9 @@
 #c-vector,#c-map{position:absolute;inset:0;width:100%;height:100%}
 #c-map{pointer-events:none}
 .map-legend{position:absolute;left:9px;bottom:8px;display:flex;flex-wrap:wrap;gap:4px 9px;max-width:calc(100% - 18px);padding:4px 7px;border-radius:7px;background:var(--panel);color:var(--dim);font-size:11px;pointer-events:none}
-.map-legend span{display:flex;align-items:center;gap:4px}
+.map-legend span{display:flex;align-items:center;gap:4px;min-width:0;overflow-wrap:anywhere}
 .map-legend span[hidden]{display:none}
-.map-legend i{display:inline-block;width:6px;height:6px;border-radius:50%}
+.map-legend i{display:inline-block;flex:none;width:6px;height:6px;border-radius:50%}
 .map-legend .source{background:var(--map-source-dot)}
 .map-legend .target{background:var(--map-target-dot)}
 .map-legend .path{width:13px;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--map-source-dot),var(--map-path))}
@@ -105,6 +105,9 @@
   .wall-grid{grid-template-columns:minmax(0,1fr);grid-template-areas:"map" "events" "leaders"}
   .wallboard .panel{padding:12px}
   .map-legend{gap:6px}
+}
+@media(max-width:480px){
+  .live-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 </style>
 </head>
@@ -431,6 +434,14 @@ function drawMap(now) {
     dot(...home, 5, mapPalette.target);
   }
   const occupied = [];
+  if (mapDirty && flights.length) {
+    const box = $('#map-box').getBoundingClientRect();
+    for (const selector of ['.map-legend', '.map-source']) {
+      const rect = $(selector).getBoundingClientRect();
+      occupied.push({left:rect.left-box.left, right:rect.right-box.left,
+        top:rect.top-box.top, bottom:rect.bottom-box.top});
+    }
+  }
   for (const flight of flights) {
     if (!flight.launched) continue;
     const {event, card} = flight;
@@ -468,7 +479,7 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-window.addEventListener('resize', () => { ipsC?.resize(); geoC?.resize(); buildMap(); });
+window.addEventListener('resize', () => { ipsC?.resize(); renderIPs(); geoC?.resize(); buildMap(); });
 
 function updateClock() { $('#clock').textContent = new Date().toLocaleString('zh-CN', {hour12: false}); }
 updateClock();
@@ -498,10 +509,10 @@ function refresh() {
     $('#map-target-status').textContent = egressCity ? '公网出口归属地（估算）：' + egressCity
       : screenTarget ? '' : '暂未定位 WAF，仅显示攻击来源。';
     mapDirty = true;
-    $('#s-reqs').textContent = st.today_reqs.toLocaleString();
-    $('#s-blocks').textContent = st.today_blocks.toLocaleString();
-    $('#s-sites').textContent = st.sites_enabled;
-    $('#s-total').textContent = st.total_blocks.toLocaleString();
+    $('#s-reqs').textContent = st.incomplete ? '数据不完整' : st.today_reqs.toLocaleString();
+    $('#s-blocks').textContent = st.incomplete ? '数据不完整' : st.today_blocks.toLocaleString();
+    $('#s-sites').textContent = st.site_counts_incomplete ? '读取失败' : st.sites_enabled;
+    $('#s-total').textContent = st.incomplete ? '数据不完整' : st.total_blocks.toLocaleString();
   });
   update('/api/screen/analytics', an => {
     $('#m-blocked').textContent = ((an.totals && an.totals.blocked) || 0).toLocaleString();
@@ -531,6 +542,7 @@ function renderSiteStats(sites) {
     <td>${siteQPSFormat.format(site.previous_minute_qps)}</td>
   </tr>`).join('');
 }
+const compactCount = new Intl.NumberFormat('zh-CN', {notation:'compact',maximumFractionDigits:1});
 function renderIPs() {
   const ips = latestIPs;
   if (!ipsC || !ips) return;
@@ -538,9 +550,12 @@ function renderIPs() {
   const axisStyle = axis(color);
   ipsC.setOption({
     title:emptyTitle(ips,color),
-    tooltip:tip(color), grid:{left:10,right:30,top:10,bottom:10,containLabel:true},
-    xAxis:{type:'value',...axisStyle,show:!!ips.length},
-    yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axisStyle,show:!!ips.length},
+    tooltip:{...tip(color),confine:true,extraCssText:'max-width:95%;white-space:normal;overflow-wrap:anywhere'},
+    grid:{left:6,right:8,top:10,bottom:6,containLabel:true},
+    xAxis:{type:'value',...axisStyle,show:!!ips.length,splitNumber:3,
+      axisLabel:{...axisStyle.axisLabel,hideOverlap:true,formatter:value=>compactCount.format(value)}},
+    yAxis:{type:'category',inverse:true,data:ips.map(k=>k.city?k.key+' '+k.city:k.key),...axisStyle,show:!!ips.length,
+      axisLabel:{...axisStyle.axisLabel,width:Math.floor(ipsC.getWidth()*.42),overflow:'truncate',interval:0}},
     series:[{type:'bar',data:ips.map(k=>k.count),barMaxWidth:14,itemStyle:{borderRadius:[0,6,6,0],color:new echarts.graphic.LinearGradient(0,0,1,0,[{offset:0,color:mapPalette.source+'40'},{offset:1,color:mapPalette.source}])}}]
   });
 }
@@ -553,7 +568,8 @@ function renderCountries() {
     tooltip:{trigger:'item',...tip(color)},
     color:['#3b71df','#5364da','#805cca','#bc771e','#d14c6b','#168a70','#16899e','#bb5a9b'],
     series:[{type:'pie',showEmptyCircle:false,radius:['42%','70%'],data:geo.map(k=>({name:k.name || k.key,value:k.count})),
-      label:{color:color('--faint'),fontSize:11},itemStyle:{borderColor:color('--panel'),borderWidth:2,borderRadius:5}}]
+      label:{color:color('--faint'),fontSize:11,alignTo:'edge',edgeDistance:4,overflow:'truncate'},
+      labelLine:{length:8,length2:6},labelLayout:{hideOverlap:true},itemStyle:{borderColor:color('--panel'),borderWidth:2,borderRadius:5}}]
   });
 }
 window.addEventListener('niub-theme-change', () => {

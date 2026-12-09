@@ -33,6 +33,7 @@ func openLocalLogs(dir string) (*localLogs, error) {
 	if err != nil {
 		return nil, err
 	}
+	attack.durable = true
 	audit.durable = true
 	return &localLogs{attack: attack, audit: audit, summaries: make(map[string]*attackSummary)}, nil
 }
@@ -133,9 +134,10 @@ func (s *Store) AttackByRequestID(ctx context.Context, id string) (AttackLog, er
 	}
 	var legacy AttackLog
 	err = s.DB.QueryRowContext(ctx, `SELECT id, COALESCE(ts,''), COALESCE(domain,''), COALESCE(method,''),
-		COALESCE(action,''), COALESCE(rule_id,0), COALESCE(status,0), COALESCE(msg,'')
+		COALESCE(action,''), COALESCE(rule_id,0), COALESCE(status,0), COALESCE(msg,''), COALESCE(url,'')
 		FROM attack_logs WHERE req_id=? ORDER BY CASE WHEN status=200 THEN 1 ELSE 0 END, id DESC LIMIT 1`, id).
-		Scan(&legacy.ID, &legacy.Ts, &legacy.Domain, &legacy.Method, &legacy.Action, &legacy.RuleID, &legacy.Status, &legacy.Msg)
+		Scan(&legacy.ID, &legacy.Ts, &legacy.Domain, &legacy.Method, &legacy.Action, &legacy.RuleID, &legacy.Status, &legacy.Msg, &legacy.URL)
+	legacy.RedactQuery()
 	if local.ID != 0 && (errors.Is(err, sql.ErrNoRows) || (err == nil &&
 		((local.Status != 200 && legacy.Status == 200) || ((local.Status == 200) == (legacy.Status == 200) && local.ID > legacy.ID)))) {
 		return local, nil

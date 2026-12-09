@@ -37,9 +37,15 @@ const (
 )
 
 type Store struct {
-	DB         *sql.DB
-	files      *localLogs
-	fileWrites bool
+	runtimeProgramVersion string
+	analyticsKey          []byte
+	DB                    *sql.DB
+	files                 *localLogs
+	fileWrites            bool
+	dailyStats            bool
+	dbPath                string
+	trendMu               sync.Mutex
+	trendCache            trendCacheEntry
 
 	setMu            sync.RWMutex
 	settingsRevision uint64
@@ -50,14 +56,24 @@ type Store struct {
 	// Serialize the switch between pending and committed batches with stats reads.
 	// Request accounting only uses tMu.
 	trafficStatsMu  sync.RWMutex
+	flushMu         sync.Mutex // one owner for pending -> in-flight -> committed/retried
 	flushingTraffic map[trafficKey]trafficVal
 
-	logCh             chan *AttackLog
-	droppedAttackLogs atomic.Uint64
-	auditInserts      atomic.Uint64
-	stopCh            chan struct{}
-	doneCh            chan struct{}
-	fileLogsDone      chan struct{}
+	logCh                chan *AttackLog
+	admissionMu          sync.RWMutex // stopCh closes only after current admissions finish
+	closeOnce            sync.Once
+	shutdownRejected     atomic.Uint64
+	droppedAttackLogs    atomic.Uint64 // queue overflow only
+	dbLogFailures        atomic.Uint64
+	fileLogFailures      atomic.Uint64
+	trafficFlushFailures atomic.Uint64
+	trafficRetrySuccess  atomic.Uint64
+	trafficRetryFailure  atomic.Uint64
+	trafficLostRequests  atomic.Uint64
+	auditInserts         atomic.Uint64
+	stopCh               chan struct{}
+	doneCh               chan struct{}
+	fileLogsDone         chan struct{}
 }
 
 type trafficKey struct {
@@ -70,6 +86,7 @@ type trafficVal struct {
 }
 
 type Site struct {
+	Revision     int64  `json:"-"`
 	ID           int64  `json:"id"`
 	Name         string `json:"name"`
 	Domain       string `json:"domain"`
@@ -195,6 +212,7 @@ func OpenWithLogStorage(path, mode string) (*Store, error) {
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	s := &Store{
 		DB:       db,
+		dbPath:   path,
 		settings: map[string]string{},
 		traffic:  map[trafficKey]trafficVal{},
 		logCh:    make(chan *AttackLog, attackLogQueueSize),
@@ -204,6 +222,10 @@ func OpenWithLogStorage(path, mode string) (*Store, error) {
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := s.initTrafficDaily(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize traffic summary: %w", err)
 	}
 	s.fileWrites = mode == LogStorageFile
 	if err := s.setupFileLogs(filepath.Join(filepath.Dir(path), "logs")); err != nil {
@@ -228,8 +250,9 @@ func (s *Store) flushLoop() {
 			s.flush()
 		case <-s.stopCh:
 			s.flush()
+			s.retryTraffic()
 			for !s.fileWrites && len(s.logCh) > 0 {
-				s.flush()
+				s.flushAttackBatch()
 			}
 			return
 		}
@@ -237,6 +260,9 @@ func (s *Store) flushLoop() {
 }
 
 func (s *Store) flush() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.retryTrafficLocked()
 	s.trafficStatsMu.Lock()
 	s.tMu.Lock()
 	pending := s.traffic
@@ -246,15 +272,41 @@ func (s *Store) flush() {
 	s.trafficStatsMu.Unlock()
 	if len(pending) > 0 {
 		if err := s.flushTraffic(pending); err != nil {
-			s.trafficStatsMu.Lock()
-			s.flushingTraffic = nil
-			s.trafficStatsMu.Unlock()
-			log.Printf("统计落盘失败，丢弃 %d 条聚合: %v", len(pending), err)
+			s.trafficFlushFailures.Add(1)
+			log.Printf("统计落盘失败，保留 %d 条聚合等待重试: %v", len(pending), err)
 		}
 	}
 	if !s.fileWrites {
 		s.flushAttackBatch()
 	}
+}
+
+func (s *Store) retryTraffic() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.retryTrafficLocked()
+}
+
+func (s *Store) retryTrafficLocked() {
+	batch := s.flushingTraffic
+	if len(batch) == 0 {
+		return
+	}
+	if err := s.flushTraffic(batch); err != nil {
+		var requests uint64
+		for _, v := range batch {
+			requests += uint64(v.reqs)
+		}
+		s.trafficStatsMu.Lock()
+		s.trafficFlushFailures.Add(1)
+		s.trafficRetryFailure.Add(1)
+		s.trafficLostRequests.Add(requests)
+		s.flushingTraffic = nil
+		s.trafficStatsMu.Unlock()
+		log.Printf("统计落盘重试失败，丢弃 %d 条请求统计: %v", requests, err)
+		return
+	}
+	s.trafficRetrySuccess.Add(1)
 }
 
 // File writes can progress even while SQLite traffic aggregation is busy.
@@ -294,14 +346,17 @@ func (s *Store) flushAttackBatch() {
 write:
 	if len(batch) > 0 {
 		if err := s.flushLogs(batch); err != nil {
-			s.droppedAttackLogs.Add(uint64(len(batch)))
+			if s.fileWrites {
+				s.fileLogFailures.Add(uint64(len(batch)))
+			} else {
+				s.dbLogFailures.Add(uint64(len(batch)))
+			}
 			log.Printf("攻击日志落盘失败，丢弃 %d 条: %v", len(batch), err)
 		}
 	}
 }
 
-// flushTraffic 将内存聚合的流量统计写入 SQLite。采用先交换后写：失败时仅丢弃本批
-// 聚合（不回填，避免 DB 持续异常时内存无界增长），但错误会被记录而非静默吞掉。
+// Commit and retire the in-flight batch under the same snapshot lock.
 func (s *Store) flushTraffic(pending map[trafficKey]trafficVal) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -371,17 +426,22 @@ func (s *Store) flushLogs(batch []*AttackLog) error {
 }
 
 func (s *Store) Close() {
-	close(s.stopCh)
-	if s.fileLogsDone != nil {
-		<-s.fileLogsDone
-	}
-	<-s.doneCh
-	s.DB.Close()
-	log.Println("统计数据已落盘")
+	s.closeOnce.Do(func() {
+		s.admissionMu.Lock()
+		close(s.stopCh)
+		s.admissionMu.Unlock()
+		if s.fileLogsDone != nil {
+			<-s.fileLogsDone
+		}
+		<-s.doneCh
+		s.DB.Close()
+	})
 }
 
 func (s *Store) migrate() error {
 	stmts := []string{
+		runtimeHistorySchema,
+		runtimeSelectionSchema,
 		`CREATE TABLE IF NOT EXISTS sites(
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			name TEXT NOT NULL,
@@ -514,14 +574,35 @@ func (s *Store) migrate() error {
 			ts INTEGER PRIMARY KEY,
 			data TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS analytics_hour_worker(
+			ts INTEGER NOT NULL, worker TEXT NOT NULL, data TEXT NOT NULL,
+			PRIMARY KEY(ts, worker)
+		)`,
+		`CREATE TABLE IF NOT EXISTS analytics_secret(id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL CHECK(length(key)=32))`,
+		`INSERT OR IGNORE INTO analytics_secret VALUES(1,randomblob(32))`,
 	}
 	for _, q := range stmts {
 		if _, err := s.DB.Exec(q); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	if err := s.DB.QueryRow(`SELECT key FROM analytics_secret WHERE id=1`).Scan(&s.analyticsKey); err != nil {
+		return fmt.Errorf("load analytics key: %w", err)
+	}
 	for _, col := range []string{"cert_pem TEXT DEFAULT ''", "key_pem TEXT DEFAULT ''", "http_redirect INTEGER DEFAULT 0", "dynamic_mode TEXT DEFAULT 'off'", "bot_mode TEXT DEFAULT 'off'", "bot_strict INTEGER DEFAULT 0"} {
 		s.DB.Exec("ALTER TABLE sites ADD COLUMN " + col)
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE runtime_versions ADD COLUMN program_version TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: program_version") {
+		return err
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE sites ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(err.Error(), "duplicate column name: revision") {
+		return fmt.Errorf("migrate site revision: %w", err)
+	}
+	// Config imports and other SQL writers also invalidate open site editors.
+	if _, err := s.DB.Exec(`CREATE TRIGGER IF NOT EXISTS sites_advance_revision AFTER UPDATE ON sites
+		WHEN NEW.revision = OLD.revision BEGIN
+		UPDATE sites SET revision = OLD.revision + 1 WHERE id = NEW.id; END`); err != nil {
+		return fmt.Errorf("migrate site revision trigger: %w", err)
 	}
 	// 老库幂等补齐影子运行开关；已存在时 SQLite 返回 duplicate column，可安全忽略。
 	s.DB.Exec(`ALTER TABLE custom_rules ADD COLUMN shadow INTEGER DEFAULT 0`)
@@ -741,6 +822,13 @@ func RandToken() string {
 	return hex.EncodeToString(b)
 }
 
+// IntelSettings reads credentials and their destination under one lock.
+func (s *Store) IntelSettings() (string, string, string) {
+	s.setMu.RLock()
+	defer s.setMu.RUnlock()
+	return s.settings["intel_provider"], s.settings["intel_api_key"], s.settings["intel_api_url"]
+}
+
 func (s *Store) GetSetting(key string) string {
 	s.setMu.RLock()
 	defer s.setMu.RUnlock()
@@ -827,8 +915,10 @@ func (s *Store) setSettings(values map[string]string, entry *AuditLog, auditID i
 	return nil
 }
 
-func (s *Store) ListSites() ([]Site, error) {
-	rows, err := s.DB.Query(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at FROM sites ORDER BY id`)
+func (s *Store) ListSites() ([]Site, error) { return queryListSites(s.DB) }
+
+func queryListSites(db configQueryer) ([]Site, error) {
+	rows, err := db.Query(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -836,7 +926,7 @@ func (s *Store) ListSites() ([]Site, error) {
 	out := []Site{}
 	for rows.Next() {
 		var t Site
-		if err := rows.Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -850,9 +940,13 @@ func (s *Store) CountSites(ctx context.Context) (total, enabled int, err error) 
 }
 
 func (s *Store) GetSite(id int64) (*Site, error) {
+	return (&RuntimeEdit{s.DB}).GetSite(id)
+}
+
+func (e *RuntimeEdit) GetSite(id int64) (*Site, error) {
 	var t Site
-	err := s.DB.QueryRow(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at FROM sites WHERE id=?`, id).
-		Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt)
+	err := e.db.QueryRow(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision)
 	if err != nil {
 		return nil, err
 	}
@@ -860,54 +954,77 @@ func (s *Store) GetSite(id int64) (*Site, error) {
 }
 
 func (s *Store) CreateSite(t *Site) error {
-	r, err := s.DB.Exec(`INSERT INTO sites(name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect)
+	return (&RuntimeEdit{s.DB}).CreateSite(t)
+}
+
+func (e *RuntimeEdit) CreateSite(t *Site) error {
+	r, err := e.db.Exec(`INSERT INTO sites(name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		t.Name, t.Domain, t.Upstream, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst, t.Captcha, t.RespDetect, t.DynamicMode, t.BotMode, t.BotStrict, t.CertPEM, t.KeyPEM, t.HTTPRedirect)
 	if err != nil {
 		return err
 	}
 	t.ID, _ = r.LastInsertId()
+	t.Revision = 1
 	return nil
 }
 
 func (s *Store) UpdateSite(t *Site, replaceTLS bool) (tlsConfigured bool, err error) {
-	return s.updateSite(t, replaceTLS, false, nil)
+	return s.UpdateSiteIfRevision(t, replaceTLS, false, nil, 0)
 }
 
 // UpdateSitePreservingUpstream retains the database's current upstream, including data
 // that the console must not reveal, when a different site setting is edited.
 func (s *Store) UpdateSitePreservingUpstream(t *Site, replaceTLS bool) (bool, error) {
-	return s.updateSite(t, replaceTLS, true, nil)
+	return s.UpdateSiteIfRevision(t, replaceTLS, true, nil, 0)
 }
 
 // UpdateSiteRetainingTLS updates the site only if the domain and retained TLS pair still match the validated snapshot.
 func (s *Store) UpdateSiteRetainingTLS(t, previous *Site, keepUpstream bool) (bool, error) {
-	return s.updateSite(t, false, keepUpstream, previous)
+	return s.UpdateSiteIfRevision(t, false, keepUpstream, previous, 0)
 }
 
-func (s *Store) updateSite(t *Site, replaceTLS, keepUpstream bool, previous *Site) (tlsConfigured bool, err error) {
+// UpdateSiteIfRevision checks the editor revision and any retained TLS snapshot in the write.
+// A zero expected revision preserves the legacy unconditional revision behavior.
+func (s *Store) UpdateSiteIfRevision(t *Site, replaceTLS, keepUpstream bool, previous *Site, expected int64) (tlsConfigured bool, err error) {
+	return (&RuntimeEdit{s.DB}).UpdateSiteIfRevision(t, replaceTLS, keepUpstream, previous, expected)
+}
+
+func (e *RuntimeEdit) UpdateSiteIfRevision(t *Site, replaceTLS, keepUpstream bool, previous *Site, expected int64) (tlsConfigured bool, err error) {
 	var domain, cert, key string
 	if previous != nil {
 		domain, cert, key = previous.Domain, previous.CertPEM, previous.KeyPEM
 	}
-	err = s.DB.QueryRow(`UPDATE sites SET name=?,domain=?,upstream=CASE WHEN ? THEN upstream ELSE ? END,enabled=?,waf_mode=?,auth_user=?,
+	err = e.db.QueryRow(`UPDATE sites SET name=?,domain=?,upstream=CASE WHEN ? THEN upstream ELSE ? END,enabled=?,waf_mode=?,auth_user=?,
 		auth_pass=COALESCE(NULLIF(?, ''), auth_pass),cc_rate=?,cc_burst=?,captcha=?,resp_detect=?,
 		dynamic_mode=?,bot_mode=?,bot_strict=?,cert_pem=CASE WHEN ? THEN ? ELSE cert_pem END,
-		key_pem=CASE WHEN ? THEN ? ELSE key_pem END,http_redirect=? WHERE id=?
+		key_pem=CASE WHEN ? THEN ? ELSE key_pem END,http_redirect=?,revision=revision+1 WHERE id=? AND (?=0 OR revision=?)
 		AND (? OR (domain=? AND cert_pem=? AND key_pem=?))
-		RETURNING cert_pem <> '' AND key_pem <> '', upstream`,
+		RETURNING cert_pem <> '' AND key_pem <> '', upstream, revision`,
 		t.Name, t.Domain, keepUpstream, t.Upstream, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst,
 		t.Captcha, t.RespDetect, t.DynamicMode, t.BotMode, t.BotStrict, replaceTLS, t.CertPEM, replaceTLS,
-		t.KeyPEM, t.HTTPRedirect, t.ID, previous == nil, domain, cert, key).Scan(&tlsConfigured, &t.Upstream)
+		t.KeyPEM, t.HTTPRedirect, t.ID, expected, expected, previous == nil, domain, cert, key).Scan(&tlsConfigured, &t.Upstream, &t.Revision)
 	return tlsConfigured, err
 }
 
 func (s *Store) DeleteSite(id int64) error {
-	_, err := s.DB.Exec(`DELETE FROM sites WHERE id=?`, id)
+	return (&RuntimeEdit{s.DB}).DeleteSite(id)
+}
+
+func (e *RuntimeEdit) DeleteSite(id int64) error {
+	_, err := e.db.Exec(`DELETE FROM sites WHERE id=?`, id)
 	return err
 }
 
 func (s *Store) LogAttack(l *AttackLog) error {
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
+	select {
+	case <-s.stopCh:
+		s.shutdownRejected.Add(1)
+		return os.ErrClosed
+	default:
+	}
 	entry := *l
 	entry.RedactQuery()
 	select {
@@ -1122,7 +1239,9 @@ func (s *Store) MaxLogID() int64 {
 	return max(id, legacy)
 }
 
-func (s *Store) ListIPs(kind string) ([]IPEntry, error) {
+func (s *Store) ListIPs(kind string) ([]IPEntry, error) { return queryListIPs(s.DB, kind) }
+
+func queryListIPs(db configQueryer, kind string) ([]IPEntry, error) {
 	q := `SELECT id,kind,ip,note,expires_at,created_at FROM ip_lists`
 	args := []any{}
 	if kind != "" {
@@ -1130,7 +1249,7 @@ func (s *Store) ListIPs(kind string) ([]IPEntry, error) {
 		args = append(args, kind)
 	}
 	q += ` ORDER BY id DESC`
-	rows, err := s.DB.Query(q, args...)
+	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1240,13 +1359,15 @@ func (s *Store) ListReputation(limit int) ([]IPReputation, error) {
 		}
 		out = append(out, r)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ActiveBans 返回当前生效的自动封禁（ip → unix 到期秒），供代理载入内存判定层
-func (s *Store) ActiveBans(now string) (map[string]int64, error) {
+func (s *Store) ActiveBans(now string) (map[string]int64, error) { return queryActiveBans(s.DB, now) }
+
+func queryActiveBans(db configQueryer, now string) (map[string]int64, error) {
 	out := map[string]int64{}
-	rows, err := s.DB.Query(`SELECT ip,banned_until FROM ip_reputation WHERE banned_until > ?`, now)
+	rows, err := db.Query(`SELECT ip,banned_until FROM ip_reputation WHERE banned_until > ?`, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1361,6 +1482,14 @@ func (s *Store) ListAudit(limit int) ([]AuditLog, error) {
 }
 
 func (s *Store) AddTraffic(siteID int64, blocked bool, bytes int64) {
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
+	select {
+	case <-s.stopCh:
+		s.trafficLostRequests.Add(1)
+		return
+	default:
+	}
 	minute := time.Now().Format("2006-01-02 15:04")
 	s.tMu.Lock()
 	v := s.traffic[trafficKey{minute, siteID}]
@@ -1397,97 +1526,47 @@ func (s *Store) LoadAnalyticsHours(since int64) (map[int64]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) PruneAnalytics(before int64) error {
-	_, err := s.DB.Exec("DELETE FROM analytics_hour WHERE ts < ?", before)
+// AnalyticsKey returns the deployment key used to derive hourly visitor hashes.
+func (s *Store) AnalyticsKey() []byte { return append([]byte(nil), s.analyticsKey...) }
+
+// SaveAnalyticsWorker atomically checkpoints one writer's cumulative increments.
+func (s *Store) SaveAnalyticsWorker(ts int64, worker, data string) error {
+	_, err := s.DB.Exec(`INSERT INTO analytics_hour_worker(ts,worker,data) VALUES(?,?,?)
+		ON CONFLICT(ts,worker) DO UPDATE SET data=excluded.data`, ts, worker, data)
 	return err
 }
 
-type TrendPoint struct {
-	Minute string `json:"minute"`
-	Reqs   int64  `json:"reqs"`
-	Blocks int64  `json:"blocks"`
-}
-
-func (s *Store) Trend(hours int) ([]TrendPoint, error) {
-	since := time.Now().Add(-time.Duration(hours) * time.Hour).Format("2006-01-02 15:04")
-	rows, err := s.DB.Query(`SELECT minute, SUM(reqs), SUM(blocks) FROM traffic WHERE minute>=? GROUP BY minute ORDER BY minute`, since)
+// EachAnalyticsPart reads the legacy baseline and other workers in one DB snapshot.
+func (s *Store) EachAnalyticsPart(since int64, exclude string, visit func(int64, string, bool)) error {
+	rows, err := s.DB.Query(`SELECT ts,data,1 FROM analytics_hour WHERE ts>=?
+		UNION ALL SELECT ts,data,0 FROM analytics_hour_worker WHERE ts>=? AND worker<>?`, since, since, exclude)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	out := []TrendPoint{}
 	for rows.Next() {
-		var p TrendPoint
-		if err := rows.Scan(&p.Minute, &p.Reqs, &p.Blocks); err != nil {
-			return nil, err
+		var ts int64
+		var data string
+		var legacy bool
+		if err := rows.Scan(&ts, &data, &legacy); err != nil {
+			return err
 		}
-		out = append(out, p)
+		visit(ts, data, legacy)
 	}
-	return out, nil
+	return rows.Err()
 }
 
-type Stats struct {
-	TodayReqs         int64  `json:"today_reqs"`
-	TodayBlocks       int64  `json:"today_blocks"`
-	TotalReqs         int64  `json:"total_reqs"`
-	TotalBlocks       int64  `json:"total_blocks"`
-	DroppedAttackLogs uint64 `json:"dropped_attack_logs"`
+func (s *Store) RepairAnalyticsHour(ts int64, original, repaired string) error {
+	_, err := s.DB.Exec(`UPDATE analytics_hour SET data=? WHERE ts=? AND data=?`, repaired, ts, original)
+	return err
 }
 
-func (s *Store) Stats() Stats {
-	var st Stats
-	now := time.Now()
-	today := now.Format(time.DateOnly)
-	tomorrow := now.AddDate(0, 0, 1).Format(time.DateOnly)
-	ctx := context.Background()
-	// Reserve a connection before locking so a writer can return the last one.
-	tx, snapshotErr := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if tx != nil {
-		defer tx.Rollback()
+func (s *Store) PruneAnalytics(before int64) error {
+	if _, err := s.DB.Exec("DELETE FROM analytics_hour_worker WHERE ts < ?", before); err != nil {
+		return err
 	}
-	addBatch := func(batch map[trafficKey]trafficVal) {
-		for k, v := range batch {
-			st.TotalReqs += v.reqs
-			st.TotalBlocks += v.blocks
-			if strings.HasPrefix(k.minute, today) {
-				st.TodayReqs += v.reqs
-				st.TodayBlocks += v.blocks
-			}
-		}
-	}
-	s.trafficStatsMu.RLock()
-	if snapshotErr == nil {
-		// The first read pins the WAL snapshot. Pair it with the memory
-		// batches before permitting a flush to commit.
-		var exists bool
-		snapshotErr = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM traffic)`).Scan(&exists)
-	}
-	addBatch(s.flushingTraffic)
-	s.tMu.Lock()
-	addBatch(s.traffic)
-	s.tMu.Unlock()
-	s.trafficStatsMu.RUnlock()
-
-	// The full history scan runs against the pinned snapshot without
-	// blocking a writer from committing the batch captured above.
-	if snapshotErr == nil {
-		var persisted Stats
-		err := tx.QueryRowContext(ctx, `WITH today(reqs, blocks) AS (
-		SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic WHERE minute >= ? AND minute < ?
-	), total(reqs, blocks) AS (
-		SELECT COALESCE(SUM(reqs),0), COALESCE(SUM(blocks),0) FROM traffic
-	)
-	SELECT today.reqs, today.blocks, total.reqs, total.blocks FROM today CROSS JOIN total`, today, tomorrow).
-			Scan(&persisted.TodayReqs, &persisted.TodayBlocks, &persisted.TotalReqs, &persisted.TotalBlocks)
-		if err == nil {
-			st.TodayReqs += persisted.TodayReqs
-			st.TodayBlocks += persisted.TodayBlocks
-			st.TotalReqs += persisted.TotalReqs
-			st.TotalBlocks += persisted.TotalBlocks
-		}
-	}
-	st.DroppedAttackLogs = s.droppedAttackLogs.Load()
-	return st
+	_, err := s.DB.Exec("DELETE FROM analytics_hour WHERE ts < ?", before)
+	return err
 }
 
 type KV struct {
@@ -1561,7 +1640,7 @@ func (s *Store) topKV(q string, limit int) ([]KV, error) {
 		}
 		out = append(out, kv)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (s *Store) CleanupLogs(days int) error {
@@ -1573,8 +1652,10 @@ func (s *Store) CleanupLogs(days int) error {
 	return err
 }
 
-func (s *Store) ListExclusions() ([]Exclusion, error) {
-	rows, err := s.DB.Query(`SELECT id,site_id,rule_id,url_prefix,param,note,created_at FROM exclusions ORDER BY id`)
+func (s *Store) ListExclusions() ([]Exclusion, error) { return queryListExclusions(s.DB) }
+
+func queryListExclusions(db configQueryer) ([]Exclusion, error) {
+	rows, err := db.Query(`SELECT id,site_id,rule_id,url_prefix,param,note,created_at FROM exclusions ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1591,23 +1672,28 @@ func (s *Store) ListExclusions() ([]Exclusion, error) {
 }
 
 func (s *Store) AddExclusion(e *Exclusion) error {
-	r, err := s.DB.Exec(`INSERT INTO exclusions(site_id,rule_id,url_prefix,param,note) VALUES(?,?,?,?,?)
-		ON CONFLICT(site_id,rule_id,url_prefix,param) DO UPDATE SET note=excluded.note`,
-		e.SiteID, e.RuleID, e.URLPrefix, e.Param, e.Note)
-	if err != nil {
-		return err
-	}
-	e.ID, _ = r.LastInsertId()
-	return nil
+	return (&RuntimeEdit{s.DB}).AddExclusion(e)
+}
+
+func (e *RuntimeEdit) AddExclusion(x *Exclusion) error {
+	return e.db.QueryRow(`INSERT INTO exclusions(site_id,rule_id,url_prefix,param,note) VALUES(?,?,?,?,?)
+		ON CONFLICT(site_id,rule_id,url_prefix,param) DO UPDATE SET note=excluded.note RETURNING id`,
+		x.SiteID, x.RuleID, x.URLPrefix, x.Param, x.Note).Scan(&x.ID)
 }
 
 func (s *Store) DeleteExclusion(id int64) error {
-	_, err := s.DB.Exec(`DELETE FROM exclusions WHERE id=?`, id)
+	return (&RuntimeEdit{s.DB}).DeleteExclusion(id)
+}
+
+func (e *RuntimeEdit) DeleteExclusion(id int64) error {
+	_, err := e.db.Exec(`DELETE FROM exclusions WHERE id=?`, id)
 	return err
 }
 
-func (s *Store) ListRules() ([]CustomRule, error) {
-	rows, err := s.DB.Query(`SELECT id,site_id,name,enabled,priority,logic,conditions,action,action_param,shadow,note,created_at
+func (s *Store) ListRules() ([]CustomRule, error) { return queryListRules(s.DB) }
+
+func queryListRules(db configQueryer) ([]CustomRule, error) {
+	rows, err := db.Query(`SELECT id,site_id,name,enabled,priority,logic,conditions,action,action_param,shadow,note,created_at
 		FROM custom_rules ORDER BY priority, id`)
 	if err != nil {
 		return nil, err
@@ -1625,7 +1711,11 @@ func (s *Store) ListRules() ([]CustomRule, error) {
 }
 
 func (s *Store) CreateRule(r *CustomRule) error {
-	res, err := s.DB.Exec(`INSERT INTO custom_rules(site_id,name,enabled,priority,logic,conditions,action,action_param,shadow,note)
+	return (&RuntimeEdit{s.DB}).CreateRule(r)
+}
+
+func (e *RuntimeEdit) CreateRule(r *CustomRule) error {
+	res, err := e.db.Exec(`INSERT INTO custom_rules(site_id,name,enabled,priority,logic,conditions,action,action_param,shadow,note)
 		VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		r.SiteID, r.Name, r.Enabled, r.Priority, r.Logic, r.Conditions, r.Action, r.ActionParam, r.Shadow, r.Note)
 	if err != nil {
@@ -1636,13 +1726,21 @@ func (s *Store) CreateRule(r *CustomRule) error {
 }
 
 func (s *Store) UpdateRule(r *CustomRule) error {
-	_, err := s.DB.Exec(`UPDATE custom_rules SET site_id=?,name=?,enabled=?,priority=?,logic=?,conditions=?,action=?,action_param=?,shadow=?,note=? WHERE id=?`,
+	return (&RuntimeEdit{s.DB}).UpdateRule(r)
+}
+
+func (e *RuntimeEdit) UpdateRule(r *CustomRule) error {
+	_, err := e.db.Exec(`UPDATE custom_rules SET site_id=?,name=?,enabled=?,priority=?,logic=?,conditions=?,action=?,action_param=?,shadow=?,note=? WHERE id=?`,
 		r.SiteID, r.Name, r.Enabled, r.Priority, r.Logic, r.Conditions, r.Action, r.ActionParam, r.Shadow, r.Note, r.ID)
 	return err
 }
 
 func (s *Store) DeleteRule(id int64) error {
-	_, err := s.DB.Exec(`DELETE FROM custom_rules WHERE id=?`, id)
+	return (&RuntimeEdit{s.DB}).DeleteRule(id)
+}
+
+func (e *RuntimeEdit) DeleteRule(id int64) error {
+	_, err := e.db.Exec(`DELETE FROM custom_rules WHERE id=?`, id)
 	return err
 }
 

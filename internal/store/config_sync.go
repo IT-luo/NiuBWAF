@@ -350,6 +350,10 @@ func (s *Store) PreviewConfigImport(pkg *ConfigPackage, mode string) (*ConfigImp
 
 // ApplyConfigImport 重新计算预览并在同一事务中应用；任何失败都会回滚。
 func (s *Store) ApplyConfigImport(pkg *ConfigPackage, mode string, expected ConfigApplyExpectation) (*ConfigImportPreview, error) {
+	return s.ApplyConfigImportWithRuntime(pkg, mode, expected, nil)
+}
+
+func (s *Store) ApplyConfigImportWithRuntime(pkg *ConfigPackage, mode string, expected ConfigApplyExpectation, publish RuntimePublisher) (*ConfigImportPreview, error) {
 	if err := ValidateConfigPackage(pkg); err != nil {
 		return nil, err
 	}
@@ -369,6 +373,9 @@ func (s *Store) ApplyConfigImport(pkg *ConfigPackage, mode string, expected Conf
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := lockRuntimeWriter(tx); err != nil {
+		return nil, err
+	}
 	target, err := readConfigTarget(tx)
 	if err != nil {
 		return nil, err
@@ -410,14 +417,24 @@ func (s *Store) ApplyConfigImport(pkg *ConfigPackage, mode string, expected Conf
 	}
 	// 提交与缓存交换期间持有 setMu：并发 SetSetting 即使在提交后先完成 DB 写入，
 	// 也会随后更新同一把锁保护的新 map，不会被旧快照反向覆盖。
-	s.setMu.Lock()
-	if err := tx.Commit(); err != nil {
-		s.setMu.Unlock()
+	commit := func() error {
+		s.setMu.Lock()
+		defer s.setMu.Unlock()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.settings = newSettings
+		s.settingsRevision++
+		return nil
+	}
+	if publish != nil {
+		err = s.publishRuntimeEdit(tx, publish, commit)
+	} else {
+		err = commit()
+	}
+	if err != nil {
 		return nil, err
 	}
-	s.settings = newSettings
-	s.settingsRevision++
-	s.setMu.Unlock()
 	return plan.preview, nil
 }
 

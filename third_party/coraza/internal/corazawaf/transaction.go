@@ -109,7 +109,7 @@ type Transaction struct {
 	// transaction. All other "target removers" like "ByTag" are an abstraction of "ById"
 	// For example, if you want to remove REQUEST_HEADERS:User-Agent from rule 85:
 	// {85: {variables.RequestHeaders, "user-agent"}}
-	ruleRemoveTargetByID map[int][]ruleVariableParams
+	ruleRemoveTargetByID map[int][]ruleTargetExclusion
 
 	// Will skip this number of rules, this value will be decreased on each skip
 	Skip int
@@ -712,6 +712,11 @@ func (tx *Transaction) GetField(rv ruleVariableParams) []types.MatchData {
 	return matches
 }
 
+type ruleTargetExclusion struct {
+	ruleVariableException
+	Variable variables.RuleVariable
+}
+
 // RemoveRuleTargetByID removes the VARIABLE:KEY from the rule ID.
 // It is mostly used by CTL to dynamically remove targets from rules.
 // key is an exact string to match against the variable name; keyRx is an
@@ -719,10 +724,9 @@ func (tx *Transaction) GetField(rv ruleVariableParams) []types.MatchData {
 // key for pattern-based matching (e.g. removing all ARGS matching
 // /^json\.\d+\.field$/ from a given rule).
 func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVariable, key string, keyRx *regexp.Regexp) {
-	c := ruleVariableParams{
-		Variable: variable,
-		KeyStr:   key,
-		KeyRx:    keyRx,
+	c := ruleTargetExclusion{
+		ruleVariableException: ruleVariableException{KeyStr: key, KeyRx: keyRx},
+		Variable:              variable,
 	}
 
 	if multiphaseEvaluation && (variable == variables.Args || variable == variables.ArgsNames) {

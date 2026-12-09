@@ -201,19 +201,20 @@ func (l fileLog) writeBatch(segment logSegment, end int64, data []byte, rotate b
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	if end != segment.size {
 		if err := f.Truncate(end); err != nil {
-			return err
+			return errors.Join(err, f.Close())
 		}
 	}
 	if _, err := f.WriteAt(data, end); err != nil {
-		return errors.Join(err, f.Truncate(end))
+		return errors.Join(err, f.Truncate(end), f.Close())
 	}
 	if l.durable {
-		return f.Sync()
+		if err := f.Sync(); err != nil {
+			return errors.Join(err, f.Truncate(end), f.Sync(), f.Close())
+		}
 	}
-	return nil
+	return f.Close()
 }
 
 func (l fileLog) forward(segment logSegment, visit func([]byte) error) error {

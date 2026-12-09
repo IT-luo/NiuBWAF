@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"niubwaf/internal/background"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,8 +76,14 @@ func (r *Reporter) Start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		t := background.Open(ctx, "install.report")
+		defer t.Close()
 		for ctx.Err() == nil {
-			if err := r.report(ctx); err == nil {
+			t.Begin()
+			err := r.report(ctx)
+			t.End(ctx, err)
+			if err == nil {
+				t.Complete()
 				return
 			} else if ctx.Err() == nil {
 				log.Printf("装机统计上报未确认，将在后台重试: %v", err)

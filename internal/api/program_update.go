@@ -2,15 +2,19 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"niubwaf/internal/background"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,8 +24,33 @@ import (
 	"niubwaf/internal/statefile"
 )
 
-func programUpdateUnit(source, version, digest string) string {
-	return "niubwaf-program-update@" + source + "-" + version + "-" + digest + ".service"
+var updateAttemptPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
+
+func (job programUpdateJob) unit() string {
+	instance := job.Source + "-" + job.Version + "-" + job.Digest
+	if job.Attempt != "" {
+		instance += "_" + job.Attempt
+	}
+	return "niubwaf-program-update@" + instance + ".service"
+}
+
+// Old templates and polkit rules only support the deterministic release instance.
+// Never restart that instance: an in-flight installation owns its rollback state.
+func (job *programUpdateJob) prepareUnit(template string, legacyState func(string) (string, error)) error {
+	if strings.Contains(template, "# Instance format: release_attempt") {
+		var nonce [8]byte
+		rand.Read(nonce[:])
+		job.Attempt = hex.EncodeToString(nonce[:])
+		return nil
+	}
+	state, err := legacyState(job.unit())
+	if err == nil && (state == "inactive" || state == "failed") {
+		return nil
+	}
+	if state == "active" {
+		return errors.New("旧版升级服务保留了上次执行结果，请使用新版程序重新运行 program-update --setup-console 后再试。")
+	}
+	return errors.New("升级服务正忙或暂时无法确认状态。")
 }
 
 func programUpdateJobState(properties, running, target string) string {
@@ -58,6 +87,7 @@ func programUpdateJobState(properties, running, target string) string {
 
 const programUpdateJobSetting = "program_update_internal_job"
 const programUpdateFloorSetting = "program_update_internal_floor"
+const programUpdateObservationLimit = 23 * time.Minute // installed units allow 22 minutes
 
 func (a *API) rememberProgramUpdate(release programupdate.AvailableRelease) error {
 	lock, err := a.programUpdateLock()
@@ -94,6 +124,7 @@ type programUpdateResult struct {
 type programUpdateJob struct {
 	Source, Version, Digest, Account, State string
 	QueuedAt                                time.Time
+	Attempt                                 string `json:",omitempty"`
 }
 
 func (a *API) programUpdateLock() (*os.File, error) {
@@ -139,24 +170,25 @@ func (a *API) reconcileProgramUpdate(ctx context.Context, version string, job pr
 	if job.State != "queued" {
 		return job, nil
 	}
-	if !programupdate.ValidSource(job.Source) || !programupdate.ValidVersion(job.Version) || !programupdate.ValidDigest(job.Digest) {
+	if !programupdate.ValidSource(job.Source) || !programupdate.ValidVersion(job.Version) || !programupdate.ValidDigest(job.Digest) ||
+		(job.Attempt != "" && !updateAttemptPattern.MatchString(job.Attempt)) {
 		return job, errors.New("invalid persisted program update job")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "show",
-		"--property=ActiveState,Result,ExecMainCode,ExecMainStatus", "--", programUpdateUnit(job.Source, job.Version, job.Digest)).Output()
+		"--property=ActiveState,Result,ExecMainCode,ExecMainStatus", "--", job.unit()).Output()
 	state := "failed"
 	if err == nil {
 		state = programUpdateJobState(string(output), job.Version, job.Version)
 		if state == "succeeded" && version != job.Version {
-			if time.Since(job.QueuedAt) < 17*time.Minute {
+			if time.Since(job.QueuedAt) < programUpdateObservationLimit {
 				return job, nil
 			}
 			state = "failed"
 		}
 	}
-	if state == "running" || (err != nil && time.Since(job.QueuedAt) < 17*time.Minute) ||
+	if state == "running" || (err != nil && time.Since(job.QueuedAt) < programUpdateObservationLimit) ||
 		(state == "pending" && time.Since(job.QueuedAt) < 45*time.Second) {
 		return job, nil
 	}
@@ -175,6 +207,8 @@ func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan 
 			return
 		}
 		ticker := time.NewTicker(5 * time.Second)
+		t := background.Open(ctx, "program.update-audit")
+		defer t.Close()
 		defer ticker.Stop()
 		for {
 			select {
@@ -182,18 +216,28 @@ func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan 
 				return
 			case <-ticker.C:
 				job, err := a.programUpdateJob()
-				if err != nil || job.State != "queued" {
+				if err == nil && job.State != "queued" {
+					continue
+				}
+				t.Begin()
+				if err != nil {
+					t.End(ctx, err)
 					continue
 				}
 				lock, err := a.programUpdateLock()
 				if err != nil {
+					t.End(ctx, err)
 					continue
 				}
 				job, err = a.programUpdateJob()
 				if err == nil {
-					_, err = a.reconcileProgramUpdate(ctx, version, job)
+					job, err = a.reconcileProgramUpdate(ctx, version, job)
 				}
 				lock.Close()
+				if err == nil && job.State == "failed" {
+					err = errors.New("程序升级失败")
+				}
+				t.End(ctx, err)
 				if err != nil {
 					log.Printf("记录程序升级结果失败: %v", err)
 				}
@@ -203,7 +247,7 @@ func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan 
 	return done
 }
 
-func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler {
+func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey string, hotUpgradeStatus func(context.Context) HotUpgradeStatus) http.Handler {
 	const key = "/etc/niubwaf/program-update.pub"
 	const service = "/etc/systemd/system/niubwaf-program-update@.service"
 	var check sync.Mutex
@@ -223,12 +267,16 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler
 			CanInstall bool                 `json:"can_install"`
 			Reason     string               `json:"reason,omitempty"`
 			LastResult *programUpdateResult `json:"last_result,omitempty"`
+			HotUpgrade *HotUpgradeStatus    `json:"hot_upgrade,omitempty"`
 		}{Current: version}
+		public, keyErr := programupdate.ConsoleKey(key, embeddedKey)
 		switch {
 		case runtime.GOOS != "linux" || runtime.GOARCH != "amd64":
 			status.Reason = "程序更新目前支持 Linux amd64。"
-		case programupdate.CheckKey(key) != nil:
-			status.Reason = "服务器尚未配置有效的发版验签公钥。"
+		case errors.Is(keyErr, programupdate.ErrBuildKey):
+			status.Reason = "当前程序未内置有效的发版验签公钥。请手动安装内置官方验签公钥的正式签名版后再检查更新。"
+		case keyErr != nil:
+			status.Reason = "服务器验签公钥缺失、不可读或与程序不匹配。请使用当前正式版重新运行 program-update --setup-console。"
 		default:
 			status.CanCheck = true
 			if !hotUpgrade {
@@ -242,6 +290,15 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler
 		if r.Method == http.MethodGet {
 			source, target := r.URL.Query().Get("source"), r.URL.Query().Get("version")
 			if source == "" && target == "" {
+				upgrade := HotUpgradeStatus{State: "disabled"}
+				if hotUpgradeStatus != nil {
+					upgrade = hotUpgradeStatus(r.Context())
+				}
+				status.HotUpgrade = &upgrade
+				if upgrade.AtLimit() && status.CanInstall {
+					status.CanInstall = false
+					status.Reason = hotUpgradeLimitReason
+				}
 				if job, err := a.programUpdateJob(); err == nil && job.State == "succeeded" && job.Version == version {
 					status.LastResult = &programUpdateResult{Version: job.Version, State: job.State}
 				}
@@ -284,6 +341,10 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler
 			return
 		}
 		if req.Version != "" {
+			if hotUpgradeStatus != nil && hotUpgradeStatus(r.Context()).AtLimit() {
+				fail(http.StatusConflict, hotUpgradeLimitReason)
+				return
+			}
 			if !check.TryLock() {
 				fail(http.StatusTooManyRequests, "正在检查程序更新，请稍后重试。")
 				return
@@ -315,11 +376,25 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler
 			}
 			job = programUpdateJob{Source: req.Source, Version: req.Version, Digest: release.Digest,
 				Account: consoleUser(r).Username, State: "queued", QueuedAt: time.Now()}
+			template, err := os.ReadFile(service)
+			if err != nil {
+				fail(http.StatusServiceUnavailable, "无法读取升级服务模板。")
+				return
+			}
+			if err := job.prepareUnit(string(template), func(unit string) (string, error) {
+				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				defer cancel()
+				out, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "-p", "ActiveState", "--value", "--", unit).Output()
+				return strings.TrimSpace(string(out)), err
+			}); err != nil {
+				fail(http.StatusConflict, err.Error())
+				return
+			}
 			if err := a.saveProgramUpdateJob(job, "提交程序升级"); err != nil {
 				fail(http.StatusServiceUnavailable, "无法记录升级请求。")
 				return
 			}
-			unit := programUpdateUnit(job.Source, job.Version, job.Digest)
+			unit := job.unit()
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			defer cancel()
 			if err := exec.CommandContext(ctx, "/usr/bin/systemctl", "--no-ask-password", "--no-block", "start", unit).Run(); err != nil {
@@ -337,12 +412,17 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool) http.Handler
 		}
 		defer check.Unlock()
 		delete(verified, req.Source)
-		release, err := programupdate.Check(req.Source, key, version)
+		release, err := programupdate.Check(req.Source, public, version)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				fail(http.StatusServiceUnavailable, "服务器尚未配置发版验签公钥。")
-			} else {
-				fail(http.StatusBadGateway, "无法验证所选来源的正式发行版，请检查发行附件或稍后重试。")
+			switch {
+			case errors.Is(err, programupdate.ErrReleaseUnavailable):
+				fail(http.StatusBadGateway, "所选来源缺少稳定发行版或签名附件。请确认该标签已发布更新清单及其签名后重试。")
+			case errors.Is(err, programupdate.ErrReleaseUnverified):
+				fail(http.StatusBadGateway, "发行信息未通过验证，升级已阻止。请核对服务器时间，并请发布者检查标签、清单和签名。")
+			case errors.Is(err, programupdate.ErrReleaseAccess):
+				fail(http.StatusBadGateway, "服务器无法读取所选更新来源。请检查 DNS、HTTPS 出站连接和来源服务状态后重试。")
+			default:
+				fail(http.StatusServiceUnavailable, "无法开始检查更新，请确认当前程序为正式稳定版本。")
 			}
 			return
 		}

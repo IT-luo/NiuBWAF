@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"golang.org/x/sync/singleflight"
 	"io"
 	"net/http"
 	"net/netip"
@@ -27,9 +29,10 @@ const (
 
 // ThreatResult 归一化后的威胁标签与评分（0–100）
 type ThreatResult struct {
-	Tags     []string `json:"tags"`
-	Score    int      `json:"score"`
-	Provider string   `json:"provider"`
+	Unavailable bool     `json:"unavailable,omitempty"`
+	Tags        []string `json:"tags"`
+	Score       int      `json:"score"`
+	Provider    string   `json:"provider"`
 }
 
 // ThreatProvider 厂商接入抽象，便于将来扩展专用 provider
@@ -57,7 +60,7 @@ func (g *genericProvider) Lookup(ip string) (ThreatResult, error) {
 	endpoint := strings.ReplaceAll(g.url, "{ip}", addr.String())
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ThreatResult{}, err
+		return ThreatResult{}, errors.New("情报接口地址无效")
 	}
 	req.Header.Set("Accept", "application/json")
 	if g.key != "" {
@@ -68,23 +71,23 @@ func (g *genericProvider) Lookup(ip string) (ThreatResult, error) {
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return ThreatResult{}, err
+		return ThreatResult{}, errors.New("情报接口连接失败，请检查网络、地址和证书")
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, threatBodyCap))
-	if err != nil {
-		return ThreatResult{}, err
-	}
 	if resp.StatusCode != http.StatusOK {
 		return ThreatResult{}, &threatHTTPError{status: resp.StatusCode}
 	}
-	return parseThreatJSON(body, g.name), nil
+	body, err := io.ReadAll(io.LimitReader(resp.Body, threatBodyCap+1))
+	if err != nil || len(body) > threatBodyCap {
+		return ThreatResult{}, errors.New("情报响应读取失败或超过 64 KiB")
+	}
+	return decodeThreat(body, g.name)
 }
 
 type threatHTTPError struct{ status int }
 
 func (e *threatHTTPError) Error() string {
-	return "情报接口返回状态 " + http.StatusText(e.status)
+	return fmt.Sprintf("情报接口返回 HTTP %d %s", e.status, http.StatusText(e.status))
 }
 
 // threatBoolFlags 常见布尔威胁标记，true 即归一化为同名标签
@@ -92,19 +95,29 @@ var threatBoolFlags = []string{"proxy", "vpn", "tor", "botnet", "malicious", "sc
 
 // parseThreatJSON 容忍顶层或单层嵌套（security/threat/data/result）的布尔标记、tags 数组与评分字段
 func parseThreatJSON(body []byte, provider string) ThreatResult {
+	r, _ := decodeThreat(body, provider)
+	return r
+}
+func decodeThreat(body []byte, provider string) (ThreatResult, error) {
+	recognized := false
 	var m map[string]any
 	if err := json.Unmarshal(body, &m); err != nil {
-		return ThreatResult{Provider: provider}
+		return ThreatResult{Provider: provider}, errors.New("情报接口未返回有效 JSON")
 	}
 	tagSet := map[string]bool{}
 	score := 0
 	walk := func(o map[string]any) {
 		for _, f := range threatBoolFlags {
-			if b, ok := o[f].(bool); ok && b {
+			if b, ok := o[f].(bool); ok {
+				recognized = true
+				if !b {
+					continue
+				}
 				tagSet[f] = true
 			}
 		}
 		if arr, ok := o["tags"].([]any); ok {
+			recognized = true
 			for _, t := range arr {
 				if s, ok := t.(string); ok && s != "" {
 					tagSet[strings.ToLower(strings.TrimSpace(s))] = true
@@ -113,6 +126,7 @@ func parseThreatJSON(body []byte, provider string) ThreatResult {
 		}
 		for _, sk := range []string{"threat_score", "risk_score", "score", "risk", "threat_level"} {
 			if v, ok := o[sk].(float64); ok {
+				recognized = true
 				n := int(v)
 				if v > 0 && v <= 1 {
 					n = int(v * 100)
@@ -140,7 +154,10 @@ func parseThreatJSON(body []byte, provider string) ThreatResult {
 		tags = append(tags, t)
 	}
 	sort.Strings(tags)
-	return ThreatResult{Tags: tags, Score: score, Provider: provider}
+	if !recognized {
+		return ThreatResult{Provider: provider}, errors.New("响应缺少可识别的情报字段")
+	}
+	return ThreatResult{Tags: tags, Score: score, Provider: provider}, nil
 }
 
 type threatEntry struct {
@@ -150,10 +167,13 @@ type threatEntry struct {
 
 // ThreatIntel 带 TTL 缓存的情报查询管理器，配置实时读自设置（改动即时生效）
 type ThreatIntel struct {
-	store  *store.Store
-	mu     sync.Mutex
-	cache  map[string]threatEntry
-	client *http.Client
+	store      *store.Store
+	mu         sync.Mutex
+	cache      map[string]threatEntry
+	active     [3]string
+	generation uint64
+	pending    singleflight.Group
+	client     *http.Client
 }
 
 func NewThreatIntel(st *store.Store) *ThreatIntel {
@@ -164,7 +184,7 @@ func (t *ThreatIntel) config() (provider, key, url string) {
 	if t == nil || t.store == nil {
 		return "off", "", ""
 	}
-	return t.store.GetSetting("intel_provider"), t.store.GetSetting("intel_api_key"), t.store.GetSetting("intel_api_url")
+	return t.store.IntelSettings()
 }
 
 // Enabled 仅当 provider=generic 且密钥与地址齐备才启用，否则零网络调用
@@ -173,34 +193,64 @@ func (t *ThreatIntel) Enabled() bool {
 	return p == "generic" && k != "" && u != ""
 }
 
+// Probe always contacts the configured provider, including after a failed lookup.
+func (t *ThreatIntel) Probe(ip string) (ThreatResult, error) {
+	p, k, u := t.config()
+	if p != "generic" || k == "" || u == "" {
+		return ThreatResult{}, errors.New("情报接口未配置")
+	}
+	return (&genericProvider{name: p, key: k, url: u, client: t.client}).Lookup(ip)
+}
+
+// Rotate the cache and flight namespace together. Late responses cannot
+// populate the cache for a different endpoint or credential.
+func (t *ThreatIntel) syncConfigLocked() {
+	p, k, u := t.config()
+	cfg := [3]string{p, k, u}
+	if cfg != t.active {
+		clear(t.cache)
+		t.generation++
+		t.active = cfg
+	}
+}
+
 func (t *ThreatIntel) Lookup(ip string) ThreatResult {
-	if !t.Enabled() {
+	if t == nil {
 		return ThreatResult{}
 	}
 	t.mu.Lock()
-	if e, ok := t.cache[ip]; ok && time.Now().Before(e.expires) {
+	t.syncConfigLocked()
+	cfg, gen := t.active, t.generation
+	t.mu.Unlock()
+	if cfg[0] != "generic" || cfg[1] == "" || cfg[2] == "" {
+		return ThreatResult{}
+	}
+	value, _, _ := t.pending.Do(fmt.Sprintf("%d/%s", gen, ip), func() (any, error) {
+		t.mu.Lock()
+		e, ok := t.cache[ip]
+		current := gen == t.generation
 		t.mu.Unlock()
-		return e.res
-	}
-	t.mu.Unlock()
-
-	p, k, u := t.config()
-	prov := &genericProvider{name: p, key: k, url: u, client: t.client}
-	res, err := prov.Lookup(ip)
-	ttl := threatTTL
-	if err != nil {
-		res = ThreatResult{Provider: p}
-		ttl = threatErrTTL
-	}
-	res.Provider = p
-
-	t.mu.Lock()
-	t.cache[ip] = threatEntry{res: res, expires: time.Now().Add(ttl)}
-	if len(t.cache) > threatCacheMax {
-		t.pruneLocked()
-	}
-	t.mu.Unlock()
-	return res
+		if current && ok && time.Now().Before(e.expires) {
+			return e.res, nil
+		}
+		prov := genericProvider{name: cfg[0], key: cfg[1], url: cfg[2], client: t.client}
+		res, err := prov.Lookup(ip)
+		ttl := threatTTL
+		if err != nil {
+			res = ThreatResult{Provider: cfg[0], Unavailable: true}
+			ttl = threatErrTTL
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if gen == t.generation {
+			t.cache[ip] = threatEntry{res: res, expires: time.Now().Add(ttl)}
+			if len(t.cache) > threatCacheMax {
+				t.pruneLocked()
+			}
+		}
+		return res, nil
+	})
+	return value.(ThreatResult)
 }
 
 func (t *ThreatIntel) pruneLocked() {
@@ -211,17 +261,26 @@ func (t *ThreatIntel) pruneLocked() {
 		}
 	}
 	if len(t.cache) > threatCacheMax {
-		t.cache = map[string]threatEntry{}
+		// Evict the earliest expirations in batches to amortize sorting.
+		keys := make([]string, 0, len(t.cache))
+		for k := range t.cache {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return t.cache[keys[i]].expires.Before(t.cache[keys[j]].expires) })
+		for _, k := range keys[:len(keys)-threatCacheMax*9/10] {
+			delete(t.cache, k)
+		}
 	}
 }
 
 func (t *ThreatIntel) Status() map[string]any {
-	p, k, u := t.config()
 	t.mu.Lock()
+	t.syncConfigLocked()
+	p, k, u := t.active[0], t.active[1], t.active[2]
 	n := len(t.cache)
 	t.mu.Unlock()
 	return map[string]any{
-		"enabled":    t.Enabled(),
+		"enabled":    p == "generic" && k != "" && u != "",
 		"provider":   p,
 		"key_set":    k != "",
 		"url_set":    u != "",

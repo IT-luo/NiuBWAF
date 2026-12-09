@@ -66,6 +66,7 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     const err = new Error(data.error || ('请求失败 ' + res.status));
     err.status = res.status;
+    err.saved = data.saved === true && data.applied === false;
     throw err;
   }
   return data;
@@ -115,7 +116,7 @@ function showLogin(message = '') {
   clearTimeout(activityTimer);
   idleTimer = activityTimer = null;
   nextActivityAt = 0;
-  if (repTimer) { clearInterval(repTimer); repTimer = null; }
+  stopReputation();
   if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
   lastLoginPass = '';
   csrfToken = '';
@@ -218,7 +219,23 @@ $('#fc-confirm').addEventListener('keydown', e => { if (e.key === 'Enter') doFor
 $('#fc-new').addEventListener('keydown', e => { if (e.key === 'Enter') $('#fc-confirm').focus(); });
 
 const charts = [];
-function disposeCharts() { charts.forEach(c => c.dispose()); charts.length = 0; }
+const chartSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
+  for (const {target} of entries) {
+    if (!target.isConnected || !target.clientWidth || !target.clientHeight) continue;
+    if (target.dataset.qpsId) qpsDraw(target.dataset.qpsId);
+    else {
+      const chart = echarts.getInstanceByDom(target);
+      if (chart && (chart.getWidth() !== target.clientWidth || chart.getHeight() !== target.clientHeight)) chart.resize();
+    }
+  }
+});
+function disposeCharts() {
+  chartSizes?.disconnect();
+  charts.forEach(c => c.dispose());
+  charts.length = 0;
+}
+const compactCount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumSignificantDigits: 3});
+const countTick = value => value >= 10000 ? compactCount.format(value) : String(value);
 function setChartOption(chart, option, notMerge) {
   const styles = getComputedStyle(document.documentElement);
   const color = name => styles.getPropertyValue(name).trim();
@@ -226,7 +243,7 @@ function setChartOption(chart, option, notMerge) {
   const axis = value => ({
     ...value,
     axisLine: {...value.axisLine, lineStyle: {...value.axisLine?.lineStyle, color: color('--chart-axis')}},
-    axisLabel: {...value.axisLabel, color: faint},
+    axisLabel: {...(value.type === 'value' ? {formatter: countTick, hideOverlap: true} : {}), ...value.axisLabel, color: faint},
     splitLine: {...value.splitLine, lineStyle: {...value.splitLine?.lineStyle, color: color('--chart-grid')}},
   });
   const themed = {...option};
@@ -250,7 +267,13 @@ function setChartOption(chart, option, notMerge) {
   }));
   chart.setOption(themed, notMerge);
 }
-function mkChart(el, opt) { const c = echarts.init(el); setChartOption(c, opt); charts.push(c); return c; }
+function mkChart(el, opt) {
+  const chart = echarts.init(el);
+  setChartOption(chart, opt);
+  charts.push(chart);
+  chartSizes?.observe(el);
+  return chart;
+}
 const axisStyle = {
   axisLine: {lineStyle: {color: '#d7e3f0'}}, axisTick: {show: false},
   axisLabel: {color: '#5d718d', fontSize: 11}, splitLine: {lineStyle: {color: '#e8eff7'}},
@@ -297,10 +320,10 @@ consoleNav.addEventListener('click', event => {
 function route() {
   if (!currentAccount || $('#app').classList.contains('hidden')) return;
   disposeCharts(); closeLive();
-  if (repTimer) { clearInterval(repTimer); repTimer = null; }
+  stopReputation();
   if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
   const requested = location.hash.replace('#/', '').split('?')[0];
-  const views = {dashboard, traffic, posture, sites, logs, tuning, rules, ips, reputation, settings, certificates, operations, audit, accounts, profile, alerts:alertSubscriptions};
+  const views = {dashboard, traffic, posture, sites, logs, intelLive, tuning, rules, ips, reputation, settings, certificates, operations, audit, accounts, profile, alerts:alertSubscriptions};
   const view = Object.hasOwn(views, requested) && canOpen(requested) ? requested : 'dashboard';
   consoleNav.querySelectorAll('a[data-view]').forEach(a => {
     a.classList.toggle('hidden', !canOpen(a.dataset.view));
@@ -342,10 +365,11 @@ async function dashboard() {
     const [stats, trend] = await Promise.all([api('/api/stats'), api('/api/trend?hours=24')]);
     if (!trendEl.isConnected || $('#app').classList.contains('hidden')) return;
     $('#stat-cards').innerHTML = `
+      ${stats.incomplete ? '<div role="alert">历史统计读取失败，以下流量数据不完整</div>' : ''}
       ${card('今日请求', stats.today_reqs, '', 'activity', '')}
       ${card('今日拦截', stats.today_blocks, 'red', 'zap', 'red')}
       ${card('累计拦截', stats.total_blocks, 'red', 'shield', 'red')}
-      ${card('防护站点', stats.sites_enabled + ' / ' + stats.sites, 'green', 'globe', 'green')}`;
+      ${card('防护站点', stats.site_counts_incomplete ? '读取失败' : stats.sites_enabled + ' / ' + stats.sites, 'green', 'globe', 'green')}`;
     if (first) countUp(); else fmtCards();
     const trendOpt = {
       tooltip: {trigger: 'axis', ...tipStyle},
@@ -419,9 +443,11 @@ function chartEmptyTitle(data) {
 }
 function barOpt(kvs, color) {
   return {
-    tooltip: tipStyle, grid: {left: 10, right: 30, top: 10, bottom: 10, containLabel: true},
+    tooltip: tipStyle, grid: {left: 8, right: 12, top: 10, bottom: 8, outerBoundsMode: 'same'},
+    media: [{query: {maxWidth: 340}, option: {yAxis: {axisLabel: {width: 88}}}},
+      {option: {yAxis: {axisLabel: {width: 150}}}}],
     title: chartEmptyTitle(kvs),
-    xAxis: {type: 'value', ...axisStyle, show: !!kvs.length},
+    xAxis: {type: 'value', splitNumber: 3, ...axisStyle, show: !!kvs.length},
     yAxis: {type: 'category', inverse: true, show: !!kvs.length, data: kvs.map(k => k.key), ...axisStyle, axisLabel: {color: '#5d718d', fontSize: 11, width: 150, overflow: 'truncate'}},
     series: [{type: 'bar', data: kvs.map(k => k.count), barMaxWidth: 14,
       itemStyle: {borderRadius: [0, 6, 6, 0], color: new echarts.graphic.LinearGradient(0, 0, 1, 0, [{offset: 0, color: color + '40'}, {offset: 1, color}])}}]
@@ -506,6 +532,11 @@ function qpsDraw(id) {
   line('blocked', '#d14c6b');
 }
 async function qpsInit(id) {
+  const canvas = $('#' + id + '-spark');
+  if (canvas) {
+    canvas.dataset.qpsId = id;
+    chartSizes?.observe(canvas);
+  }
   try {
     const d = await api('/api/qps');
     qpsState[id] = {series: d.series || []};
@@ -530,7 +561,7 @@ function donutOpt(kvs, center) {
   return {
     color: DONUT_COLORS,
     tooltip: {...tipStyle, formatter: p => `${esc(p.name)}<br/><b>${fmtN(p.value)}</b>（${p.percent}%）`},
-    title: center ? {text: center.num, subtext: center.label, left: 'center', top: '40%', textStyle: {color: '#172a46', fontSize: 20, fontWeight: 700}, subtextStyle: {color: '#5d718d', fontSize: 11}} : undefined,
+    title: center ? {text: center.num >= 10000000 ? compactCount.format(center.num) : fmtN(center.num), subtext: center.label, left: 'center', top: '40%', textStyle: {color: '#172a46', fontSize: 20, fontWeight: 700}, subtextStyle: {color: '#5d718d', fontSize: 11}} : undefined,
     series: [{type: 'pie', radius: ['54%', '74%'], center: ['50%', '50%'],
       data: kvs.map(k => ({name: k.name || k.key, value: k.count})),
       label: {color: '#5d718d', fontSize: 11, formatter: '{b} {d}%'},
@@ -615,7 +646,7 @@ async function traffic() {
     const hrs = s.hours || [];
     const trendOpt = {
       tooltip: {trigger: 'axis', ...tipStyle},
-      legend: {data: ['请求', '拦截', '独立IP'], textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
+      legend: {type: 'scroll', top: 4, data: ['请求', '拦截', '独立IP'], textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
       grid: {left: 50, right: 20, top: 40, bottom: 30},
       xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, hours)), ...axisStyle},
       yAxis: {type: 'value', ...axisStyle},
@@ -625,7 +656,7 @@ async function traffic() {
         {name: '独立IP', type: 'line', smooth: true, showSymbol: false, data: hrs.map(p => p.uv), lineStyle: {width: 1.5, color: '#168a70', type: 'dashed'}, itemStyle: {color: '#168a70'}}]
     };
     if (trendC) setChartOption(trendC, trendOpt, true); else trendC = mkChart($('#t-trend'), trendOpt);
-    const stOpt = donutOpt((s.status || []).slice(0, 9).map(k => ({key: k.key + ' ' + (STATUS_NAME[k.key] || ''), count: k.count})), {num: fmtN(t.req), label: '总请求'});
+    const stOpt = donutOpt((s.status || []).slice(0, 9).map(k => ({key: k.key + ' ' + (STATUS_NAME[k.key] || ''), count: k.count})), {num: t.req, label: '总请求'});
     if (statusC) setChartOption(statusC, stOpt, true); else statusC = mkChart($('#t-status'), stOpt);
     paintGeo();
     $('#t-os').innerHTML = rankList((s.os || []).slice(0, 5));
@@ -706,7 +737,7 @@ async function posture() {
     const mtOpt = {
       color: DONUT_COLORS,
       tooltip: {trigger: 'axis', ...tipStyle},
-      legend: {data: top5, textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
+      legend: {type: 'scroll', top: 4, data: top5, textStyle: {color: '#5d718d'}, icon: 'roundRect', itemWidth: 12, itemHeight: 4},
       grid: {left: 50, right: 20, top: 40, bottom: 30},
       xAxis: {type: 'category', boundaryGap: false, data: hrs.map(p => hourLbl(p.ts, hours)), ...axisStyle},
       yAxis: {type: 'value', ...axisStyle},
@@ -716,9 +747,9 @@ async function posture() {
     };
     if (mtC) setChartOption(mtC, mtOpt, true); else mtC = mkChart($('#p-modtrend'), mtOpt);
     const cats = s.categories || [];
-    const catOpt = donutOpt(cats, {num: fmtN(cats.reduce((a, c) => a + c.count, 0)), label: '安全事件'});
+    const catOpt = donutOpt(cats, {num: cats.reduce((a, c) => a + c.count, 0), label: '安全事件'});
     if (catC) setChartOption(catC, catOpt, true); else catC = mkChart($('#p-cat'), catOpt);
-    const ipsOpt = barOpt((s.attack_ips || []).map(k => ({key: k.key, count: k.count})), '#d14c6b');
+    const ipsOpt = barOpt((s.attack_ips || []).slice(0, 10), '#d14c6b');
     if (ipsC) setChartOption(ipsC, ipsOpt, true); else ipsC = mkChart($('#p-ips'), ipsOpt);
     modIPs = s.module_ips || {};
     const names = Object.keys(modIPs);
@@ -1115,15 +1146,21 @@ function siteForm(s) {
       }
     });
   }
-  save.addEventListener('click', () => saveSite(s.id || 0));
+  const {id, revision} = s;
+  save.addEventListener('click', () => saveSite(id || 0, revision));
 }
 function closeModal() { $('#modal-root').innerHTML = ''; }
-async function saveSite(id) {
+async function saveSite(id, revision) {
   const save = $('#site-save');
   const certFile = $('#f-cert-file');
   const keyFile = $('#f-key-file');
   if (save.disabled) return;
+  if (id && (!Number.isSafeInteger(revision) || revision < 1)) {
+    toast('缺少有效的站点版本，请刷新列表后重新编辑', true);
+    return;
+  }
   const body = {
+    ...(id ? {revision} : {}),
     name: $('#f-name').value.trim(), domain: $('#f-domain').value.trim(),
     upstream: $('#f-upstream').value.trim(), replace_upstream: $('#f-replace-upstream')?.checked || false, waf_mode: $('#f-mode').value,
     cc_rate: +$('#f-cc').value || 0, cc_burst: +$('#f-burst').value || 0,
@@ -1235,7 +1272,7 @@ async function loadLogs() {
     $('#log-head').innerHTML = '<tr><th>时间</th><th>站点</th><th>IP</th><th>国家</th><th>城市</th><th>方法</th><th>URL</th><th>动作</th><th>描述</th><th>状态</th><th>操作</th></tr>';
     logRows = d.list;
     body.innerHTML = d.list.length ? d.list.map((l, i) => `<tr>
-      <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td><button class="ops-link mono" onclick="openIPPolicyLookup(logRows[${i}].client_ip,logRows[${i}].site_id)">${esc(l.client_ip)}</button></td>
+      <td class="mono">${esc(l.ts)}</td><td>${esc(l.domain)}</td><td><button class="ops-link mono" onclick="openIPPolicyLookup(logRows[${i}].client_ip,logRows[${i}].site_id)">${esc(l.client_ip)}</button>${l.external_intel ? ` <span class="tag orange" title="按当前名单匹配">${esc(l.external_intel.source)}</span>` : ''}</td>
       <td>${esc(displayCountry(l.country_name, l.country) || '-')}</td><td>${esc(l.city || '-')}</td><td>${esc(l.method)}</td>
       <td class="mono url-cell" title="${esc(l.url)}">${esc(l.url)}</td>
       <td>${actionTag(l.action)}</td><td class="attack-description-cell">${attackDescriptionCell(l)}</td>
@@ -1297,7 +1334,7 @@ function openRequestDiagnostic(reqID = '') {
       const bytes = value => `${fmtN(value)} 字节`;
       result.innerHTML = `<dl class="verify-details">
         ${detail('请求 ID', item.req_id)}${detail('时间', inspectionTime(item.ts))}${detail('站点', item.domain)}
-        ${detail('请求方法', item.method)}${detail('处置结果', outcomes[item.outcome] || '未记录')}
+        ${detail('请求方法', item.method)}${detail('请求路径', item.path)}${detail('处置结果', outcomes[item.outcome] || '未记录')}
         ${detail('响应来源', sources[item.source] || '未记录')}${detail('客户端状态码', item.status || '')}
         ${detail('已发起回源', item.upstream_attempted === true ? '是' : item.historical ? '未记录' : '否')}
         ${detail('上游状态码', item.upstream_status || '')}${detail('模块', item.module)}${detail('规则 ID', item.rule_id || '')}
@@ -1504,11 +1541,11 @@ function condRowHTML(c) {
   const fopts = Object.keys(FIELD_LABEL).map(f => `<option value="${f}" ${c.field === f ? 'selected' : ''}>${FIELD_LABEL[f]}</option>`).join('');
   const oopts = Object.keys(OP_LABEL).map(o => `<option value="${o}" ${c.op === o ? 'selected' : ''}>${OP_LABEL[o]}</option>`).join('');
   const showName = c.field === 'header' || c.field === 'param';
-  return `<div class="cond-row toolbar" style="margin-bottom:6px">
-    <select class="c-field" onchange="condFieldChange(this)" style="width:90px">${fopts}</select>
-    <select class="c-op" style="width:96px">${oopts}</select>
-    <input class="c-name" placeholder="名称" value="${esc(c.name || '')}" style="width:110px;${showName ? '' : 'display:none'}">
-    <input class="c-value" placeholder="值" value="${esc(c.value || '')}" style="flex:1;min-width:120px">
+  return `<div class="cond-row">
+    <select class="c-field" onchange="condFieldChange(this)">${fopts}</select>
+    <select class="c-op">${oopts}</select>
+    <input class="c-name" placeholder="名称" value="${esc(c.name || '')}" style="${showName ? '' : 'display:none'}">
+    <input class="c-value" placeholder="值" value="${esc(c.value || '')}">
     <button class="btn danger sm" type="button" onclick="this.closest('.cond-row').remove()">×</button>
   </div>`;
 }
@@ -1771,7 +1808,7 @@ function renderReplayResult(d) {
     return item ? `<span class="tag ${item[0]}">${item[1]}</span>` : `<span class="tag">${esc(value)}</span>`;
   };
   const samples = Array.isArray(d.samples) ? d.samples : [];
-  box.innerHTML = `<div class="panel" style="padding:12px;overflow:auto">
+  box.innerHTML = `<div class="panel" style="padding:12px">
     <div class="toolbar" style="margin-bottom:10px">
       <span class="tag red">命中 ${fmtN(d.matched)}</span><span class="tag green">未命中 ${fmtN(d.not_matched)}</span>
       <span class="tag orange">无法确定 ${fmtN(d.indeterminate)}</span><span class="tag off">无效 ${fmtN(d.invalid)}</span>
@@ -1822,188 +1859,6 @@ function readSecretFields(keys) {
   return values;
 }
 
-let repTimer = null;
-const pad2 = n => String(n).padStart(2, '0');
-const fmtNow = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`; };
-async function reputation() {
-  if (repTimer) { clearInterval(repTimer); repTimer = null; }
-  const m = $('#main');
-  m.innerHTML = pageHead('IP 信誉', '本地攻击历史加权评分 · 超阈值自动封禁 · 白名单优先 · 封禁时长逐次递增',
-    `<button class="btn ghost" onclick="loadRep()">${ico('refresh')}刷新</button>`) + `
-  <div class="panel"><h3>信誉评分配置</h3>
-    <p class="hint">如需给正在封禁的 IP 加白，请先点击「解封」，再点击「加白」。解封后进入临时赦免期，加白后可在「黑白名单」查看。</p>
-    <div class="toolbar">
-      <label class="hint">状态</label>
-      <select id="rep-enabled"><option value="on">启用</option><option value="off">关闭</option></select>
-      <label class="hint">统计窗口</label><input id="rep-window" type="number" min="1" max="168" style="width:70px"> 小时
-      <label class="hint">封禁阈值</label><input id="rep-threshold" type="number" min="1" style="width:80px"> 分
-      <label class="hint">首次封禁</label><input id="rep-ttl" type="number" min="1" style="width:80px"> 分钟
-      <label class="hint">封禁上限</label><input id="rep-maxttl" type="number" min="1" style="width:90px"> 分钟
-      <button class="btn" onclick="saveRepConfig()">保存</button>
-    </div>
-    <p class="hint">评分权重：CRITICAL×3 / WARNING×2 / 其它×1，仅统计真实攻击检测（WAF/响应/CC/语义），不含处置动作。达到阈值自动封禁，重复封禁时长按 2 倍递增直至上限；白名单 IP 永不自动封禁；人工解封后赦免一个窗口期。修改即时生效。</p>
-  </div>
-  <details class="panel"><summary>IP 情报源 <span id="intel-threat" class="hint"></span></summary>
-    <div class="toolbar">
-      <span id="intel-geo" class="hint"></span>
-      <span id="intel-idc" class="hint"></span>
-      <span id="intel-tor" class="hint"></span>
-      <button class="btn ghost" onclick="intelRefresh()">${ico('refresh')}刷新情报</button>
-    </div>
-    <p class="hint">国内省市和运营商优先使用 ip2region。国家、海外城市坐标和可选 ASN 使用 DB-IP Lite。更换离线库后需重启 WAF。</p>
-    <div class="toolbar" style="margin-top:10px">
-      <label class="hint">付费情报</label>
-      <select id="intel-provider"><option value="off">关闭</option><option value="generic">通用 JSON 接口</option></select>
-      <button class="btn" onclick="saveIntel()">保存</button>
-      <button class="btn ghost" onclick="testIntel()">测试连通</button>
-    </div>
-    <div class="form-grid">
-      ${secretField('intel_api_key', 'API Key（Bearer）')}
-      ${secretField('intel_api_url', '接口地址（含 {ip}）')}
-    </div>
-    <p class="hint">可选接入第三方威胁情报（代理/VPN/Tor/僵尸网络/扫描器等标签）。通用接口需返回 JSON，URL 用 <code>{ip}</code> 占位待查 IP，密钥以 Bearer 头发送；识别 proxy/vpn/tor/botnet/malicious/scanner/hosting 等布尔字段与 tags 数组、threat_score/risk_score 评分。默认关闭，零密钥可运行；结果按 IP 缓存 24 小时。仅作展示标签，不参与自动封禁。</p>
-    <div id="intel-test-result"></div>
-  </details>
-  <div class="panel"><h3>IP 裁决查询</h3>
-    <div class="toolbar">
-      <input id="rep-lookup-ip" placeholder="输入 IP，如 1.2.3.4" style="min-width:min(100%,220px)">
-      <button class="btn" onclick="repLookup()">${ico('search')}查询</button>
-    </div>
-    <div id="rep-lookup-result"></div>
-  </div>
-  <div class="panel table-panel"><table>
-  <thead><tr><th>IP</th><th>评分</th><th>封禁次数</th><th>状态</th><th>封禁到期</th><th>原因</th><th>操作</th></tr></thead>
-  <tbody id="rep-body"></tbody></table></div>`;
-  try {
-    const s = await api('/api/settings');
-    $('#rep-enabled').value = s.reputation_enabled || 'on';
-    $('#rep-window').value = s.rep_window || 24;
-    $('#rep-threshold').value = s.rep_threshold || 30;
-    $('#rep-ttl').value = s.rep_ban_ttl || 60;
-    $('#rep-maxttl').value = s.rep_max_ttl || 1440;
-    $('#intel-provider').value = s.intel_provider || 'off';
-    for (const key of INTEL_SECRET_KEYS) setSecretField(key, s[key + '_configured'] === 'true');
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
-  loadRep();
-  loadIntel();
-  repTimer = setInterval(loadRep, 10000);
-}
-async function loadIntel() {
-  const g = $('#intel-geo'), idc = $('#intel-idc'), tor = $('#intel-tor');
-  if (!g) return;
-  try {
-    const s = await api('/api/intel/status');
-    const dot = ok => ok ? '<span class="tag green">已加载</span>' : '<span class="tag">未加载</span>';
-    g.innerHTML = `地理 ${dot(s.geo_country)} 城市 ${dot(s.geo_city)} ASN ${dot(s.geo_asn)} ip2region ${dot(s.geo_xdb)}`;
-    idc.innerHTML = `IDC CIDR <b>${s.idc.count}</b> 条 · ${esc(s.idc.source)} · ${esc(s.idc.updated)}`;
-    tor.innerHTML = `Tor 出口 <b>${s.tor.count}</b> 个 · ${esc(s.tor.source)} · ${esc(s.tor.updated)}`;
-    const th = $('#intel-threat');
-    if (th && s.threat) th.innerHTML = s.threat.enabled
-      ? `<span class="tag green">付费情报已启用</span> 缓存 ${s.threat.cache_size} 条`
-      : '<span class="tag">付费情报未启用</span>';
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
-}
-async function saveIntel() {
-  const secrets = readSecretFields(INTEL_SECRET_KEYS);
-  try {
-    await api('/api/settings', {method: 'PUT', body: {
-      intel_provider: $('#intel-provider').value,
-      ...secrets,
-    }});
-    for (const [key, value] of Object.entries(secrets)) setSecretField(key, !!value);
-    toast('付费情报配置已保存，即时生效'); loadIntel();
-  } catch (e) { toast(e.message, true); }
-}
-async function testIntel() {
-  const box = $('#intel-test-result');
-  const ip = ($('#rep-lookup-ip').value.trim()) || '8.8.8.8';
-  box.innerHTML = '<div class="hint" style="margin-top:8px">测试中…</div>';
-  try {
-    const d = await api('/api/intel/test?ip=' + encodeURIComponent(ip), {method: 'POST'});
-    if (!d.enabled) { box.innerHTML = `<div class="hint" style="margin-top:8px">${esc(d.message || '付费情报未启用，请先选择接口并填写密钥与 URL')}</div>`; return; }
-    const tags = (d.tags && d.tags.length) ? d.tags.map(t => `<span class="tag orange">${esc(t)}</span>`).join(' ') : '<span class="tag blue">无威胁标签</span>';
-    box.innerHTML = `<div class="toolbar" style="margin-top:8px"><span class="mono"><b>${esc(d.ip)}</b></span><span class="tag green">${esc(d.provider)}</span>${tags}<span class="hint">评分 ${d.score}</span></div>`;
-  } catch (e) { box.innerHTML = ''; toast(e.message, true); }
-}
-async function intelRefresh() {
-  try {
-    await api('/api/intel/refresh', {method: 'POST'});
-    toast('情报刷新已触发，后台拉取中…');
-    setTimeout(loadIntel, 4000);
-  } catch (e) { toast(e.message, true); }
-}
-async function loadRep() {
-  const tb = $('#rep-body');
-  if (!tb) return;
-  try {
-    const list = await api('/api/reputation');
-    const now = fmtNow();
-    tb.innerHTML = list.length ? list.map(r => {
-      const banned = r.banned_until && r.banned_until > now;
-      const pardoned = r.pardoned_until && r.pardoned_until > now;
-      const st = banned ? '<span class="tag red">封禁中</span>' : pardoned ? '<span class="tag green">已赦免</span>' : '<span class="tag blue">观察</span>';
-      return `<tr>
-        <td class="mono">${esc(r.ip)}</td>
-        <td class="mono"><b>${r.score}</b></td>
-        <td class="mono">${r.ban_count} 次</td>
-        <td>${st}</td>
-        <td class="mono">${esc(r.banned_until || '-')}</td>
-        <td class="url-cell" title="${esc(r.reason)}">${esc(r.reason || '-')}</td>
-        <td style="white-space:nowrap">
-          ${banned ? `<button class="btn ghost sm" onclick="repUnban('${esc(r.ip)}')">解封</button>` : ''}
-          <button class="btn ghost sm" title="${banned ? '请先解封，再加入白名单' : '加入 IP 白名单'}" ${banned ? 'disabled' : ''} onclick="repWhitelist('${esc(r.ip)}')">加白</button>
-        </td></tr>`;
-    }).join('') : emptyHTML(7, '暂无评分记录');
-  } catch (e) { if (e.message !== '未登录') toast(e.message, true); }
-}
-async function saveRepConfig() {
-  try {
-    await api('/api/settings', {method: 'PUT', body: {
-      reputation_enabled: $('#rep-enabled').value,
-      rep_window: $('#rep-window').value,
-      rep_threshold: $('#rep-threshold').value,
-      rep_ban_ttl: $('#rep-ttl').value,
-      rep_max_ttl: $('#rep-maxttl').value,
-    }});
-    toast('信誉配置已保存，即时生效'); loadRep();
-  } catch (e) { toast(e.message, true); }
-}
-async function repLookup() {
-  const ip = $('#rep-lookup-ip').value.trim();
-  if (!ip) return toast('请输入 IP', true);
-  const box = $('#rep-lookup-result');
-  try {
-    const d = await api('/api/reputation/lookup?ip=' + encodeURIComponent(ip));
-    const r = d.reputation;
-    const flags = [
-      d.whitelisted ? '<span class="tag green">白名单</span>' : '',
-      d.blacklisted ? '<span class="tag red">黑名单</span>' : '',
-      d.banned ? '<span class="tag red">自动封禁中</span>' : '',
-      d.idc ? `<span class="tag orange">IDC · ${esc(d.idc)}</span>` : '',
-      d.tor ? '<span class="tag red">Tor 出口</span>' : '',
-      ...(d.threat_tags || []).map(t => `<span class="tag orange">${esc(t)}</span>`),
-    ].filter(Boolean).join(' ') || '<span class="tag blue">无特殊标记</span>';
-    const geo = [...new Set([displayCountry(d.country_name, d.geo_country || d.country), d.region_name || d.region, d.city].filter(Boolean))].map(esc).join(' / ') || '未知';
-    const asn = d.asn ? `AS${d.asn} ${esc(d.asn_org || '')}` : '未知';
-    const isp = d.isp ? ` · ${esc(d.isp)}` : '';
-    const threat = d.threat_provider ? `<div class="hint">付费情报 ${esc(d.threat_provider)} · 威胁评分 ${d.threat_score} · 标签 ${(d.threat_tags || []).map(esc).join(', ') || '无'}</div>` : '';
-    box.innerHTML = `<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
-      <div class="toolbar"><span class="mono"><b>${esc(d.ip)}</b></span>${flags}</div>
-      <div class="hint">地理 ${geo}${isp} · ASN ${asn} · 累计攻击 ${d.attack_count} 次</div>
-      ${threat}
-      ${r ? `<div class="hint">评分 ${r.score} · 封禁 ${r.ban_count} 次 · 到期 ${esc(r.banned_until || '-')} · 赦免至 ${esc(r.pardoned_until || '-')}</div>` : '<div class="hint">暂无信誉记录</div>'}
-    </div>`;
-  } catch (e) { box.innerHTML = ''; toast(e.message, true); }
-}
-async function repUnban(ip) {
-  try { await api('/api/reputation/' + encodeURIComponent(ip), {method: 'DELETE'}); toast('已解封 ' + ip); loadRep(); }
-  catch (e) { toast(e.message, true); }
-}
-async function repWhitelist(ip) {
-  try { await api('/api/ips', {method: 'POST', body: {kind: 'white', ip, note: '信誉赦免加白'}}); toast('已加入白名单 ' + ip); loadRep(); }
-  catch (e) { toast(e.message, true); }
-}
-
 /* ---------------- 安全设置 ---------------- */
 async function settings() {
   const m = $('#main');
@@ -2035,9 +1890,9 @@ async function settings() {
     <a class="ops-link" href="#/alerts">配置告警订阅与查看投递</a>
     <div class="toolbar">
       <select id="alert-enabled"><option value="off">关闭</option><option value="on">启用</option></select>
-      <label class="hint">阈值</label><input id="alert-threshold" type="number" min="1" style="width:80px"> 次
-      <label class="hint">窗口</label><input id="alert-window" type="number" min="10" style="width:70px"> 秒
-      <label class="hint">冷却</label><input id="alert-cooldown" type="number" min="10" style="width:80px"> 秒
+      <label class="toolbar-field"><span class="hint">阈值（次）</span><input id="alert-threshold" type="number" min="1"></label>
+      <label class="toolbar-field"><span class="hint">窗口（秒）</span><input id="alert-window" type="number" min="10"></label>
+      <label class="toolbar-field"><span class="hint">冷却（秒）</span><input id="alert-cooldown" type="number" min="10"></label>
     </div>
     <div class="form-grid">
       ${secretField('alert_webhook', '通用 Webhook（POST JSON）')}
@@ -2050,9 +1905,11 @@ async function settings() {
   </div>
   <div class="panel"><h3>自定义拦截页面</h3>
     <p class="hint" style="margin-bottom:10px">支持占位符：{{REQ_ID}} {{REASON}} {{CLIENT_IP}} {{DOMAIN}} {{TIME}} {{RULE_ID}}，留空使用默认页面。</p>
-    <textarea id="block-page" style="width:100%;min-height:180px;font-family:var(--mono);font-size:12px"></textarea>
-    <div style="margin-top:12px;display:flex;gap:10px"><button class="btn" onclick="saveBlockPage()">保存</button>
-    <button class="btn ghost" onclick="previewBlock()">预览</button></div>
+    <textarea id="block-page" disabled style="width:100%;min-height:180px;font-family:var(--mono);font-size:12px"></textarea>
+    <div style="margin-top:12px;display:flex;gap:10px"><button class="btn" id="block-save" disabled onclick="saveBlockPage()">保存</button>
+    <button class="btn ghost" id="block-preview" disabled onclick="previewBlock()">预览</button>
+    <button class="btn ghost" id="block-retry" hidden>重新读取拦截页</button></div>
+    <p id="block-status" role="status" class="hint">正在读取拦截页…</p>
   </div>
   <div class="panel"><h3>Bot 来源和行为</h3>
     <label class="check"><input id="bot-verify-crawlers" type="checkbox">使用官方网段验证 Googlebot 和 Bingbot</label>
@@ -2077,14 +1934,14 @@ async function settings() {
   </div>
   <div class="panel"><h3>请求体缓冲上限</h3>
     <div class="toolbar">
-      <label class="hint">上限</label><input id="body-inspect-kb" type="number" min="64" max="102400" style="width:120px"> KB
+      <label class="toolbar-field"><span class="hint">上限（KB）</span><input id="body-inspect-kb" type="number" min="64" max="102400"></label>
       <button class="btn" onclick="saveBodyInspect()">保存</button>
     </div>
     <p class="hint">默认 2048 KB，范围 64–102400 KB。通用请求体大小还受完整送检上限约束。</p>
   </div>
   <div class="panel"><h3>请求体完整送检上限</h3>
     <div class="toolbar">
-      <label class="hint">送检</label><input id="body-scan-kb" type="number" min="16" max="1024" style="width:120px"> KB
+      <label class="toolbar-field"><span class="hint">送检（KB）</span><input id="body-scan-kb" type="number" min="16" max="1024"></label>
       <button class="btn" onclick="saveBodyScan()">保存</button>
     </div>
     <p class="hint">默认 16 KB，范围 16–1024 KB。通用上限取两项上限的较小值。大文件接口可在「防护站点 → 上传策略」配置。超限返回 413，压缩请求体返回 415。</p>
@@ -2097,14 +1954,34 @@ async function settings() {
     <p class="hint">默认已允许：x-www-form-urlencoded、multipart/form-data、multipart/related、text/xml、application/xml、application/soap+xml、application/json、application/cloudevents+json、application/cloudevents-batch+json。若业务提交 text/plain 等类型请求体被拦截（规则 920420 请求体类型不受支持），在此追加即可放行该类型。逗号分隔，最多 32 项；保存会重建检测引擎（约 1 秒）并即时生效，追加的类型越多、可绕过的协议面越宽，按需最小化。</p>
   </div>`;
   const semanticMode = $('#sem-mode');
+  const request = api('/api/settings');
+  const editor = $('#block-page');
+  const retry = $('#block-retry');
+  async function loadTemplate(settingsRequest) {
+    retry.hidden = true;
+    $('#block-status').textContent = '正在读取拦截页…';
+    try {
+      const data = await settingsRequest;
+      if (!editor.isConnected) return;
+      if (typeof data?.block_page !== 'string') throw new Error('响应缺少模板');
+      editor.value = data.block_page;
+      editor.disabled = $('#block-save').disabled = $('#block-preview').disabled = false;
+      $('#block-status').textContent = '';
+    } catch (e) {
+      if (!editor.isConnected || e.message === '未登录') return;
+      $('#block-status').textContent = '无法读取拦截页：' + e.message;
+      retry.hidden = false;
+    }
+  }
+  retry.onclick = () => loadTemplate(api('/api/settings'));
+  void loadTemplate(request);
   try {
-    const s = await api('/api/settings');
+    const s = await request;
     if (!semanticMode.isConnected) return;
     semanticMode.value = s.semantic_mode || 'observe';
     $('#geo-mode').value = s.geoip_mode || 'off';
     $('#geo-countries').value = s.geoip_countries || '';
     $('#geo-status').textContent = s.geoip_available === 'true' ? 'IP 地域 库已加载' : 'IP 地域 库未加载，功能不可用';
-    $('#block-page').value = s.block_page || '';
     $('#trusted-proxies').value = s.trusted_proxies || '';
     $('#retention').value = s.log_retention_days || 30;
     $('#alert-enabled').value = s.alert_enabled || 'off';
@@ -2147,15 +2024,55 @@ async function initProgramUpdate(panel) {
   const source = panel.querySelector('select');
   const feedback = panel.querySelector('[role=status]');
   const lastResult = panel.querySelector('[data-update-last-result]');
+  const retirement = panel.querySelector('[data-upgrade-retirement]');
+  const refresh = panel.querySelector('[data-upgrade-refresh]');
   const active = () => panel.isConnected && currentAccount === account;
   const pendingKey = 'niubwaf.program-update.pending';
   const current = panel.querySelector('[data-update-current]');
-  let capabilities, release, busy = false, queued = false;
+  let capabilities, release, busy = false, queued = false, refreshing = false;
   const render = () => {
-    check.disabled = busy || queued || !capabilities?.can_check;
-    install.disabled = busy || queued || !capabilities?.can_install || !release?.can_apply;
+    check.disabled = busy || queued || refreshing || !capabilities?.can_check;
+    install.disabled = busy || queued || refreshing || !capabilities?.can_install || !release?.can_apply;
     install.textContent = release?.can_apply ? '升级至 ' + release.version : '立即升级';
     source.disabled = busy || queued;
+    if (refresh) refresh.disabled = busy || queued || refreshing;
+  };
+  const loadCapabilities = async () => {
+    refreshing = true;
+    render();
+    try {
+      const data = await api('/api/program-update');
+      if (!active()) return;
+      capabilities = data;
+      const status = data.hot_upgrade;
+      if (!retirement) return;
+      if (status?.state !== 'available') {
+        retirement.textContent = status?.state === 'disabled' ? '进程热升级未启用。' : '热升级退役状态不可用。';
+        return;
+      }
+      const workers = (status.retiring || []).map(worker => {
+        const open = worker.open_connections == null ? '连接数不可用' : `${worker.open_connections} 条连接`;
+        return `PID ${worker.pid}（已退役 ${worker.elapsed_seconds} 秒，${open}）`;
+      });
+      const limit = status.retiring_count >= status.retiring_limit ? '已达到上限，排空后可重试升级。' : '';
+      retirement.textContent = [`退役工作进程 ${status.retiring_count} / ${status.retiring_limit}。`, limit, workers.join('、')].filter(Boolean).join(' ');
+    } catch (error) {
+      capabilities = undefined;
+      if (active() && retirement) retirement.textContent = '无法读取退役状态，请刷新重试。';
+      throw error;
+    } finally {
+      refreshing = false;
+      if (active()) render();
+    }
+  };
+  if (refresh) refresh.onclick = async () => {
+    if (!active() || refresh.disabled) return;
+    try {
+      await loadCapabilities();
+      if (active()) feedback.textContent = capabilities.reason || '';
+    } catch (error) {
+      if (active()) feedback.textContent = error.message;
+    }
   };
   const track = async job => {
     queued = true;
@@ -2231,7 +2148,11 @@ async function initProgramUpdate(panel) {
         feedback.textContent = [resultText, installReason].filter(Boolean).join(' ');
       }
     } catch (error) {
-      if (active()) feedback.textContent = error.message;
+      if (active()) {
+        const platform = body.source === 'gitee' ? 'Gitee' : 'GitHub';
+        const detail = error.name === 'TypeError' ? '无法连接管理台，请检查浏览器网络连接后重试。' : error.message;
+        feedback.textContent = platform + '：' + detail;
+      }
     } finally {
       busy = false;
       if (active()) render();
@@ -2240,7 +2161,7 @@ async function initProgramUpdate(panel) {
   check.onclick = () => void action(false);
   install.onclick = () => void action(true);
   try {
-    capabilities = await api('/api/program-update');
+    await loadCapabilities();
     if (!active()) return;
     current.textContent = capabilities.current;
     const previous = capabilities.last_result;
@@ -2269,7 +2190,11 @@ async function operations() {
   <div class="panel">
     <h3>运行信息</h3>
     <dl id="ops-runtime" class="runtime-info">
-      <div><dt>NiuB WAF 版本</dt><dd id="ops-version">—</dd></div>
+      <div><dt>当前程序版本</dt><dd id="ops-version">—</dd></div>
+      <div><dt>当前生效配置来源</dt><dd id="ops-config">—</dd></div>
+      <div><dt>配置历史</dt><dd id="ops-history"><button class="btn ghost sm" type="button">查看版本</button></dd></div>
+      <div><dt>配置发布时间</dt><dd id="ops-published">—</dd></div>
+      <div><dt>最近检查</dt><dd id="ops-checked">—</dd></div>
       <div><dt>OWASP CRS</dt><dd id="ops-crs">—</dd></div>
       <div><dt>IP 地域 国家库</dt><dd id="ops-geo">—</dd></div>
     </dl>
@@ -2289,6 +2214,10 @@ async function operations() {
         <option value="github">海外（GitHub）</option>
       </select>
       <span>当前版本 <strong data-update-current>—</strong></span>
+    </div>
+    <div class="toolbar">
+      <span class="hint" data-upgrade-retirement aria-live="polite">正在读取退役状态…</span>
+      <button class="btn ghost sm" type="button" data-upgrade-refresh disabled>刷新退役状态</button>
     </div>
     <p class="inspection-feedback" data-update-last-result aria-live="polite" hidden></p>
     <p class="inspection-feedback" role="status">正在读取程序更新状态…</p>
@@ -2333,7 +2262,7 @@ async function operations() {
   <div class="panel"><h3>Prometheus 指标</h3>
     ${secretField('metrics_token', '抓取令牌')}
     <div class="toolbar">
-      <button class="btn" onclick="saveMetrics()">保存</button>
+      <button class="btn" id="metrics-save" disabled onclick="saveMetrics()">保存</button>
       <button class="btn ghost" onclick="copyScrape()">复制抓取配置</button>
     </div>
     <p class="hint">抓取端点 <code>/metrics</code>（管理端口，默认 9443）。已配置令牌时，请将令牌填入 Prometheus 抓取配置。清除令牌后仅允许环回地址访问。指标含请求量与时延直方图、攻击计数、上游健康与排队、超时和拒绝数、信誉封禁数、响应字节与 Go 运行时。</p>
@@ -2346,8 +2275,8 @@ async function operations() {
     <p class="hint">采集器通过 Bearer 令牌读取 <code>/audit/events?after_id=0</code>，使用返回的 <code>X-NiuB-Audit-Next-ID</code> 继续采集。</p>
     <div class="toolbar">
       <input id="audit-token" type="password" autocomplete="new-password" placeholder="新采集令牌">
-      <button class="btn" id="audit-feed-enable">保存令牌</button>
-      <button class="btn ghost" id="audit-feed-disable">停用</button>
+      <button class="btn" id="audit-feed-enable" disabled>保存令牌</button>
+      <button class="btn ghost" id="audit-feed-disable" disabled>停用</button>
       <span class="hint" id="audit-feed-state"></span>
     </div>
   </div>
@@ -2365,37 +2294,44 @@ async function operations() {
     <div class="toolbar" style="margin-top:10px"><button class="btn" id="config-preview-btn" onclick="previewConfigImport()">预览导入</button><span class="hint">必须先预览，应用时会校验包、目标和预览摘要。</span></div>
     <div id="config-preview" style="margin-top:12px"></div>
   </div>
-  <div class="panel"><h3>数据备份（SQLite 热备份）</h3>
-    <div class="toolbar">
-      <button class="btn" onclick="doBackup()">立即备份</button>
-      <button class="btn ghost" onclick="loadBackups()">刷新列表</button>
-      <span id="backup-status" class="hint"></span>
-    </div>
-    <div id="backup-list" class="hint" style="margin-top:10px"></div>
-    <p class="hint">服务每 6 小时自动备份一次，保留最近 7 份，存放于 data/backups/。备份使用 VACUUM INTO 生成一致性副本，可在运行中安全执行；恢复时停止服务后用备份文件替换 data/niubwaf.db 再启动。</p>
-  </div>`;
+  ${backupPanel.html}`;
   const runtime = $('#ops-runtime');
   void initProgramUpdate($('#program-update'));
   restoreConfigImportUI();
   inspectionSnapshot = null;
   void loadInspections();
-  const settingsRequest = api('/api/settings').then(settings => {
-    if (runtime.isConnected) {
-      INSPECT_FIELDS.forEach(([key, , fallback]) => { $('#' + key).value = settings[key] ?? fallback; });
-      $('#inspection-save').disabled = false;
-      inspectionFeedback('', false, '#inspection-settings-status');
+  const history = $('#ops-history');
+  let currentVersion;
+  history.querySelector('button').onclick = () => showRuntimeVersions(history, currentVersion);
+  async function loadSection(url, status, label, render) {
+    status.textContent = '正在读取' + label + '…';
+    try {
+      const data = await api(url);
+      if (!runtime.isConnected) return;
+      status.textContent = '';
+      render(data);
+    } catch (e) {
+      if (!runtime.isConnected || e.message === '未登录') return;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn ghost sm';
+      retry.textContent = '重试';
+      retry.onclick = () => loadSection(url, status, label, render);
+      status.replaceChildren('无法读取' + label + '：' + e.message + ' ', retry);
     }
-    return settings;
-  }).catch(e => {
-    if (runtime.isConnected && e.message !== '未登录') {
-      inspectionFeedback('无法读取巡检设置，请重新打开运行维护。', true, '#inspection-settings-status');
-    }
-    throw e;
-  });
-  try {
-    const [stats, settings, auditFeed] = await Promise.all([api('/api/stats'), settingsRequest, api('/api/audit/feed')]);
-    if (!runtime.isConnected) return;
+  }
+  const statsRequest = loadSection('/api/stats', $('#ops-version'), '运行信息', stats => {
     $('#ops-version').textContent = stats.version === 'dev' ? '开发构建' : (stats.version || '未标记');
+    const config = stats.runtime_config;
+    currentVersion = config?.version;
+    if (config) {
+      const active = config.version ? (config.program_version || '来源版本未记录') : '尚无生效配置';
+      const status = $('#ops-config');
+      status.textContent = config.error ? active + ' · ' + config.error + '，请检查服务日志' : active;
+      if (config.error) status.setAttribute('role', 'alert');
+      $('#ops-published').textContent = config.version ? new Date(config.published_at).toLocaleString() : '—';
+      $('#ops-checked').textContent = new Date(config.checked_at).toLocaleString();
+    }
     $('#ops-crs').textContent = stats.crs_version || '—';
     $('#ops-geo').textContent = (stats.geoip_available || inspectionSnapshot?.active_geo_bundle) ? '已加载' : '未加载';
     const responseCounts = stats.response_inspection || {};
@@ -2403,15 +2339,19 @@ async function operations() {
       range:'分段下载（仅响应头）',media_type:'其他类型（仅响应头）',encoding:'其他编码（仅响应头）',decode_error:'解码失败',read_error:'读取失败',engine_error:'检测未完成'};
     $('#ops-response').innerHTML = Object.entries(responseLabels).filter(([key]) => responseCounts[key] > 0)
       .map(([key, label]) => `<div><dt>${label}</dt><dd>${fmtN(responseCounts[key])}</dd></div>`).join('') || '<div class="hint">暂无检测记录</div>';
+  });
+  const settingsRequest = loadSection('/api/settings', $('#inspection-settings-status'), '巡检和指标设置', settings => {
+    INSPECT_FIELDS.forEach(([key, , fallback]) => { $('#' + key).value = settings[key] ?? fallback; });
     setSecretField('metrics_token', settings.metrics_token_configured === 'true');
+    $('#inspection-save').disabled = $('#metrics-save').disabled = false;
+  });
+  const auditRequest = loadSection('/api/audit/feed', $('#audit-feed-state'), '审计采集状态', auditFeed => {
     $('#audit-feed-state').textContent = auditFeed.enabled ? '采集已开启' : '采集已关闭';
     $('#audit-feed-enable').onclick = () => configureAuditFeed($('#audit-token').value.trim(), true);
     $('#audit-feed-disable').onclick = () => configureAuditFeed('', false);
-    await loadBackups();
-  } catch (e) {
-    if (!runtime.isConnected || e.message === '未登录') return;
-    toast(e.message, true);
-  }
+    $('#audit-feed-enable').disabled = $('#audit-feed-disable').disabled = false;
+  });
+  await Promise.all([statsRequest, settingsRequest, auditRequest, backupPanel.refresh()]);
 }
 
 async function configureAuditFeed(token, enable) {
@@ -2519,24 +2459,24 @@ function renderConfigImportPreview(preview) {
   const deleteTotal = configDeleteTotal(preview);
   const resourceName = {sites: '站点', settings: '设置', custom_rules: '自定义规则', exclusions: '规则豁免', ip_lists: 'IP 名单'};
   const boundedNote = (shown, total) => total > shown ? `仅展示前 ${shown} 条，共 ${total} 条。` : '';
-  box.innerHTML = `<div class="panel" style="padding:12px;overflow:auto">
+  box.innerHTML = `<div class="panel config-preview-panel">
     <h3>导入预览 · ${esc(preview.mode || configImportPreviewMode)}</h3>
     <p class="hint">diff 与 deletions 各最多展示 100 条；删除确认数以完整统计为准，不受展示上限影响。</p>
-    <table><thead><tr><th>资源</th><th>新增</th><th>更新</th><th>跳过</th><th>删除</th><th>不变</th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>资源</th><th>新增</th><th>更新</th><th>跳过</th><th>删除</th><th>不变</th></tr></thead><tbody>
       ${stats.map(([key, stat]) => `<tr><td>${esc(resourceName[key] || key)}</td><td>${fmtN(stat.create)}</td><td>${fmtN(stat.update)}</td><td>${fmtN(stat.skip)}</td><td>${fmtN(stat.delete)}</td><td>${fmtN(stat.unchanged)}</td></tr>`).join('') || emptyHTML(6, '暂无统计')}
-    </tbody></table>
+    </tbody></table></div>
     <div class="sub-h" style="margin-top:12px">Warnings</div>
     ${warnings.length ? `<ul class="hint">${warnings.slice(0, 50).map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : '<p class="hint">无</p>'}
     <div class="sub-h" style="margin-top:12px">Diff（${diff.length}）</div>
     <p class="hint">${preview.diff_truncated ? '服务端 diff 已截断；统计与 deletions 仍完整。' : ''}${boundedNote(Math.min(diff.length, 100), diff.length)}</p>
-    <table><thead><tr><th>资源</th><th>动作</th><th>自然键</th><th>变化字段</th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>资源</th><th>动作</th><th>自然键</th><th>变化字段</th></tr></thead><tbody>
       ${diff.slice(0, 100).map(d => `<tr><td>${esc(resourceName[d.resource] || d.resource)}</td><td>${esc(d.action)}</td><td class="mono">${esc(d.key)}</td><td>${(d.fields || []).map(f => esc(f)).join(', ') || '-'}</td></tr>`).join('') || emptyHTML(4, '无配置差异')}
-    </tbody></table>
+    </tbody></table></div>
     <div class="sub-h" style="margin-top:12px">Deletions（${deletions.length}）· 删除总数 ${deleteTotal}</div>
     <p class="hint">${boundedNote(Math.min(deletions.length, 100), deletions.length)}</p>
-    <table><thead><tr><th>资源</th><th>将删除的自然键</th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>资源</th><th>将删除的自然键</th></tr></thead><tbody>
       ${deletions.slice(0, 100).map(d => `<tr><td>${esc(resourceName[d.resource] || d.resource)}</td><td class="mono">${esc(d.key)}</td></tr>`).join('') || emptyHTML(2, '无删除项')}
-    </tbody></table>
+    </tbody></table></div>
     ${preview.mode === 'replace' ? `<div class="panel" style="padding:12px;margin-top:12px">
       <label class="check"><input id="config-replace-confirm" type="checkbox"> 我明确确认使用 replace，并同意删除预览列出的 ${deleteTotal} 条目标配置</label>
       <div class="form-row" style="margin-top:10px"><label>输入准确删除总数以确认（${deleteTotal}）</label><input id="config-delete-count" type="number" min="0" step="1" placeholder="请输入 ${deleteTotal}"></div>
@@ -2577,6 +2517,11 @@ async function applyConfigImport() {
       configImportRevision++;
       configImportPreview = null;
       configImportPreviewMode = '';
+      if (e.saved) {
+        if (box) box.textContent = e.message;
+        toast(e.message, true);
+        return;
+      }
       if (box) box.textContent = '目标配置已在预览后变化（409），原预览已失效，请重新预览后再应用。';
       toast('目标配置已变化，请重新预览', true);
     } else toast(e.message, true);
@@ -2619,8 +2564,8 @@ let geoDataAction = null;
 let geoDataRevision = 0;
 let inspectionRunRevision = 0;
 let inspectionReadSequence = 0;
-function inspectionTime(value) {
-  if (!value || String(value).startsWith('0001-')) return '尚未运行';
+function inspectionTime(value, empty = '尚未运行') {
+  if (!value || String(value).startsWith('0001-')) return empty;
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString();
 }
@@ -2632,7 +2577,12 @@ function inspectionFeedback(message, error = false, selector = '#inspection-feed
 }
 function updateInspectionStatus() {
   const running = $('#inspection-running'), last = $('#inspection-last'), btn = $('#inspection-run');
-  if (running) { running.textContent = inspectionRunning ? '巡检中' : '待命'; running.className = 'tag ' + (inspectionRunning ? 'orange' : 'blue'); }
+  const busy = inspectionRunning || inspectionSnapshot?.tasks?.some(t => t.name === 'monitor.inspect' && t.running);
+  const count = inspectionSnapshot?.findings?.length || 0;
+  if (running) {
+    running.textContent = (busy ? '巡检中' : '待命') + (count ? ` · ${count} 项活动发现` : '');
+    running.className = 'tag ' + (busy || count ? 'orange' : 'blue');
+  }
   if (last && inspectionSnapshot) last.textContent = '最近巡检：' + inspectionTime(inspectionSnapshot.last_run);
   if (btn) { btn.setAttribute('aria-disabled', String(inspectionRunning)); btn.textContent = inspectionRunning ? '巡检中…' : '立即巡检'; }
 }
@@ -2657,18 +2607,27 @@ function renderGeoDataUpdate() {
   $('#geo-data-install-slot').hidden = !available;
   install.disabled = !canInstall || !!geoDataAction;
   install.textContent = selection.version && !selection.xdb_version ? '更新至 ' + selection.version : '更新 IP 离线库';
-  const status = ['生效版本：' + (active || '未知')];
+  const status = [];
   if (geoDataAction) status.push(geoDataAction === 'install' ? '正在下载、校验并切换…' : '正在检查更新…');
   if (update) {
-    status.push('最近检查：' + inspectionTime(update.last_check));
-    if (selection.version) status.push('可用新版：' + selection.version);
-    else if (update.latest) status.push('当前已是最新可用版本');
-    if (update.error) status.push('操作失败：' + update.error);
+    status.push('最近检查：' + inspectionTime(update.last_check, '尚未检查'));
+    const findings = inspectionSnapshot.findings || [];
+    function provider(name, current, latest, newer, error, ageKind) {
+      const parts = [name + ' 生效版本：' + current];
+      if (error) parts.push('更新失败：' + error);
+      if (newer) parts.push('可用新版：' + newer);
+      else if (!error && latest) parts.push(current === latest ? '与上游版本一致' : '上游版本：' + latest);
+      else if (!error) parts.push('尚未确认上游版本');
+      if (findings.some(f => f.kind === ageKind + '_stale')) parts.push('最近巡检：本地库已过期');
+      else if (findings.some(f => f.kind === ageKind + '_age_warning')) parts.push('最近巡检：本地库即将超龄');
+      status.push(parts.join(' · '));
+    }
+    provider('DB-IP Lite', active || '未记录', update.latest, selection.version, update.error, 'geoip');
     if (available && !canInstall) status.push('在线安装需要配置签名镜像和可信公钥');
     if (update.xdb) {
-      status.push('ip2region：' + (update.xdb.active?.slice(0, 12) || '未记录在线版本'));
-      if (selection.xdb_version) status.push('ip2region 可用新版：' + selection.xdb_version.slice(0, 12));
-      if (update.xdb.error) status.push('ip2region 更新失败：' + update.xdb.error);
+      const x = update.xdb;
+      const current = x.active?.slice(0, 12) || (x.loaded_digest ? '本地库 ' + x.loaded_digest.slice(0, 12) : '未记录');
+      provider('ip2region', current, x.latest?.slice(0, 12), selection.xdb_version?.slice(0, 12), x.error, 'ip2region');
     }
   }
   geoUpdate.textContent = status.join('\n');
@@ -2704,7 +2663,9 @@ async function runGeoDataAction(install) {
     } else {
       renderInspectionSnapshot(snapshot);
     }
-    toast(install ? (xdb_version ? 'IP 离线库已更新' : 'IP 离线库 ' + version + ' 已生效') : 'IP 离线库检查完成');
+    const partial = snapshot.geo_update?.error || snapshot.geo_update?.xdb?.error;
+    if (partial) toast('有更新源报告失败，请查看各库状态', true);
+    else toast(install ? (xdb_version ? 'IP 离线库已更新' : 'IP 离线库 ' + version + ' 已生效') : 'IP 离线库检查完成');
   } catch (e) {
     if (currentAccount !== account || $('#inspection-geo-update') !== panel) return;
     toast(e.message, true);
@@ -2714,6 +2675,42 @@ async function runGeoDataAction(install) {
     renderGeoDataUpdate();
   }
 }
+const inspectionLabels = {
+  'cert.issue': '证书签发', 'geo.update': '地域库更新', 'geo.follow': '地域库同步', 'install.report': '装机统计上报',
+  'monitor.inspect': '运行巡检', 'config.sync': '配置同步', 'maintenance.logs': '日志清理', 'maintenance.sessions': '会话清理',
+  'maintenance.backup': '数据库备份', 'proxy.reload': '代理配置加载', 'proxy.qps': '实时请求统计', 'proxy.analytics': '流量统计写入',
+  'proxy.limiter': '限流记录清理', 'proxy.health': '上游健康检查', 'proxy.attack-alerts': '攻击告警', 'proxy.shield-alerts': '防护告警',
+  'proxy.reputation': '信誉数据更新', geo_update_failed: '地域库更新失败', geoip_missing: '地域库缺失', geoip_stale: 'GeoIP 库已过期',
+  ip2region_stale: 'ip2region 库已过期', geoip_age_warning: 'GeoIP 库即将超龄', ip2region_age_warning: 'ip2region 库即将超龄',
+  certificate_expiry: '证书有效期', upstream_down: '上游不可用', disk_space: '磁盘空间不足', backup_failed: '备份失败', backup_stale: '备份超期',
+  'database backup': '数据库备份', 'proxy default certificate': '代理默认证书', 'admin certificate': '管理端证书',
+  certificate: '证书', sites: '站点', upstream: '上游服务', disk: '磁盘', backup: '备份', geo: '地域库',
+  log_capacity: '日志存储', notify: '告警通知', state: '巡检状态',
+};
+function inspectionLabel(value) { return Object.hasOwn(inspectionLabels, value) ? inspectionLabels[value] : value; }
+const inspectionTaskTiming = {
+  'cert.issue': '有待办时处理，每 1 分钟检查',
+  'config.sync': '每 5 秒检查',
+  'geo.follow': '通常每 1 秒检查，失败时延长间隔',
+  'geo.update': '启用后启动时检查，通常每 24 小时',
+  'intel.idc': '启动时刷新，之后每 24 小时',
+  'intel.spamhaus_drop': '启动时刷新，之后每 2 小时',
+  'intel.tor': '启动时刷新，之后每 1 小时',
+  'maintenance.backup': '启动时执行，之后每 6 小时',
+  'maintenance.logs': '启动时检查，之后每 6 小时',
+  'maintenance.sessions': '启动时清理，之后每 6 小时',
+  'monitor.inspect': '按巡检间隔，默认 60 秒',
+  'program.update-audit': '每 5 秒检查，有排队任务时处理',
+  'proxy.analytics': '每 1 分钟写入',
+  'proxy.attack-alerts': '每 5 秒检查，满足告警条件时发送',
+  'proxy.health': '每 5 秒检查',
+  'proxy.limiter': '每 5 分钟清理',
+  'proxy.qps': '每 1 秒更新',
+  'proxy.reload': '每 30 秒检查，配置保存可触发',
+  'proxy.reputation': '每 1 分钟检查',
+  'proxy.shield-alerts': '每 15 秒处理待发告警',
+};
+
 function renderInspectionSnapshot(snapshot) {
   inspectionSnapshot = snapshot || {last_run: '', findings: [], errors: []};
   const geoBadge = $('#ops-geo');
@@ -2724,20 +2721,44 @@ function renderInspectionSnapshot(snapshot) {
   if (!box) return;
   const findings = Array.isArray(inspectionSnapshot.findings) ? inspectionSnapshot.findings : [];
   const errors = Array.isArray(inspectionSnapshot.errors) ? inspectionSnapshot.errors : [];
+  const tasks = Array.isArray(inspectionSnapshot.tasks)
+    ? inspectionSnapshot.tasks.filter(task => task.name !== "install.report") : [];
   box.setAttribute('aria-busy', 'false');
   const checked = inspectionSnapshot.last_run && !String(inspectionSnapshot.last_run).startsWith('0001-');
+  const storage = inspectionSnapshot.log_capacity;
+  const detailsOpen = box.querySelector?.('.inspection-task-details')?.open || false;
+  const taskStates = [
+    ['等待下次执行', 'queued'], ['等待首次执行', 'pending'], ['执行中', 'running'],
+    ['已完成', 'done'], ['最近执行失败', 'failed'], ['已停止', 'stopped'],
+  ];
+  const names = {'intel.idc': '云服务商网段更新', 'intel.tor': 'Tor 出口名单更新',
+    'intel.spamhaus_drop': 'Spamhaus 黑名单更新', 'program.update-audit': '程序更新审计'};
+  const validTime = value => value && !String(value).startsWith('0001-') && Number.isFinite(Date.parse(value));
+  const taskRows = tasks.map(task => {
+    const failed = validTime(task.last_error) &&
+      (!validTime(task.last_success) || Date.parse(task.last_error) >= Date.parse(task.last_success));
+    const state = task.running ? 2 : failed ? 4 : task.completed ? 3 :
+      task.active ? (validTime(task.last_run) ? 0 : 1) : 5;
+    return {task, state, name: names[task.name] || inspectionLabel(task.name)};
+  });
+  const taskCounts = taskStates.map(() => 0);
+  for (const row of taskRows) taskCounts[row.state]++;
+  const failedTasks = taskRows.filter(row => row.state === 4);
   box.innerHTML = `<section class="inspection-section" aria-labelledby="inspection-findings-title">
+    ${storage && storage.attack_logs_queue_overflow != null ? `<h3>存储写入（本进程累计）</h3>
+      <p>攻击日志丢弃 ${esc(storage.dropped_attack_logs)} 条：队列已满 ${esc(storage.attack_logs_queue_overflow)}，数据库写入失败 ${esc(storage.attack_logs_db_write_failed)}，文件写入失败 ${esc(storage.attack_logs_file_write_failed)}。</p>
+      <p>流量刷盘失败 ${esc(storage.traffic_flush_failures)} 次，重试成功 ${esc(storage.traffic_retry_success)} 批，重试失败 ${esc(storage.traffic_retry_failure)} 批，最终丢失 ${esc(storage.traffic_lost_requests)} 条请求统计。</p>` : ''}
     <h3 id="inspection-findings-title">活动发现 <span>${findings.length} 项</span></h3>
     ${findings.length ? `<ul class="inspection-list" role="list">${findings.map(f => {
       const cls = f.severity === 'critical' ? 'red' : f.severity === 'warning' ? 'orange' : 'blue';
       const severity = f.severity === 'critical' ? '严重' : f.severity === 'warning' ? '警告' : (f.severity || '提示');
       return `<li class="inspection-entry">
-        <div class="inspection-entry-title"><span class="tag ${cls}">${esc(severity)}</span><h4>${esc(f.resource || f.kind)}</h4></div>
+        <div class="inspection-entry-title"><span class="tag ${cls}">${esc(severity)}</span><h4>${esc(inspectionLabel(f.resource || f.kind))}</h4></div>
         <p>${esc(f.message)}</p>
         <dl class="inspection-meta">
           <div><dt>首次发现</dt><dd>${esc(inspectionTime(f.first))}</dd></div>
           <div><dt>最近发现</dt><dd>${esc(inspectionTime(f.last))}</dd></div>
-          <div class="inspection-key"><dt>类型 / 标识</dt><dd><code>${esc(f.kind)} · ${esc(f.key)}</code></dd></div>
+          <div class="inspection-key"><dt>类型 / 标识</dt><dd>${esc(inspectionLabel(f.kind))} · <code>${esc(f.key)}</code></dd></div>
         </dl>
       </li>`;
     }).join('')}</ul>` : `<p>${checked ? '暂无活动发现。' : '尚未执行巡检，可点击「立即巡检」查看结果。'}</p>`}
@@ -2745,12 +2766,32 @@ function renderInspectionSnapshot(snapshot) {
     <section class="inspection-section" aria-labelledby="inspection-errors-title">
       <h3 id="inspection-errors-title">巡检错误 <span>${errors.length} 项</span></h3>
       ${errors.length ? `<ul class="inspection-list" role="list">${errors.map(e => `<li class="inspection-entry">
-        <h4>${esc(e.resource || e.source || '巡检项')}</h4><p>${esc(e.message)}</p>
+        <h4>${esc(inspectionLabel(e.resource || e.source || '巡检项'))}</h4><p>${esc(e.message)}</p>
         <dl class="inspection-meta">
-          <div><dt>来源</dt><dd>${esc(e.source || '—')}</dd></div>
+          <div><dt>来源</dt><dd>${esc(inspectionLabel(e.source) || '—')}</dd></div>
           <div><dt>发生时间</dt><dd>${esc(inspectionTime(e.time))}</dd></div>
         </dl>
       </li>`).join('')}</ul>` : `<p>${checked ? '暂无巡检错误。' : '巡检完成后显示错误记录。'}</p>`}
+    </section>
+    <section class="inspection-section" aria-labelledby="inspection-tasks-title">
+      <h3 id="inspection-tasks-title">本进程后台任务 <span>${tasks.length} 项</span></h3>
+      ${tasks.length ? `
+        <div class="inspection-task-bar" aria-hidden="true">${taskStates.map(([, key], i) =>
+          taskCounts[i] ? `<span class="task-state-${key}" style="flex-grow:${taskCounts[i]}"></span>` : '').join('')}</div>
+        <ul class="inspection-task-legend" role="list">${taskStates.map(([label, key], i) =>
+          `<li><span aria-hidden="true" class="task-state-${key}"></span>${label} <strong>${taskCounts[i]}</strong></li>`).join('')}</ul>
+        ${failedTasks.length ? `<p class="inspection-task-errors"><strong>异常任务</strong> ${failedTasks.map(row => esc(row.name)).join('、')}</p>` : ''}
+        <details class="inspection-task-details"${detailsOpen ? ' open' : ''}>
+        <summary>任务详情</summary>
+        <div class="table-scroll"><table class="inspection-task-table" aria-labelledby="inspection-tasks-title">
+        <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">执行时机</th><th scope="col">最近开始</th><th scope="col">最近成功</th><th scope="col">最近失败</th></tr></thead>
+        <tbody>${taskRows.map(({task: t, state, name}) => `<tr><th scope="row">${esc(name)}</th>
+          <td><span class="tag ${state === 4 ? 'red' : state === 3 ? 'green' : state === 2 ? 'blue' : ''}">${taskStates[state][0]}</span></td>
+          <td>${esc(inspectionTaskTiming[t.name] || "—")}</td>
+          <td>${esc(inspectionTime(t.last_run, '—'))}</td>
+          <td>${esc(inspectionTime(t.last_success, '—'))}</td>
+          <td>${esc(inspectionTime(t.last_error, '—'))}${t.last_error_kind === 'timeout' ? '（超时）' : ''}</td></tr>`
+        ).join('')}</tbody></table></div></details>` : '<p>暂无后台任务记录。</p>'}
     </section>`;
 }
 async function loadInspections() {
@@ -2842,22 +2883,6 @@ async function saveAllowedCT() {
     toast('允许内容类型已保存，检测引擎已重建');
   } catch (e) { toast(e.message, true); }
 }
-async function doBackup() {
-  try {
-    const d = await api('/api/backup', {method: 'POST'});
-    toast('备份已生成：' + d.name);
-    loadBackups();
-  } catch (e) { toast(e.message, true); }
-}
-async function loadBackups() {
-  const el = $('#backup-list');
-  if (!el) return;
-  try {
-    const list = await api('/api/backups');
-    if (!list.length) { el.textContent = '暂无备份'; return; }
-    el.innerHTML = list.map(b => `<div>${esc(b.name)} · ${(b.size / 1024).toFixed(1)} KB · ${esc(b.mtime)}</div>`).join('');
-  } catch (e) { el.textContent = '加载备份列表失败：' + esc(e.message); }
-}
 async function saveAlert() {
   const secrets = readSecretFields(ALERT_SECRET_KEYS);
   try {
@@ -2877,8 +2902,13 @@ async function testAlert() {
   } catch (e) { toast(e.message, true); }
 }
 async function saveBlockPage() {
-  try { await api('/api/settings', {method: 'PUT', body: {block_page: $('#block-page').value}}); toast('拦截页面已保存'); }
+  const editor = $('#block-page');
+  const save = $('#block-save');
+  if (!editor || editor.disabled || save.disabled) return;
+  save.disabled = true;
+  try { await api('/api/settings', {method: 'PUT', body: {block_page: editor.value}}); toast('拦截页面已保存'); }
   catch (e) { toast(e.message, true); }
+  finally { save.disabled = false; }
 }
 async function certificates() {
   const main = $('#main');
@@ -3064,6 +3094,7 @@ function copyScrape() {
 }
 async function previewBlock() {
   const editor = $('#block-page');
+  if (!editor || editor.disabled) return;
   const tpl = editor.value;
   if (!tpl.trim()) {
     window.open('/api/block-page/preview', '_blank', 'noopener');

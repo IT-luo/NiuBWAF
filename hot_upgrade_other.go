@@ -2,7 +2,16 @@
 
 package main
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+
+	"niubwaf/internal/api"
+)
+
+func (*upgradeWorker) hotUpgradeStatus(context.Context) api.HotUpgradeStatus {
+	return api.HotUpgradeStatus{State: "disabled"}
+}
 
 func startHotUpgrade(enabled bool, _ []string) (*upgradeWorker, bool, error) {
 	if enabled {

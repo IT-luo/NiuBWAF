@@ -9,10 +9,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -201,6 +203,7 @@ func TestExplicitUpdateSourcesStayOnSelectedPlatform(t *testing.T) {
 				return body, base64.StdEncoding.EncodeToString(ed25519.Sign(private, body))
 			}
 			body, signature := signed("v1.6.0")
+			sigStatus := http.StatusOK
 			failArchive := false
 			source.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != tc.host {
@@ -217,6 +220,10 @@ func TestExplicitUpdateSourcesStayOnSelectedPlatform(t *testing.T) {
 				case tc.checkPath + manifestName:
 					data = string(body)
 				case tc.checkPath + manifestName + ".sig":
+					if sigStatus == 0 {
+						return nil, context.DeadlineExceeded
+					}
+					code = sigStatus
 					data = signature
 				case source.base.Path + "/download/v1.6.0/" + archiveName("v1.6.0"):
 					data = payload
@@ -241,12 +248,45 @@ func TestExplicitUpdateSourcesStayOnSelectedPlatform(t *testing.T) {
 				t.Fatalf("download error = %v", err)
 			}
 			if tc.platform == "gitee" {
+				for _, failure := range []struct {
+					status int
+					want   error
+				}{{404, ErrReleaseUnavailable}, {503, ErrReleaseAccess}, {0, ErrReleaseAccess}, {200, ErrReleaseUnverified}} {
+					sigStatus, signature = failure.status, "unsigned"
+					if m, err := latestRelease(sources, public); !errors.Is(err, failure.want) || m.Version != "" {
+						t.Fatalf("signature response %d: manifest=%v err=%v", sigStatus, m, err)
+					}
+				}
 				body, signature = signed("v1.6.1")
 				if _, err := latestRelease(sources, public); err == nil || !strings.Contains(err.Error(), "does not match") {
 					t.Fatalf("mismatched release error = %v", err)
 				}
 			}
 		})
+	}
+}
+
+func TestConsoleKeyRequiresEmbeddedAndMatchingInstalledKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "installed.pub")
+	public, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedded := base64.StdEncoding.EncodeToString(public)
+	if _, err := ConsoleKey(path, embedded); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing installed key: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(embedded), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConsoleKey(path, ""); !errors.Is(err, ErrBuildKey) {
+		t.Fatalf("unsigned build with stale installed key: %v", err)
+	}
+	if _, err := ConsoleKey(path, base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))); err == nil {
+		t.Fatal("accepted mismatched installed key")
+	}
+	if _, err := ConsoleKey(path, embedded); err != nil {
+		t.Fatal(err)
 	}
 }
 

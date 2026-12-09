@@ -1,12 +1,22 @@
 package proxy
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"net/http"
 	"sync"
 	"time"
 )
 
 const requestDiagnosticHeader = "X-NiuB-WAF-Req-ID"
+
+func newRequestID() string {
+	var raw [6]byte
+	var encoded [12]byte
+	rand.Read(raw[:])
+	hex.Encode(encoded[:], raw[:])
+	return string(encoded[:])
+}
 
 const (
 	diagnosticShardSize = 128
@@ -22,10 +32,12 @@ type DiagnosticObservation struct {
 // RequestDiagnostic describes a completed request. Status is the outward response,
 // while UpstreamStatus is what the origin returned before response filtering.
 type RequestDiagnostic struct {
+	recordedAt        time.Time
 	ReqID             string                  `json:"req_id"`
 	TS                time.Time               `json:"ts"`
 	Domain            string                  `json:"domain,omitempty"`
 	Method            string                  `json:"method,omitempty"`
+	Path              string                  `json:"path,omitempty"`
 	Status            int                     `json:"status,omitempty"`
 	Source            string                  `json:"source"`
 	Outcome           string                  `json:"outcome"`
@@ -159,7 +171,7 @@ func (r *diagnosticRing) add(d RequestDiagnostic) {
 }
 
 func (r *diagnosticRing) find(id string, after time.Time) (RequestDiagnostic, bool) {
-	if i, ok := r.byID[id]; ok && !r.entries[i].TS.Before(after) {
+	if i, ok := r.byID[id]; ok && !r.entries[i].recordedAt.Before(after) {
 		return r.entries[i], true
 	}
 	return RequestDiagnostic{}, false
@@ -190,6 +202,7 @@ func (c *diagnosticCache) shard(id string) *diagnosticShard {
 func (c *diagnosticCache) record(d RequestDiagnostic) {
 	s := c.shard(d.ReqID)
 	s.mu.Lock()
+	d.recordedAt = time.Now()
 	if d.Status >= 400 || len(d.Observations) > 0 {
 		s.events.add(d)
 	} else {

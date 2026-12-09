@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"niubwaf/internal/proxy"
+	"niubwaf/internal/store"
 
 	"golang.org/x/net/websocket"
 )
@@ -94,6 +98,12 @@ func TestHTTPManagementConnectionClosesOnRetirement(t *testing.T) {
 }
 
 func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drain.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &proxy.Proxy{Ana: proxy.NewAnalytics(db, nil)}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +141,7 @@ func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
 		}
 	}))
 	handler.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		defer worker.Ana.Record(proxy.ReqStat{IP: "192.0.2.1", Status: http.StatusOK})
 		fmt.Fprint(w, "ok")
 	})
 	active := make(chan struct{})
@@ -139,7 +150,13 @@ func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
 	go func() {
 		// All three slots are occupied when retirement begins.
 		services := []httpService{{name: "test", server: &http.Server{Handler: handler}, maxConnections: 3}}
-		done <- runHTTPServices(ctx, services, upgrade, func() { close(active) }, func() { close(retired) })
+		err := runHTTPServices(ctx, services, upgrade, func() { close(active) }, func() { close(retired) })
+		flushErr := worker.FinishBackgroundJobs(ctx)
+		db.Close()
+		if err == nil {
+			err = flushErr
+		}
+		done <- err
 	}()
 	select {
 	case <-active:
@@ -225,5 +242,13 @@ func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("retired worker did not exit after connections drained")
+	}
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if totals := proxy.NewAnalytics(reopened, nil).Snapshot(2).Totals; totals.Req != 2 {
+		t.Fatalf("post-drain disk checkpoint has %d requests, want 2", totals.Req)
 	}
 }

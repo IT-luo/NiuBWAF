@@ -47,16 +47,15 @@ func (a *API) siteAPIPolicy(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := a.Store.SetAPIPolicy(siteID, config); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+		if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.SetAPIPolicy(siteID, config) }); err != nil {
+			if errors.Is(err, sql.ErrNoRows) && !errors.Is(err, store.ErrRuntimeCandidate) {
 				writeErr(w, http.StatusNotFound, "站点不存在")
 			} else {
-				writeErr(w, http.StatusInternalServerError, "保存 API 契约失败")
+				writeRuntimeEditError(w, err, "保存 API 契约失败")
 			}
 			return
 		}
 		a.audit(r, "修改 API 契约", fmt.Sprintf("%s %s %s", site.Domain, config.Mode, config.Prefix))
-		a.Proxy.Reload()
 		writeJSON(w, apiPolicyResponse{config, compiled.Endpoints})
 	default:
 		w.Header().Set("Allow", "GET, PUT")

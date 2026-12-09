@@ -222,13 +222,9 @@ type AvailableRelease struct {
 	ExpiresAt time.Time `json:"-"`
 }
 
-func Check(platform, keyPath, current string) (AvailableRelease, error) {
+func Check(platform string, public ed25519.PublicKey, current string) (AvailableRelease, error) {
 	if !ValidSource(platform) || !stable.MatchString(current) {
 		return AvailableRelease{}, errors.New("invalid source or current release")
-	}
-	public, err := readBase64File(keyPath, ed25519.PublicKeySize)
-	if err != nil {
-		return AvailableRelease{}, err
 	}
 	sources, err := platformSources(platform, officialFeed, "")
 	if err != nil {
@@ -265,6 +261,23 @@ func SigningPublicKey(path string) (string, error) {
 func CheckKey(path string) error {
 	_, err := readBase64File(path, ed25519.PublicKeySize)
 	return err
+}
+
+var ErrBuildKey = errors.New("missing or invalid embedded update key")
+
+func ConsoleKey(path, embedded string) (ed25519.PublicKey, error) {
+	public, err := base64.StdEncoding.DecodeString(embedded)
+	if err != nil || len(public) != ed25519.PublicKeySize {
+		return nil, ErrBuildKey
+	}
+	installed, err := readBase64File(path, ed25519.PublicKeySize)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(public, installed) {
+		return nil, errors.New("installed update key differs from embedded key")
+	}
+	return public, nil
 }
 
 func checkOrPrepare(platform, feed, mirror, keyPath, current, output, expected, expectedDigest, floor string, stdout, stderr io.Writer) error {

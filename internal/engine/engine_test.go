@@ -2,8 +2,35 @@ package engine
 
 import (
 	"net/http"
+	"net/url"
+	"strconv"
 	"testing"
 )
+
+func TestLoginPasswordRule932240Tuning(t *testing.T) {
+	e, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclusions := []Exclusion{{RuleID: 932240, URLPrefix: "/account/login", Param: "password"}}
+	for _, tc := range []struct {
+		path, field string
+		blocked     bool
+	}{
+		{"/account/login", "password", false},
+		{"/account/login", "username", true},
+		{"/account/profile", "password", true},
+	} {
+		body := url.Values{tc.field: {"Demo7$@R@Example8"}}.Encode()
+		r := &RequestInfo{ClientIP: "127.0.0.1", ServerIP: "127.0.0.1", Method: "POST", URL: tc.path, Proto: "HTTP/1.1", Body: []byte(body),
+			Headers: http.Header{"Host": {"test.local"}, "Content-Type": {"application/x-www-form-urlencoded"}, "User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}}
+		r.Headers.Set("Content-Length", strconv.Itoa(len(body)))
+		res := e.Detect("strict", exclusions, r)
+		if res.Blocked != tc.blocked || (tc.blocked && res.RuleID != 932240) {
+			t.Errorf("%s %s: blocked=%v rule=%d", tc.path, tc.field, res.Blocked, res.RuleID)
+		}
+	}
+}
 
 func TestDetect(t *testing.T) {
 	e, err := New()

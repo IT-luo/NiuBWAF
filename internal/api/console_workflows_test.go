@@ -89,11 +89,15 @@ func TestConsoleIngressWorkflowAndRequestLookup(t *testing.T) {
 	}
 	trace := management(http.MethodGet, tracePath, "", true)
 	var diag struct {
+		Path           string `json:"path"`
 		RequestID      string `json:"req_id"`
 		Source         string `json:"source"`
 		UpstreamStatus int    `json:"upstream_status"`
 	}
 	if err := json.Unmarshal(trace.Body.Bytes(), &diag); err != nil || trace.Code != http.StatusOK || requestID == "" || diag.RequestID != requestID || diag.Source != "origin" || diag.UpstreamStatus != http.StatusOK {
 		t.Fatalf("unexpected request trace: HTTP %d, %s", trace.Code, trace.Body)
+	}
+	if diag.Path != "/" {
+		t.Fatalf("live HTTP diagnostic path = %q", diag.Path)
 	}
 }

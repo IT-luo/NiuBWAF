@@ -176,6 +176,10 @@ sudo systemctl restart niubwaf
 
 激活命令中的月份以下载结果为准。从未保存下载摘要的旧版升级时，先用新二进制执行一次 `-geo-download`，为当前上游发布版本补齐摘要，再选择该版本。回滚前关闭自动更新，避免启动时再次应用最新版。使用 `-geo-activate` 选择保留的已校验月份，或使用 `-geo-activate legacy` 选回主数据目录，然后重启。启用地域访问策略后，国家和城市库均不可用时服务会拒绝请求，并在「运行维护」提示缺库。Windows 用同样参数调用服务对应的二进制。Docker Compose 可在环境配置中启用自动更新，在容器内用 `/app/niubwaf -data /app/data` 加下载或激活参数。
 
+**国内公共快照**。未配置签名地域库镜像时，ip2region 默认使用 goproxy.cn 固定快照，无需设置环境变量。加速源检查或下载失败时，尝试同一固定版本的 GitHub 文件，下载后仍校验长度和摘要。需要恢复 GitHub 官方源时，可设置 `NIUBWAF_XDB_SOURCE=github` 后重新启动。使用相同的巡检检查与更新按钮。检查仅读取固定版本 `.info`，安装时下载模块 ZIP 并校验整个归档和指定 XDB。DB-IP 仍走其官方来源。此设置与自建地域库镜像互斥。启用自动安装时，固定快照仅用于补齐缺库；已有不同版本的 XDB 时，需在巡检中手动确认切换。
+
+2026-12-08 实测 [goproxy.cn 模块 ZIP](https://goproxy.cn/github.com/lionsoul2014/ip2region/@v/v3.18.0+incompatible.zip) 内的 `github.com/lionsoul2014/ip2region@v3.18.0+incompatible/data/ip2region_v4.xdb` 与[上游固定提交文件](https://raw.githubusercontent.com/lionsoul2014/ip2region/c1a1fc7d5941760db3f8431dc05c48cf7f0e30a1/data/ip2region_v4.xdb) 相同。文件为 IPv4 XDB v3，11,122,036 字节，SHA-256 为 `8e31bbdccb5bf21028af10592d4312ec975da0bffa108c0c5d862a12190f9ad3`。该代理的 v3.19.0 模块 ZIP 当时返回 404。需要更新的数据时，可自行发布经过核验的新快照到下述签名镜像。
+
 内网镜像可用 `NIUBWAF_GEO_UPDATE_MIRROR` 或 `-geo-update-mirror` 指定 HTTPS 目录。目录需提供 `dbip.json`，其中 `month` 为 `YYYY-MM`，`sha256` 为以三个压缩包文件名为键、解压后 MMDB 的 SHA-256 为值的对象。压缩包与清单放在同一目录，例如国家库压缩包名为 `dbip-country-lite-2026-12.mmdb.gz`，城市和 ASN 分别使用 `city`、`asn`。
 
 同一镜像也可提供 `ip2region_v4.xdb` 和 `ip2region.json`。清单须包含文件的 SHA-256 十六进制摘要 `sha256`、随版本递增的正整数 `sequence`，以及 RFC 3339 格式的 `expires_at`。在线安装需要为清单附上 `dbip.json.sig` 或 `ip2region.json.sig`，其中存放对原始 JSON 字节计算的 Ed25519 签名（标准 Base64）。先发布数据文件，再发布清单和签名。通过独立的部署配置将 32 字节 Ed25519 公钥的标准 Base64 值设置为 `NIUBWAF_GEO_UPDATE_PUBLIC_KEY` 或 `-geo-update-public-key`，私钥保存在签名环境中。

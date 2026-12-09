@@ -9,6 +9,27 @@ import (
 	"time"
 )
 
+func TestMaintenanceJoinsAllStartedTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tasks serviceJoins
+		tasks.track(nil)
+		first, second := make(chan struct{}), make(chan struct{})
+		tasks.track(first)
+		tasks.track(second)
+		joined := make(chan struct{})
+		go func() { tasks.wait(); close(joined) }()
+		close(first)
+		synctest.Wait()
+		select {
+		case <-joined:
+			t.Fatal("returned while second task was running")
+		default:
+		}
+		close(second)
+		<-joined
+	})
+}
+
 func TestInheritedHTTPSAddressUsesActualPort(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -12,25 +12,40 @@ import (
 )
 
 type fakeAnaStore struct {
-	rows map[int64]string
+	rows    map[int64]string
+	workers map[string]map[int64]string
 }
 
-func newFakeAnaStore() *fakeAnaStore { return &fakeAnaStore{rows: map[int64]string{}} }
+func (*fakeAnaStore) AnalyticsKey() []byte { return []byte("test-key") }
 
-func (f *fakeAnaStore) SaveAnalyticsHour(ts int64, data string) error {
+func newFakeAnaStore() *fakeAnaStore {
+	return &fakeAnaStore{rows: map[int64]string{}, workers: map[string]map[int64]string{}}
+}
+
+func (f *fakeAnaStore) SaveAnalyticsWorker(ts int64, worker, data string) error {
+	if f.workers[worker] == nil {
+		f.workers[worker] = map[int64]string{}
+	}
+	f.workers[worker][ts] = data
 	f.rows[ts] = data
 	return nil
 }
 
-func (f *fakeAnaStore) LoadAnalyticsHours(since int64) (map[int64]string, error) {
-	out := map[int64]string{}
-	for k, v := range f.rows {
-		if k >= since {
-			out[k] = v
+func (f *fakeAnaStore) EachAnalyticsPart(since int64, exclude string, visit func(int64, string, bool)) error {
+	for worker, rows := range f.workers {
+		if worker == exclude {
+			continue
+		}
+		for k, v := range rows {
+			if k >= since {
+				visit(k, v, false)
+			}
 		}
 	}
-	return out, nil
+	return nil
 }
+
+func (f *fakeAnaStore) RepairAnalyticsHour(int64, string, string) error { return nil }
 
 func (f *fakeAnaStore) PruneAnalytics(before int64) error {
 	for k := range f.rows {
@@ -278,7 +293,7 @@ func TestAnalyticsBucketRotationPersist(t *testing.T) {
 	// 重启恢复：新实例应从落盘行还原历史桶
 	a2 := NewAnalytics(st, nil)
 	a2.mu.Lock()
-	restored := len(a2.hist)
+	restored := len(a2.external)
 	a2.mu.Unlock()
 	if restored != 1 {
 		t.Fatalf("restored hist = %d, want 1", restored)
@@ -306,13 +321,10 @@ func TestAnalyticsCurrentHourRestore(t *testing.T) {
 	// 模拟重启：当前小时桶必须恢复为活桶，而非封存进 hist 后被 cur 落盘覆盖丢数据
 	a2 := NewAnalytics(st, nil)
 	a2.mu.Lock()
-	curTS, histLen, uvBase := a2.cur.TS, len(a2.hist), a2.cur.uvBase
+	curTS, histLen := a2.cur.TS, len(a2.hist)
 	a2.mu.Unlock()
 	if curTS != hourOf(time.Now()) || histLen != 0 {
 		t.Fatalf("当前小时桶应恢复为 cur: ts=%d hist=%d", curTS, histLen)
-	}
-	if uvBase != 2 {
-		t.Fatalf("UV 基数 = %d, want 2", uvBase)
 	}
 	s := a2.Snapshot(24)
 	if s.Totals.Req != 2 || s.Totals.Blocked != 1 {
@@ -494,9 +506,9 @@ func (s *lockProbeStore) probe() {
 	}
 }
 
-func (s *lockProbeStore) SaveAnalyticsHour(ts int64, data string) error {
+func (s *lockProbeStore) SaveAnalyticsWorker(ts int64, worker, data string) error {
 	s.probe()
-	return s.fakeAnaStore.SaveAnalyticsHour(ts, data)
+	return s.fakeAnaStore.SaveAnalyticsWorker(ts, worker, data)
 }
 
 func (s *lockProbeStore) PruneAnalytics(before int64) error {

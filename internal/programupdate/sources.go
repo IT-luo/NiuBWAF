@@ -28,6 +28,12 @@ type releaseSource struct {
 	gitee  bool
 }
 
+var (
+	ErrReleaseUnavailable = errors.New("stable signed release unavailable")
+	ErrReleaseAccess      = errors.New("cannot access release source")
+	ErrReleaseUnverified  = errors.New("release metadata rejected")
+)
+
 func newReleaseSource(address string) (releaseSource, error) {
 	return newSource(address, false)
 }
@@ -111,10 +117,10 @@ func (source releaseSource) giteeTag(ctx context.Context) (string, error) {
 		Prerelease bool   `json:"prerelease"`
 	}
 	if err := json.Unmarshal(body, &release); err != nil {
-		return "", fmt.Errorf("invalid Gitee release metadata: %w", err)
+		return "", fmt.Errorf("%w: invalid Gitee release metadata: %w", ErrReleaseUnverified, err)
 	}
 	if release.Draft || release.Prerelease || !stable.MatchString(release.Tag) {
-		return "", errors.New("latest Gitee release is not a stable release")
+		return "", fmt.Errorf("%w: latest Gitee release is not stable", ErrReleaseUnavailable)
 	}
 	return release.Tag, nil
 }
@@ -126,20 +132,27 @@ func (source releaseSource) fetch(ctx context.Context, address *url.URL, limit i
 	}
 	res, err := source.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrReleaseAccess, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("release download returned HTTP %d", res.StatusCode)
+		kind := ErrReleaseAccess
+		if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusGone {
+			kind = ErrReleaseUnavailable
+		}
+		return nil, fmt.Errorf("%w: HTTP %d", kind, res.StatusCode)
 	}
 	if res.ContentLength > limit {
-		return nil, errors.New("release download exceeds size limit")
+		return nil, fmt.Errorf("%w: release download exceeds size limit", ErrReleaseUnverified)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if int64(len(data)) > limit {
-		return nil, errors.New("release download exceeds size limit")
+		return nil, fmt.Errorf("%w: release download exceeds size limit", ErrReleaseUnverified)
 	}
-	return data, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrReleaseAccess, err)
+	}
+	return data, nil
 }
 
 func (source releaseSource) latest(public ed25519.PublicKey) (releaseManifest, error) {
@@ -164,10 +177,13 @@ func (source releaseSource) latest(public ed25519.PublicKey) (releaseManifest, e
 		return releaseManifest{}, err
 	}
 	manifest, err := verifyManifest(body, string(sig), public)
-	if err == nil && tag != "" && manifest.Version != tag {
-		return releaseManifest{}, errors.New("signed version does not match Gitee release tag")
+	if err != nil {
+		return releaseManifest{}, fmt.Errorf("%w: %w", ErrReleaseUnverified, err)
 	}
-	return manifest, err
+	if tag != "" && manifest.Version != tag {
+		return releaseManifest{}, fmt.Errorf("%w: signed version does not match Gitee release tag", ErrReleaseUnverified)
+	}
+	return manifest, nil
 }
 
 func latestRelease(sources []releaseSource, public ed25519.PublicKey) (releaseManifest, error) {

@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -14,11 +16,10 @@ import (
 )
 
 // 分析聚合：小时桶内存累加 + SQLite 落盘，支撑流量分析 / 安全态势 / 大屏攻击轨迹。
-// 全部计数有上限（mapCap / ipCap），避免异常流量撑爆内存。
+// 分类计数和小时 UV 样本均有上限。
 
 const (
 	mapCap      = 512
-	ipCap       = 100000
 	keepHours   = 24 * 7 // 落盘保留 7 天
 	topN        = 10
 	trafficTopN = 50
@@ -66,9 +67,9 @@ type hourBucket struct {
 
 	AttacksFiltered bool `json:"attacks_filtered,omitempty"`
 
-	ips    map[string]struct{} `json:"-"`
-	uvBase int64               `json:"-"` // 重启恢复当前小时桶时的 UV 基数（历史 IP 集合不可恢复）
-	sealed bool                `json:"-"`
+	uvSet
+	Sample *uvSample `json:"uv_sample_v1,omitempty"`
+	sealed bool      `json:"-"`
 }
 
 func newBucket(hour int64) *hourBucket {
@@ -79,7 +80,7 @@ func newBucket(hour int64) *hourBucket {
 		Country: map[string]int64{}, CnBlock: map[string]int64{}, Prov: map[string]int64{}, ProvBlock: map[string]int64{},
 		Module: map[string]int64{}, Category: map[string]int64{}, AttackIP: map[string]int64{},
 		AtkPath: map[string]int64{}, AtkHost: map[string]int64{},
-		ModIP: map[string]map[string]int64{}, Arc: map[string]*arcSrc{}, ips: map[string]struct{}{}, AttacksFiltered: true,
+		ModIP: map[string]map[string]int64{}, Arc: map[string]*arcSrc{}, AttacksFiltered: true,
 	}
 }
 
@@ -116,62 +117,78 @@ type geoLookup interface {
 }
 
 type analyticsStore interface {
-	SaveAnalyticsHour(ts int64, data string) error
-	LoadAnalyticsHours(since int64) (map[int64]string, error)
+	AnalyticsKey() []byte
+	SaveAnalyticsWorker(ts int64, worker, data string) error
+	EachAnalyticsPart(since int64, exclude string, visit func(int64, string, bool)) error
+	RepairAnalyticsHour(ts int64, original, repaired string) error
 	PruneAnalytics(before int64) error
 	EachAttackForAnalytics(from, to time.Time, fn func(store.AttackLog)) error
 }
 
 type Analytics struct {
-	mu   sync.Mutex
-	st   analyticsStore
-	geo  geoLookup
-	cur  *hourBucket
-	hist []*hourBucket
-	secs [120]SecPoint // 秒级环形桶（仅内存，重启清零），支撑实时 QPS
+	uvKey    []byte
+	flushMu  sync.Mutex // orders checkpoints from the same writer, including rotation
+	worker   string
+	started  int64
+	external []*hourBucket
+	pending  []*hourBucket
+	mu       sync.Mutex
+	st       analyticsStore
+	geo      geoLookup
+	cur      *hourBucket
+	hist     []*hourBucket
+	secs     [120]SecPoint // 秒级环形桶（仅内存，重启清零），支撑实时 QPS
 }
 
 func NewAnalytics(st analyticsStore, geo *GeoIP) *Analytics {
-	a := &Analytics{st: st, cur: newBucket(hourOf(time.Now()))}
+	hour := hourOf(time.Now())
+	a := &Analytics{st: st, cur: newBucket(hour), worker: rand.Text(), started: hour, uvKey: st.AnalyticsKey()}
 	if geo != nil {
 		a.geo = geo // 仅在非 nil 时装箱，避免接口包裹 nil 指针后判空失效
 	}
-	if rows, err := st.LoadAnalyticsHours(time.Now().Add(-keepHours * time.Hour).Unix()); err == nil {
-		curHour := hourOf(time.Now())
-		for ts, data := range rows {
-			b := &hourBucket{}
-			if json.Unmarshal([]byte(data), b) != nil || b.TS != ts {
-				continue
-			}
-			if !b.AttacksFiltered {
-				if err := a.rebuildAttackStats(b); err != nil {
-					log.Printf("修正历史攻击统计失败(ts=%d): %v", ts, err)
-				}
-			}
-			if ts == curHour {
-				// 当前小时桶恢复为活桶继续累加：若放入 hist，cur 的周期落盘会
-				// 覆盖该行，导致下次重启丢失本小时全部数据（含大屏攻击轨迹）
-				b.ensureMaps()
-				b.ips = map[string]struct{}{}
-				b.uvBase = b.UV
-				a.cur = b
-				continue
-			}
-			b.sealed = true
-			a.hist = append(a.hist, b)
-		}
-		sort.Slice(a.hist, func(i, j int) bool { return a.hist[i].TS < a.hist[j].TS })
+	if err := a.refreshExternal(time.Now().Add(-keepHours * time.Hour).Unix()); err != nil {
+		log.Printf("读取历史统计失败: %v", err)
+		a.started = time.Now().Add(-keepHours * time.Hour).Unix()
 	}
-	go func() {
-		for range time.Tick(60 * time.Second) {
-			a.Persist()
-		}
-	}()
 	return a
 }
 
+func (a *Analytics) refreshExternal(since int64) error {
+	var parts []*hourBucket
+	var repairs []func() error
+	err := a.st.EachAnalyticsPart(since, a.worker, func(ts int64, data string, legacy bool) {
+		b := &hourBucket{sealed: true}
+		if json.Unmarshal([]byte(data), b) != nil || b.TS != ts {
+			return
+		}
+		parts = append(parts, b)
+		if legacy && !b.AttacksFiltered {
+			repairs = append(repairs, func() error { return a.rebuildAttackStats(b, data) })
+		}
+	})
+	if err != nil {
+		return err
+	}
+	// Close the read cursor before repairing legacy rows on the same connection.
+	for _, repair := range repairs {
+		if err := repair(); err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	cut := time.Now().Add(-keepHours * time.Hour).Unix()
+	for _, b := range a.external {
+		if b.TS >= cut && b.TS < since {
+			parts = append(parts, b)
+		}
+	}
+	a.external = parts
+	a.mu.Unlock()
+	return nil
+}
+
 // rebuildAttackStats 利用保留的原始日志修复旧版混入观察事件的攻击汇总。
-func (a *Analytics) rebuildAttackStats(b *hourBucket) error {
+func (a *Analytics) rebuildAttackStats(b *hourBucket, original string) error {
 	if len(b.Module) == 0 {
 		b.AttacksFiltered = true
 		return nil
@@ -200,80 +217,19 @@ func (a *Analytics) rebuildAttackStats(b *hourBucket) error {
 	if err != nil {
 		return err
 	}
-	return a.st.SaveAnalyticsHour(b.TS, string(data))
+	return a.st.RepairAnalyticsHour(b.TS, original, string(data))
 }
 
 func hourOf(t time.Time) int64 {
 	return t.Unix() / 3600 * 3600
 }
 
-// ensureMaps 补齐 JSON 恢复后可能为 nil 的 map（omitempty 下空map不序列化），活桶写入前必须调用
-func (b *hourBucket) ensureMaps() {
-	if b.Status == nil {
-		b.Status = map[int]int64{}
-	}
-	if b.OS == nil {
-		b.OS = map[string]int64{}
-	}
-	if b.Browser == nil {
-		b.Browser = map[string]int64{}
-	}
-	if b.Tool == nil {
-		b.Tool = map[string]int64{}
-	}
-	if b.Referer == nil {
-		b.Referer = map[string]int64{}
-	}
-	if b.RefererPage == nil {
-		b.RefererPage = map[string]int64{}
-	}
-	if b.Host == nil {
-		b.Host = map[string]int64{}
-	}
-	if b.Path == nil {
-		b.Path = map[string]int64{}
-	}
-	if b.Page == nil {
-		b.Page = map[string]int64{}
-	}
-	if b.Country == nil {
-		b.Country = map[string]int64{}
-	}
-	if b.CnBlock == nil {
-		b.CnBlock = map[string]int64{}
-	}
-	if b.Prov == nil {
-		b.Prov = map[string]int64{}
-	}
-	if b.ProvBlock == nil {
-		b.ProvBlock = map[string]int64{}
-	}
-	if b.Module == nil {
-		b.Module = map[string]int64{}
-	}
-	if b.Category == nil {
-		b.Category = map[string]int64{}
-	}
-	if b.AttackIP == nil {
-		b.AttackIP = map[string]int64{}
-	}
-	if b.AtkPath == nil {
-		b.AtkPath = map[string]int64{}
-	}
-	if b.AtkHost == nil {
-		b.AtkHost = map[string]int64{}
-	}
-	if b.ModIP == nil {
-		b.ModIP = map[string]map[string]int64{}
-	}
-	if b.Arc == nil {
-		b.Arc = map[string]*arcSrc{}
-	}
-}
-
 // touch 调用方持锁；跨小时则封存当前桶，并返回待落盘的封存桶（调用方解锁后写库）
 func (a *Analytics) touch() (cur, sealed *hourBucket) {
-	now := hourOf(time.Now())
+	return a.touchHour(hourOf(time.Now()))
+}
+
+func (a *Analytics) touchHour(now int64) (cur, sealed *hourBucket) {
 	if a.cur.TS != now {
 		old := a.cur
 		a.sealLocked(old)
@@ -285,29 +241,22 @@ func (a *Analytics) touch() (cur, sealed *hourBucket) {
 
 // sealLocked 只做内存操作：封存后桶不可变，序列化与写库在锁外进行
 func (a *Analytics) sealLocked(b *hourBucket) {
-	if b.sealed {
+	if b.sealed || (b.Req == 0 && len(b.Module) == 0) {
 		return
 	}
-	b.UV = b.uvBase + int64(len(b.ips))
-	// 封存后 UV 已定型（Snapshot 对已封存桶只读 UV），释放 IP 集合，
-	// 否则 168 个历史桶各自持有最多 ipCap 个 IP，会累积撑爆内存
+	b.UV = b.count()
+	b.Sample = b.sample()
 	b.ips = nil
 	b.sealed = true
 	a.hist = append(a.hist, b)
-	cut := time.Now().Add(-keepHours * time.Hour).Unix()
-	for len(a.hist) > 0 && a.hist[0].TS < cut {
-		a.hist = a.hist[1:]
-	}
+	a.pending = append(a.pending, b)
 }
 
 // persistSealed 锁外落盘封存桶（不可变，序列化安全），避免磁盘 I/O 停顿请求路径
 func (a *Analytics) persistSealed(b *hourBucket) {
-	data, err := json.Marshal(b)
-	if err != nil {
-		log.Printf("分析桶序列化失败(ts=%d): %v", b.TS, err)
-		return
-	}
-	if err := a.st.SaveAnalyticsHour(b.TS, string(data)); err != nil {
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	if err := a.flushSealed(); err != nil {
 		log.Printf("分析桶落盘失败(ts=%d): %v", b.TS, err)
 	}
 	if err := a.st.PruneAnalytics(time.Now().Add(-keepHours * time.Hour).Unix()); err != nil {
@@ -315,21 +264,67 @@ func (a *Analytics) persistSealed(b *hourBucket) {
 	}
 }
 
+// Failed (including ambiguously acknowledged) writes remain retryable. Replaying
+// the same cumulative contribution replaces exactly the same writer's row.
+func (a *Analytics) flushSealed() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for len(a.pending) > 0 {
+		b := a.pending[0]
+		a.mu.Unlock()
+		data, err := json.Marshal(b)
+		if err == nil {
+			err = a.st.SaveAnalyticsWorker(b.TS, a.worker, string(data))
+		}
+		a.mu.Lock()
+		if err != nil {
+			return err
+		}
+		a.pending = a.pending[1:]
+	}
+	return nil
+}
+
 // Persist 周期落盘当前桶（重启最多丢一个 tick 间隔的数据）
-func (a *Analytics) Persist() {
+func (a *Analytics) Persist() error {
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	a.mu.Lock()
+	a.touch()
+	cut := time.Now().Add(-keepHours * time.Hour).Unix()
+	for len(a.hist) > 0 && a.hist[0].TS < cut {
+		a.hist[0] = nil
+		a.hist = a.hist[1:]
+	}
+	for len(a.pending) > 0 && a.pending[0].TS < cut {
+		a.pending[0] = nil
+		a.pending = a.pending[1:]
+	}
+	a.mu.Unlock()
+	pruneErr := a.st.PruneAnalytics(cut)
+	if err := a.flushSealed(); err != nil {
+		return errors.Join(err, pruneErr)
+	}
 	a.mu.Lock()
 	b := a.cur
-	b.UV = b.uvBase + int64(len(b.ips))
+	if b.Req == 0 && len(b.Module) == 0 {
+		a.mu.Unlock()
+		return errors.Join(pruneErr, a.refreshExternal(max(a.started-3600, cut)))
+	}
+	b.UV = b.count()
+	b.Sample = b.sample()
 	// 当前桶仍被并发写入，必须持锁序列化；仅写库移出锁外
 	data, err := json.Marshal(b)
 	a.mu.Unlock()
 	if err != nil {
 		log.Printf("分析桶序列化失败(ts=%d): %v", b.TS, err)
-		return
+		return err
 	}
-	if err := a.st.SaveAnalyticsHour(b.TS, string(data)); err != nil {
+	if err := a.st.SaveAnalyticsWorker(b.TS, a.worker, string(data)); err != nil {
 		log.Printf("分析桶落盘失败(ts=%d): %v", b.TS, err)
+		return err
 	}
+	return errors.Join(pruneErr, a.refreshExternal(max(a.started-3600, cut)))
 }
 
 func (a *Analytics) Record(rs ReqStat) {
@@ -343,6 +338,8 @@ func (a *Analytics) Record(rs ReqStat) {
 	if a.geo != nil {
 		g = a.geo.CityInfo(rs.IP)
 	}
+	hashHour := hourOf(time.Now())
+	visitor := uvHash(a.uvKey, hashHour, rs.IP)
 	a.mu.Lock()
 	nowSec := time.Now().Unix()
 	slot := nowSec % int64(len(a.secs))
@@ -364,9 +361,10 @@ func (a *Analytics) Record(rs ReqStat) {
 	case rs.Status >= 500:
 		b.C5xx++
 	}
-	if len(b.ips) < ipCap {
-		b.ips[rs.IP] = struct{}{}
+	if b.TS != hashHour {
+		visitor = uvHash(a.uvKey, b.TS, rs.IP)
 	}
+	b.add(visitor)
 	if v, ok := b.Status[rs.Status]; ok {
 		b.Status[rs.Status] = v + 1
 	} else if len(b.Status) < 64 {
@@ -667,14 +665,6 @@ func mergeAdd(dst map[string]int64, src map[string]int64) {
 	}
 }
 
-func copyMap(src map[string]int64) map[string]int64 {
-	dst := make(map[string]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
 // Snapshot 聚合最近 hours 小时的小时桶（含当前未封存桶）
 func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	if a == nil {
@@ -688,8 +678,6 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	b := a.cur
-	b.UV = b.uvBase + int64(len(b.ips))
 	cut := hourOf(time.Now()) - int64(hours-1)*3600
 
 	s := &AnaSnapshot{ModuleIPs: map[string][]KV{}}
@@ -704,19 +692,45 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	arcs := map[string]*arcSrc{}
 
 	all := append(append([]*hourBucket{}, a.hist...), a.cur)
+	all = append(all, a.external...)
+	hoursByTS := make(map[int64]*AnaHourPoint)
+	firstSamples := make(map[int64]*uvSample)
+	unions := make(map[int64]*uvSet)
 	for _, bk := range all {
 		if bk.TS < cut {
 			continue
 		}
-		uv := bk.UV
-		if !bk.sealed {
-			uv = bk.uvBase + int64(len(bk.ips))
-		}
 		// 当前桶的 map 仍会被并发写入，快照必须深拷贝
-		s.Hours = append(s.Hours, AnaHourPoint{TS: bk.TS, Req: bk.Req, Blocked: bk.Blocked, UV: uv, C4xx: bk.C4xx, C5xx: bk.C5xx, Modules: copyMap(bk.Module), Categories: copyMap(bk.Category)})
+		h := hoursByTS[bk.TS]
+		if h == nil {
+			h = &AnaHourPoint{TS: bk.TS, Modules: map[string]int64{}, Categories: map[string]int64{}}
+			hoursByTS[bk.TS] = h
+		}
+		h.Req += bk.Req
+		h.Blocked += bk.Blocked
+		sample := bk.Sample
+		if !bk.sealed {
+			sample = bk.sample()
+		}
+		if sample != nil {
+			if first := firstSamples[bk.TS]; first == nil {
+				firstSamples[bk.TS] = sample
+			} else {
+				if unions[bk.TS] == nil {
+					unions[bk.TS] = &uvSet{}
+					unions[bk.TS].merge(first)
+				}
+				unions[bk.TS].merge(sample)
+			}
+		} else {
+			h.UV += bk.UV // Scalar-only historical contributions have unknown overlap.
+		}
+		h.C4xx += bk.C4xx
+		h.C5xx += bk.C5xx
+		mergeAdd(h.Modules, bk.Module)
+		mergeAdd(h.Categories, bk.Category)
 		s.Totals.Req += bk.Req
 		s.Totals.Blocked += bk.Blocked
-		s.Totals.UV += uv
 		s.Totals.C4xx += bk.C4xx
 		s.Totals.C5xx += bk.C5xx
 		for k, v := range bk.Status {
@@ -756,6 +770,15 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 				arcs[k] = &cp
 			}
 		}
+	}
+	for _, point := range hoursByTS {
+		if u := unions[point.TS]; u != nil {
+			point.UV += u.count()
+		} else if first := firstSamples[point.TS]; first != nil {
+			point.UV += int64(len(first.Hashes)) << first.Level
+		}
+		s.Totals.UV += point.UV
+		s.Hours = append(s.Hours, *point)
 	}
 	sort.Slice(s.Hours, func(i, j int) bool { return s.Hours[i].TS < s.Hours[j].TS })
 	if s.Totals.Req > 0 {
@@ -885,14 +908,12 @@ func (a *Analytics) qpsAt(now int64, withSeries bool) *QPSSnapshot {
 }
 
 // qpsLoop 每秒向 SSE 订阅者推送速率帧（帧体小、复用既有长连接，不加轮询压力）
-func (p *Proxy) qpsLoop() {
-	for range time.Tick(time.Second) {
-		s := p.Ana.QPS(false)
-		p.Hub.Broadcast(map[string]any{
-			"type": "qps", "ts": s.TS, "qps": s.QPS, "blocked_qps": s.BlockedQPS,
-			"peak": s.Peak, "req": s.Req, "blocked": s.Blocked,
-		})
-	}
+func (p *Proxy) broadcastQPS() {
+	s := p.Ana.QPS(false)
+	p.Hub.Broadcast(map[string]any{
+		"type": "qps", "ts": s.TS, "qps": s.QPS, "blocked_qps": s.BlockedQPS,
+		"peak": s.Peak, "req": s.Req, "blocked": s.Blocked,
+	})
 }
 
 func itoa(n int) string {

@@ -6,6 +6,23 @@ const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
 
+test('request diagnostic modal escapes paths and omits missing paths', async () => {
+  const result = {isConnected: true};
+  const form = {elements: {requestID: {value: '0123456789ab'}}, querySelector: () => ({})};
+  const nodes = {'#modal-root': {}, '#diagnostic-form': form, '#diagnostic-result': result};
+  let item;
+  const ctx = vm.createContext({$: id => nodes[id], api: async () => item, inspectionTime: () => ''});
+  vm.runInContext(source.match(/^const esc = .*$/m)[0], ctx);
+  vm.runInContext(source.slice(source.indexOf('function openRequestDiagnostic('), source.indexOf('function exportCSV()', source.indexOf('function openRequestDiagnostic('))), ctx);
+  for (const path of ['/a%2Fb&c', '', undefined]) {
+    item = {path};
+    ctx.openRequestDiagnostic(form.elements.requestID.value);
+    await new Promise(resolve => setImmediate(resolve));
+    if (path) assert.match(result.innerHTML, /<dt>请求路径<\/dt><dd>\/a%2Fb&amp;c<\/dd>/);
+    else assert.doesNotMatch(result.innerHTML, /请求路径/);
+  }
+});
+
 function consolePages() {
   const nodes = new Map();
   const pending = [];

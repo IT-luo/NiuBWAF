@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"niubwaf/internal/background"
 	"strconv"
 	"time"
 
@@ -16,7 +17,10 @@ func (p *Proxy) reputationLoop(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	p.computeReputation(true)
+	t := background.Open(ctx, "proxy.reputation")
+	defer t.Close()
+	run := func(force bool) { t.Begin(); t.End(ctx, p.computeReputation(force)) }
+	run(true)
 	tick := time.NewTicker(60 * time.Second)
 	defer tick.Stop()
 	for {
@@ -25,7 +29,7 @@ func (p *Proxy) reputationLoop(ctx context.Context) {
 			return
 		case <-tick.C:
 			if ctx.Err() == nil {
-				p.computeReputation(false)
+				run(false)
 			}
 		}
 	}
@@ -36,17 +40,29 @@ func (p *Proxy) RefreshReputation() { p.computeReputation(true) }
 
 // RefreshBans 从持久化记录重载生效中的自动封禁到内存判定层
 func (p *Proxy) RefreshBans() {
+	_ = p.refreshBans()
+}
+
+func (p *Proxy) refreshBans() error {
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
+	return p.refreshBansLocked()
+}
+
+func (p *Proxy) refreshBansLocked() error {
+	if p.activeConfig == nil || p.activeConfig.Settings["reputation_enabled"] == "off" {
+		return nil
+	}
 	bans, err := p.Store.ActiveBans(time.Now().Format("2006-01-02 15:04:05"))
 	if err != nil {
 		log.Printf("刷新 IP 封禁失败: %v", err)
-		return
+		return err
 	}
 	p.mu.Lock()
 	p.dynBlack = bans
 	p.mu.Unlock()
 	metrics.Default.SetRepBanned(len(bans))
+	return nil
 }
 
 func (p *Proxy) IsWhitelisted(ip string) bool {
@@ -67,20 +83,26 @@ func (p *Proxy) IsRepBanned(ip string) bool {
 	return p.dynBlack[ip] > time.Now().Unix()
 }
 
-func (p *Proxy) computeReputation(force bool) {
+func (p *Proxy) computeReputation(force bool) (result error) {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	if p.activeConfig == nil {
+		return nil
+	}
+	settings := p.activeConfig.Settings
 	now := time.Now()
 	nowStr := now.Format("2006-01-02 15:04:05")
-	if p.Store.GetSetting("reputation_enabled") == "off" {
+	if settings["reputation_enabled"] == "off" {
 		p.mu.Lock()
 		p.dynBlack = map[string]int64{}
 		p.mu.Unlock()
 		metrics.Default.SetRepBanned(0)
 		return
 	}
-	windowHours := repSettingInt(p.Store, "rep_window", 24, 1, 168)
-	threshold := repSettingInt(p.Store, "rep_threshold", 30, 1, 100000)
-	baseTTL := repSettingInt(p.Store, "rep_ban_ttl", 60, 1, 10080)
-	maxTTL := repSettingInt(p.Store, "rep_max_ttl", 1440, 1, 43200)
+	windowHours := boundedSettingInt(settings["rep_window"], 24, 1, 168)
+	threshold := boundedSettingInt(settings["rep_threshold"], 30, 1, 100000)
+	baseTTL := boundedSettingInt(settings["rep_ban_ttl"], 60, 1, 10080)
+	maxTTL := boundedSettingInt(settings["rep_max_ttl"], 1440, 1, 43200)
 	windowStart := now.Add(-time.Duration(windowHours) * time.Hour).Format("2006-01-02 15:04:05")
 
 	// 空闲跳过：无新增攻击日志时不必每分钟全量聚合；窗口滑动与过期清理由每 10 个空闲周期的强制重算兜底
@@ -94,7 +116,7 @@ func (p *Proxy) computeReputation(force bool) {
 	scores, err := p.Store.ScoreIPs(windowStart, threshold)
 	if err != nil {
 		log.Printf("信誉评分聚合失败: %v", err)
-		return
+		return err
 	}
 	for _, sc := range scores {
 		p.mu.RLock()
@@ -126,6 +148,7 @@ func (p *Proxy) computeReputation(force bool) {
 		reason := fmt.Sprintf("近 %dh 攻击评分 %d（%d 次攻击）", windowHours, sc.Score, sc.Count)
 		if err := p.Store.UpsertReputation(sc.IP, sc.Score, banCount, bannedUntil, reason); err != nil {
 			log.Printf("写入信誉记录失败 %s: %v", sc.IP, err)
+			result = err
 			continue
 		}
 		if !alreadyBanned {
@@ -134,12 +157,19 @@ func (p *Proxy) computeReputation(force bool) {
 		}
 	}
 	p.Store.PruneReputation(windowStart)
-	p.RefreshBans()
+	if err := p.refreshBansLocked(); err != nil {
+		return err
+	}
+	return result
 }
 
 func repSettingInt(st *store.Store, key string, def, lo, hi int) int {
+	return boundedSettingInt(st.GetSetting(key), def, lo, hi)
+}
+
+func boundedSettingInt(s string, def, lo, hi int) int {
 	v := def
-	if s := st.GetSetting(key); s != "" {
+	if s != "" {
 		if n, err := strconv.Atoi(s); err == nil {
 			v = n
 		}

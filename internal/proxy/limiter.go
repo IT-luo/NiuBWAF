@@ -33,7 +33,6 @@ func NewLimiter() *Limiter {
 	for i := range l.shards {
 		l.shards[i].buckets = map[string]*bucket{}
 	}
-	go l.gc()
 	return l
 }
 
@@ -80,23 +79,22 @@ func (b *bucket) allow(now time.Time, rate, burst int) bool {
 }
 
 func (l *Limiter) gc() {
-	for now := range time.Tick(5 * time.Minute) {
-		cutoff := now.Add(-10 * time.Minute)
-		for i := range l.shards {
-			sh := &l.shards[i]
-			sh.mu.Lock()
-			for k, b := range sh.buckets {
-				if b.last.Before(cutoff) {
-					delete(sh.buckets, k)
-				}
+	now := time.Now()
+	cutoff := now.Add(-10 * time.Minute)
+	for i := range l.shards {
+		sh := &l.shards[i]
+		sh.mu.Lock()
+		for k, b := range sh.buckets {
+			if b.last.Before(cutoff) {
+				delete(sh.buckets, k)
 			}
-			for _, item := range sh.shields {
-				state := item.Value.(*autoShieldState)
-				if state.last.Before(cutoff) && state.canEvict(now) {
-					sh.removeShield(item)
-				}
-			}
-			sh.mu.Unlock()
 		}
+		for _, item := range sh.shields {
+			state := item.Value.(*autoShieldState)
+			if state.last.Before(cutoff) && state.canEvict(now) {
+				sh.removeShield(item)
+			}
+		}
+		sh.mu.Unlock()
 	}
 }

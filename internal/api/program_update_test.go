@@ -3,12 +3,49 @@ package api
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"niubwaf/internal/programupdate"
 )
+
+func TestProgramUpdateReinstallInstance(t *testing.T) {
+	template, err := os.ReadFile("../../deploy/niubwaf-program-update@.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := programUpdateJob{Source: "github", Version: "v1.6.0", Digest: strings.Repeat("a", 64)}
+	previous := base.unit()
+	for range 2 {
+		job := base
+		if err := job.prepareUnit(string(template), nil); err != nil {
+			t.Fatal(err)
+		}
+		if !updateAttemptPattern.MatchString(job.Attempt) || job.unit() == previous {
+			t.Fatalf("reused instance %s", job.unit())
+		}
+		body, err := json.Marshal(job)
+		var observed programUpdateJob
+		if err != nil || json.Unmarshal(body, &observed) != nil || observed.unit() != job.unit() {
+			t.Fatal("audit lost the submitted instance")
+		}
+		previous = job.unit()
+	}
+	for _, state := range []string{"inactive", "failed", "activating", "active", "deactivating", "unknown"} {
+		job := base
+		err := job.prepareUnit("legacy", func(unit string) (string, error) {
+			if unit != base.unit() {
+				t.Fatal("legacy unit name changed")
+			}
+			return state, nil
+		})
+		if (err == nil) != (state == "inactive" || state == "failed") || job.Attempt != "" {
+			t.Fatalf("legacy state %s: %v, attempt %q", state, err, job.Attempt)
+		}
+	}
+}
 
 func TestProgramUpdateJobState(t *testing.T) {
 	const old, target = "v1.5.0", "v1.6.0"
@@ -89,7 +126,7 @@ func TestProgramUpdateStatusKeepsSuccessfulResult(t *testing.T) {
 
 	for _, current := range []string{version, "v1.5.0"} {
 		rec := httptest.NewRecorder()
-		a.ProgramUpdateHandler(current, false).ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
+		a.ProgramUpdateHandler(current, false, "", nil).ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
 		var response struct {
 			LastResult *programUpdateResult `json:"last_result"`
 		}

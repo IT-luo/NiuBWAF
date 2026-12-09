@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,13 +73,14 @@ func openUpgradeWorker(layout string, count int) (*upgradeWorker, error) {
 		return nil, errors.New("热升级监听器布局或会话标识无效")
 	}
 	w := &upgradeWorker{
-		listeners: make([]*upgradeListener, count),
-		ready:     os.NewFile(upgradeReadyFD, "hot-upgrade-ready"),
-		control:   os.NewFile(upgradeCommandFD, "hot-upgrade-command"),
-		scope:     scope,
-		relay:     os.Getenv(upgradeHubEnv),
-		active:    make(chan struct{}),
-		retired:   make(chan struct{}),
+		listeners:     make([]*upgradeListener, count),
+		ready:         os.NewFile(upgradeReadyFD, "hot-upgrade-ready"),
+		control:       os.NewFile(upgradeCommandFD, "hot-upgrade-command"),
+		scope:         scope,
+		relay:         os.Getenv(upgradeHubEnv),
+		statusAddress: os.Getenv(upgradeStatusEnv),
+		active:        make(chan struct{}),
+		retired:       make(chan struct{}),
 	}
 	syscall.CloseOnExec(upgradeReadyFD)
 	syscall.CloseOnExec(upgradeCommandFD)
@@ -103,10 +105,12 @@ func openUpgradeWorker(layout string, count int) (*upgradeWorker, error) {
 		w.listeners[i] = &upgradeListener{
 			Listener: listener, active: w.active, retired: w.retired, closed: make(chan struct{}),
 		}
+		if w.statusAddress != "" {
+			w.listeners[i].connections = &w.connections
+		}
 	}
 	// Only the supervisor acts on HUP. Workers retire through the pipe.
 	signal.Ignore(syscall.SIGHUP)
-	go w.receiveCommands()
 	return w, nil
 }
 
@@ -132,6 +136,7 @@ type upgradeProcess struct {
 	control *os.File
 	done    chan struct{}
 	waitErr error
+	sample  atomic.Pointer[upgradeConnectionSample]
 }
 
 func (p *upgradeProcess) send(command byte) error {
@@ -183,10 +188,17 @@ func superviseHotUpgrades(path string, args, addresses []string) error {
 		return fmt.Errorf("启动热升级事件中继失败: %w", err)
 	}
 	defer stopRelay()
+	var retiring upgradeRetirements
+	statusAddress, stopStatus, err := retiring.listen(ctx)
+	if err != nil {
+		return fmt.Errorf("启动热升级状态监听失败: %w", err)
+	}
+	defer stopStatus()
 	env := []string{
 		upgradeListenersEnv + "=" + layout.String(),
 		upgradeScopeEnv + "=" + base64.RawURLEncoding.EncodeToString(randomScope[:]),
 		upgradeHubEnv + "=" + relay,
+		upgradeStatusEnv + "=" + statusAddress,
 	}
 	start := func() (*upgradeProcess, error) {
 		return launchUpgradeProcess(ctx, path, args, env, sockets)
@@ -199,9 +211,14 @@ func superviseHotUpgrades(path string, args, addresses []string) error {
 		return fmt.Errorf("启动首个热升级工作进程失败: %w", err)
 	}
 	log.Printf("热升级工作进程已就绪 pid=%d", active.cmd.Process.Pid)
-	var draining []*upgradeProcess
+	return runUpgradeLoop(ctx, reload, active, &retiring, func() (*upgradeProcess, error) {
+		return launchUpgradeProcess(ctx, path, args, append(env, upgradeCandidateEnv+"=1"), sockets)
+	})
+}
+
+func runUpgradeLoop(ctx context.Context, reload <-chan os.Signal, active *upgradeProcess, retiring *upgradeRetirements, start func() (*upgradeProcess, error)) error {
 	defer func() {
-		stopUpgradeProcesses(append(draining, active))
+		stopUpgradeProcesses(append(retiring.processes(), active))
 	}()
 	for {
 		select {
@@ -216,15 +233,10 @@ func superviseHotUpgrades(path string, args, addresses []string) error {
 			}
 			return errors.New("当前工作进程意外退出")
 		case <-reload:
-			alive := draining[:0]
-			for _, retiring := range draining {
-				select {
-				case <-retiring.done:
-				default:
-					alive = append(alive, retiring)
-				}
+			if retiring.snapshot().AtLimit() {
+				log.Printf("热升级已暂缓，退役工作进程达到上限 %d，请在现有连接排空后重试", upgradeRetiringLimit)
+				continue
 			}
-			draining = alive
 			candidate, err := start()
 			if err != nil {
 				if ctx.Err() != nil {
@@ -233,7 +245,7 @@ func superviseHotUpgrades(path string, args, addresses []string) error {
 				log.Printf("热升级失败，继续使用当前工作进程 pid=%d: %v", active.cmd.Process.Pid, err)
 				continue
 			}
-			draining = append(draining, active)
+			retiring.add(active)
 			oldPID := active.cmd.Process.Pid
 			if err := active.send(upgradeRetire); err != nil {
 				log.Printf("通知旧工作进程 pid=%d 停止接收新连接失败: %v", oldPID, err)
@@ -252,7 +264,12 @@ func launchUpgradeProcess(ctx context.Context, path string, args, env []string, 
 	if err != nil {
 		return nil, err
 	}
-	defer ready.Close()
+	keepReady := false
+	defer func() {
+		if !keepReady {
+			ready.Close()
+		}
+	}()
 
 	childCommand, command, err := os.Pipe()
 	if err != nil {
@@ -308,6 +325,8 @@ func launchUpgradeProcess(ctx context.Context, path string, args, env []string, 
 		process.kill()
 		return nil, err
 	}
+	keepReady = true
+	go process.readConnectionSamples(ready)
 	return process, nil
 }
 

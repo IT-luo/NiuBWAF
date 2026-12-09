@@ -16,9 +16,122 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"niubwaf/internal/background"
 )
 
+func TestDailyRefreshRecordsEachProviderFailure(t *testing.T) {
+	for _, fail := range []string{"dbip", "ip2region", "previous install"} {
+		t.Run(fail, func(t *testing.T) {
+			expires := time.Now().Add(time.Hour).UTC()
+			server, key := signedMirror(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/"+fail+".json" {
+					http.Error(w, "unavailable", http.StatusBadGateway)
+					return
+				}
+				const month = "2026-11"
+				if r.URL.Path == "/dbip.json" {
+					digests := map[string]string{}
+					for _, db := range databases {
+						digests[db.archive(month)] = strings.Repeat("a", 64)
+					}
+					json.NewEncoder(w).Encode(map[string]any{"month": month, "sha256": digests})
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"sha256": strings.Repeat("b", 64), "sequence": 1, "expires_at": expires})
+			})
+			u, err := NewWithPublicKey(t.TempDir(), server.URL, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.client.Transport = server.Client().Transport
+			if fail == "previous install" {
+				u.xdbInstallError = "previous install failed"
+			}
+			var registry background.Registry
+			ctx, cancel := context.WithCancel(registry.Context(context.Background()))
+			done := u.RunRefresh(ctx, Runtime{}, false)
+			defer func() { cancel(); <-done }()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				jobs := registry.Snapshot()
+				if len(jobs) == 1 && !jobs[0].LastRun.IsZero() && !jobs[0].Running {
+					s := u.Status()
+					if (s.Error != "") != (fail == "dbip") || s.XDB == nil || (s.XDB.Error != "") != (fail != "dbip") {
+						t.Fatalf("provider status %+v xdb %+v", s, s.XDB)
+					}
+					if jobs[0].Name != "geo.update" || jobs[0].LastError.IsZero() || !jobs[0].LastSuccess.IsZero() {
+						t.Fatalf("task status %+v", jobs[0])
+					}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatal("daily task did not finish")
+		})
+	}
+}
+
 type xdbTestTransport func(*http.Request) (*http.Response, error)
+
+// Set NIUBWAF_TEST_LIVE_XDB=1 to also exercise the pinned public archive over TLS.
+func TestGoProxyXDBEntryPoint(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		t.Run(fmt.Sprintf("live=%t", live), func(t *testing.T) {
+			if live && os.Getenv("NIUBWAF_TEST_LIVE_XDB") != "1" {
+				t.Skip("requires public network")
+			}
+			t.Setenv("NIUBWAF_XDB_SOURCE", "")
+			dir := t.TempDir()
+			u, err := NewWithPublicKey(dir, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport := http.DefaultTransport
+			zipRequests := 0
+			u.client.Transport = xdbTestTransport(func(r *http.Request) (*http.Response, error) {
+				var body string
+				switch r.URL.String() {
+				case xdbModuleURL + ".info":
+					body = `{"Version":"v3.18.0+incompatible"}`
+				case xdbModuleURL + ".zip":
+					zipRequests++
+					body = "version https://git-lfs.github.com/spec/v1"
+				default:
+					return nil, errors.New("provider unavailable")
+				}
+				if live {
+					return transport.RoundTrip(r)
+				}
+				return &http.Response{StatusCode: 200, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			var active string
+			runtime := Runtime{ActiveXDB: func() string { return active }, ApplyXDB: func(path string, selectVersion func() error) error {
+				if err := selectVersion(); err != nil {
+					return err
+				}
+				active = XDBVersion(dir, path)
+				return nil
+			}}
+			ctx := context.Background()
+			if err := u.Refresh(ctx, runtime, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			const want = "c3d5915c69816dd3474943f0c826dcc2fd9aa562"
+			if s := u.Status().XDB; s == nil || s.Latest != want || zipRequests != 0 {
+				t.Fatalf("discovery: %+v, zip requests %d", s, zipRequests)
+			}
+			got, err := u.InstallSelection(ctx, runtime, Selection{XDBVersion: want})
+			if zipRequests != 1 || (err == nil) != live {
+				t.Fatalf("installation: %+v, %v, requests %d", got, err, zipRequests)
+			}
+			path, err := LiveXDB(dir, "")
+			if err != nil || (path != "") != live || (got.XDBVersion == want) != live {
+				t.Fatalf("selection: %q, %+v, %v", path, got, err)
+			}
+		})
+	}
+}
 
 func (f xdbTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
@@ -33,7 +146,8 @@ func TestXDBSelectionRejectsExpiredManifest(t *testing.T) {
 }
 
 func TestOfficialXDBVerifiesGitBlobDigest(t *testing.T) {
-	const content = "official IPv4 fixture"
+	t.Setenv("NIUBWAF_XDB_SOURCE", "github")
+	content := strings.Repeat("x", 256+256*256*8+14-1) + "y"
 	var downloads, fallbackDownloads int
 	version := fmt.Sprintf("%x", sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(content), content))))
 	u, err := New(t.TempDir(), "")
@@ -270,5 +384,28 @@ func TestOversizeDownloadReportsSizeLimit(t *testing.T) {
 	})
 	if _, err := u.get(context.Background(), xdbOfficial, 10); err == nil || strings.Contains(err.Error(), "HTTP 200") {
 		t.Fatalf("expected a size limit error, got %v", err)
+	}
+}
+
+func TestGoProxyDiscoveryFallsBackToPinnedOfficialFile(t *testing.T) {
+	t.Setenv("NIUBWAF_XDB_SOURCE", "")
+	updater, err := New(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	updater.client.Transport = xdbTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls = append(calls, req.Method+" "+req.URL.String())
+		if strings.HasPrefix(req.URL.String(), xdbModuleURL) {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		if req.Method != http.MethodHead || !strings.HasPrefix(req.URL.String(), "https://raw.githubusercontent.com/lionsoul2014/ip2region/c1a1fc7d5941760db3f8431dc05c48cf7f0e30a1/") {
+			t.Fatalf("unexpected fallback: %s %s", req.Method, req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: 11122036, Body: http.NoBody}, nil
+	})
+	release, err := updater.discoverXDB(t.Context())
+	if err != nil || release.digest != "c3d5915c69816dd3474943f0c826dcc2fd9aa562" || len(calls) != 2 {
+		t.Fatalf("release %v, err %v, requests %v", release, err, calls)
 	}
 }

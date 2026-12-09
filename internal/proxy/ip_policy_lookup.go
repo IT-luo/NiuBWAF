@@ -57,14 +57,14 @@ func (p *Proxy) LookupIPPolicy(siteID int64, domain, ip string) (IPPolicySnapsho
 		until := time.Unix(banUntil, 0).UTC()
 		result.Reputation.BannedUntil = &until
 	}
-	result.Reputation.Enabled = p.Store.GetSetting("reputation_enabled") != "off"
-	result.Geo.Mode = p.Store.GetSetting("geoip_mode")
+	result.Reputation.Enabled = site.settings["reputation_enabled"] != "off"
+	result.Geo.Mode = site.settings["geoip_mode"]
 	if result.Geo.Mode == "" {
 		result.Geo.Mode = "off"
 	}
 	result.Geo.Country = p.Geo.Country(ip)
 	result.Geo.CountryName = CountryDisplayName(result.Geo.Country)
-	result.Geo.Blocked = !p.Geo.Check(ip, result.Geo.Mode, p.Store.GetSetting("geoip_countries"))
+	result.Geo.Blocked = !p.Geo.Check(ip, result.Geo.Mode, site.settings["geoip_countries"])
 
 	// Follow the IP checks in ServeHTTP. Request rules and forwarding are
 	// evaluated later with the actual request and upstream context.

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -46,6 +47,12 @@ func (a *API) historicalRequestDiagnostic(r *http.Request, id string) (proxy.Req
 		return d, err
 	}
 	d.Domain, d.Method, d.Module = item.Domain, item.Method, item.Action
+	// Legacy rows may contain a complete request target, including private query data.
+	target, _, _ := strings.Cut(item.URL, "?")
+	target, _, _ = strings.Cut(target, "#")
+	if u, err := url.ParseRequestURI(target); err == nil {
+		d.Path = u.EscapedPath()
+	}
 	d.RuleID, d.Status = item.RuleID, item.Status
 	d.TS, _ = time.ParseInLocation(time.DateTime, item.Ts, time.Local)
 	d.Outcome = "blocked"
