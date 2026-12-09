@@ -87,14 +87,14 @@ worker_health_seconds=`+budget+"\n"+poll)
 }
 
 func TestProgramUpdateForwardingCanary(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the systemd updater and its GNU timeout probe are Linux-only")
+	}
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("requires bash")
 	}
 	python, err := exec.LookPath("python3")
-	if runtime.GOOS == "windows" {
-		python, err = exec.LookPath("python")
-	}
 	if err != nil {
 		t.Skip("requires Python with sqlite3 and ssl")
 	}

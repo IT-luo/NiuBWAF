@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"net/http/httptest"
@@ -131,7 +132,19 @@ func TestLogsAndTopIPsCarryCity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := proxy.New(st, eng, proxy.NewGeoIP(dir), proxy.NewIDCMatcher(dir), proxy.NewTorList(dir), "secret")
+	// Fixtures use only embedded intelligence, without public network requests.
+	intelCtx, cancelIntel := context.WithCancel(context.Background())
+	cancelIntel()
+	idc := proxy.NewIDCMatcherContext(intelCtx, dir)
+	tor := proxy.NewTorListContext(intelCtx, dir)
+	t.Cleanup(idc.Close)
+	t.Cleanup(tor.Close)
+	p := proxy.New(st, eng, proxy.NewGeoIP(dir), idc, tor, "secret")
+	t.Cleanup(func() {
+		if err := p.FinishBackgroundJobs(t.Context()); err != nil {
+			t.Error(err)
+		}
+	})
 	a := New(st, p)
 
 	if err := st.LogAttack(&store.AttackLog{
