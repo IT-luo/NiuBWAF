@@ -158,7 +158,18 @@ for path in (*reversed(binary.parents), binary):
     expected = stat.S_ISREG if path == binary else stat.S_ISDIR
     if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
         raise SystemExit("Installed program and parent directories must be controlled by root")
-children = (supervisor / "task" / pid / "children").read_text().split()
+def child_processes(supervisor):
+    # Linux records children on the thread that started them. Go may fork
+    # on a thread other than the thread group leader.
+    children = set()
+    for thread in (supervisor / "task").iterdir():
+        try:
+            children.update((thread / "children").read_text().split())
+        except FileNotFoundError:
+            continue  # A thread can exit while enumerating /proc.
+    return children
+
+children = child_processes(supervisor)
 def worker_flags(worker):
     args = iter((worker / "cmdline").read_bytes().decode().rstrip("\0").split("\0")[1:])
     flags = {"data": "data", "proxy": "", "tls": "", "admin": "127.0.0.1:9443"}

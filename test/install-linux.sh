@@ -85,6 +85,7 @@ grep -q '改从 GitHub' "$temp/output"
 echo 'PASS interrupted transfer resumes and corrupt accelerator falls back'
 GITEE_ONLY=1 bash "$root/install.sh" --source gitee --check-only --version v1.5.0 >"$temp/output"
 if command -v python3 >/dev/null; then
+    python3 "$root/test/install-discovery.py"
     GITEE_ONLY=1 bash "$root/install.sh" --source gitee --check-only >"$temp/output"
 fi
 echo 'PASS Gitee mode uses only Gitee for version, checksum and package'
