@@ -25,6 +25,7 @@ type observation struct {
 }
 
 type collection struct {
+	disk         *DiskUsage
 	observations map[string]observation
 	covered      []string
 	errors       []CheckError

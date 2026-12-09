@@ -128,3 +128,9 @@ go test ./...          # 单元与集成测试
 Apache-2.0。内嵌的 Coraza v3 与 OWASP CRS 规则集同为 Apache-2.0 许可。
 
 本项目为独立从零实现，不基于任何现有 WAF 产品代码。
+
+### 配置历史与在线情报
+
+运行维护支持恢复历史配置并保留审计记录。实时 IP 情报页显示命中 Spamhaus DROP 的访问。ip2region 默认使用可校验的加速快照。
+
+[配置发布与回滚](docs/runtime-config.md) · [部署指南](DEPLOY.md)

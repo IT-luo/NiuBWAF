@@ -60,10 +60,14 @@ type ManagedSiteCertificate struct {
 }
 
 func (s *Store) ManagedSiteCertificates() ([]ManagedSiteCertificate, error) {
-	rows, err := s.DB.Query(`SELECT s.domain,c.cert_pem,c.key_pem
+	return queryManagedSiteCertificates(s.DB)
+}
+
+func queryManagedSiteCertificates(db configQueryer) ([]ManagedSiteCertificate, error) {
+	rows, err := db.Query(`SELECT s.domain,c.cert_pem,c.key_pem
 		FROM managed_certificate_sites b JOIN sites s ON s.id=b.site_id AND s.domain=b.domain
 		JOIN managed_certificates c ON c.id=b.certificate_id
-		WHERE c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')`, time.Now().Unix())
+		WHERE c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked') ORDER BY s.id`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}

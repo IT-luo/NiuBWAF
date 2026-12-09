@@ -28,13 +28,15 @@ const (
 )
 
 type XDBStatus struct {
-	Active string `json:"active,omitempty"`
-	Latest string `json:"latest,omitempty"`
-	Error  string `json:"error,omitempty"`
+	LoadedDigest string `json:"loaded_digest,omitempty"`
+	Active       string `json:"active,omitempty"`
+	Latest       string `json:"latest,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // SetActive discards a previously verified legacy match if the loaded contents changed.
 func (s *XDBStatus) SetActive(gitDigest, version string) {
+	s.LoadedDigest = gitDigest
 	if version != "" || gitDigest != s.Active {
 		s.Active = version
 	}
@@ -57,6 +59,10 @@ type Runtime struct {
 // Refresh checks or updates both sources. A non-nil selection installs just
 // the requested releases. With a nil selection, auto installs newer releases.
 func (u *Updater) Refresh(ctx context.Context, runtime Runtime, selection *Selection, auto bool) error {
+	return u.refresh(ctx, runtime, selection, auto, false)
+}
+
+func (u *Updater) refresh(ctx context.Context, runtime Runtime, selection *Selection, auto, backgroundCheck bool) error {
 	if !u.task.TryLock() {
 		return ErrBusy
 	}
@@ -83,12 +89,30 @@ func (u *Updater) Refresh(ctx context.Context, runtime Runtime, selection *Selec
 		newerThan = runtime.ActiveDBIP
 	}
 	dbDone := make(chan error, 1)
-	go func() {
-		_, err := u.updateDBIP(ctx, installDBIP, wanted.Version, runtime.ApplyDBIP, newerThan)
-		dbDone <- err
-	}()
-	xdbFound, xdbErr := u.updateXDB(ctx, runtime, installXDB, wanted.XDBVersion)
+	if selection != nil && !installDBIP {
+		dbDone <- nil
+	} else {
+		go func() {
+			_, err := u.updateDBIP(ctx, installDBIP, wanted.Version, runtime.ApplyDBIP, newerThan)
+			dbDone <- err
+		}()
+	}
+	var xdbFound bool
+	var xdbErr error
+	if selection == nil || installXDB {
+		xdbFound, xdbErr = u.updateXDB(ctx, runtime, installXDB, wanted.XDBVersion)
+	}
 	dbErr := <-dbDone
+	if backgroundCheck {
+		status := u.Status()
+		if dbErr == nil && status.Error != "" {
+			dbErr = errors.New(status.Error)
+		}
+		if xdbErr == nil && status.XDB != nil && status.XDB.Error != "" {
+			xdbErr = errors.New(status.XDB.Error)
+		}
+		return errors.Join(dbErr, xdbErr)
+	}
 	if selection != nil {
 		if !installDBIP {
 			dbErr = nil
@@ -125,7 +149,7 @@ func (u *Updater) InstallSelection(ctx context.Context, runtime Runtime, selecti
 }
 
 func (u *Updater) RunRefresh(ctx context.Context, runtime Runtime, auto bool) <-chan struct{} {
-	return runDaily(ctx, func() error { return u.Refresh(ctx, runtime, nil, auto) })
+	return runDaily(ctx, func() error { return u.refresh(ctx, runtime, nil, auto, true) })
 }
 
 type xdbRelease struct {
@@ -138,6 +162,9 @@ type xdbRelease struct {
 func (u *Updater) discoverXDB(ctx context.Context) (xdbRelease, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if u.xdbGoProxy {
+		return u.discoverAcceleratedXDB(ctx)
+	}
 	if u.mirror != nil {
 		page, err := u.readMirrorManifest(ctx, "ip2region.json")
 		if err == downloadResponseError(http.StatusNotFound) {
@@ -177,7 +204,7 @@ func (u *Updater) discoverXDB(ctx context.Context) (xdbRelease, error) {
 		return xdbRelease{}, err
 	}
 	for _, file := range files {
-		if file.Name == xdbName && file.Type == "file" && hexSHA1.MatchString(file.SHA) && file.Size > 0 && file.Size <= maxXDB {
+		if file.Name == xdbName && file.Type == "file" && hexSHA1.MatchString(file.SHA) && file.Size >= 256+256*256*8+14 && file.Size <= maxXDB {
 			return xdbRelease{url: xdbOfficial, digest: file.SHA, size: file.Size}, nil
 		}
 	}
@@ -197,6 +224,11 @@ func (u *Updater) updateXDB(ctx context.Context, runtime Runtime, install bool, 
 		previous = runtime.ActiveXDB()
 	}
 	status := &XDBStatus{Latest: release.digest}
+	// Blob IDs have no chronological ordering. Never auto-replace an existing
+	// database with the pinned snapshot; the operator can select it explicitly.
+	if u.xdbGoProxy && expected == "" && (previous != "" || (runtime.ActiveXDBGitDigest != nil && runtime.ActiveXDBGitDigest() != "")) {
+		install = false
+	}
 	if err == nil && u.mirror == nil && release.digest != "" && previous == "" && runtime.ActiveXDBGitDigest != nil && runtime.ActiveXDBGitDigest() == release.digest {
 		status.Active = release.digest
 		if expected != "" {
@@ -224,6 +256,9 @@ func (u *Updater) updateXDB(ctx context.Context, runtime Runtime, install bool, 
 		}
 		if err == nil {
 			err = runtime.ApplyXDB(path, func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return selectXDB(root, release)
 			})
 			applied = err == nil
@@ -267,6 +302,19 @@ func (u *Updater) stageXDB(ctx context.Context, release xdbRelease) (string, boo
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return "", false, err
 	}
+	if u.xdbGoProxy && release.url == xdbModuleURL+".zip" {
+		primary, cancel := context.WithTimeout(ctx, 90*time.Second)
+		file, staged, err := u.downloadGoProxyXDB(primary, root, path, release)
+		cancel()
+		if err == nil || ctx.Err() != nil || staged {
+			return file, staged, err
+		}
+		file, staged, fallbackErr := u.downloadXDB(ctx, root, path, release, xdbPinnedRaw, "")
+		if fallbackErr != nil {
+			return file, staged, errors.Join(err, fallbackErr)
+		}
+		return file, staged, nil
+	}
 	if release.url != xdbOfficial {
 		return u.downloadXDB(ctx, root, path, release, release.url, "")
 	}
@@ -292,6 +340,10 @@ func (u *Updater) downloadXDB(ctx context.Context, root, path string, release xd
 		return "", false, err
 	}
 	defer body.Close()
+	return u.publishXDB(ctx, root, path, release, body)
+}
+
+func (u *Updater) publishXDB(ctx context.Context, root, path string, release xdbRelease, body io.Reader) (string, bool, error) {
 	temp, err := os.CreateTemp(root, ".pending-xdb-*")
 	if err != nil {
 		return "", false, err

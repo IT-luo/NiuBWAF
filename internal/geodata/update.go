@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"niubwaf/internal/background"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,6 +78,7 @@ var (
 )
 
 type Updater struct {
+	xdbGoProxy      bool
 	root            string
 	mirror          *url.URL
 	client          *http.Client
@@ -90,6 +92,18 @@ type Updater struct {
 
 func New(dataDir, mirror string) (*Updater, error) {
 	u := &Updater{root: filepath.Join(dataDir, rootName)}
+	switch os.Getenv("NIUBWAF_XDB_SOURCE") {
+	case "":
+		u.xdbGoProxy = mirror == ""
+	case "github":
+	case "goproxy.cn":
+		if mirror != "" {
+			return nil, errors.New("请在签名地域库镜像与 goproxy.cn 快照之间选择一个来源")
+		}
+		u.xdbGoProxy = true
+	default:
+		return nil, errors.New("NIUBWAF_XDB_SOURCE 仅支持空值、github 或 goproxy.cn")
+	}
 	if mirror != "" {
 		base, err := url.Parse(mirror)
 		if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
@@ -134,9 +148,14 @@ func runDaily(ctx context.Context, run func() error) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		t := background.Open(ctx, "geo.update")
+		defer t.Close()
 		for ctx.Err() == nil {
 			delay := 24 * time.Hour
-			if errors.Is(run(), ErrBusy) {
+			t.Begin()
+			err := run()
+			t.End(ctx, err)
+			if errors.Is(err, ErrBusy) {
 				delay = 30 * time.Second
 			}
 			timer := time.NewTimer(delay)

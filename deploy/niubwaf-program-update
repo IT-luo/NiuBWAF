@@ -37,7 +37,7 @@ polkit.addRule(function(action, subject) {
     if (subject.user === "niubwaf" &&
         action.id === "org.freedesktop.systemd1.manage-units" &&
         action.lookup("verb") === "start" &&
-        /^niubwaf-program-update@(github|gitee)-v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})-[a-f0-9]{64}[.]service$/.test(action.lookup("unit"))) {
+        /^niubwaf-program-update@(github|gitee)-v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})-[a-f0-9]{64}(_[a-f0-9]{16})?[.]service$/.test(action.lookup("unit"))) {
         return polkit.Result.YES;
     }
 });
@@ -90,11 +90,19 @@ if [[ "$mode" == --enable || "$mode" == --disable ]]; then
     printf '%s' "$NIUB_UPDATE_EMBEDDED_SERVICE" >"$staging/$service_name"
     printf '%s' "$NIUB_UPDATE_EMBEDDED_TIMER" >"$staging/$timer_name"
     chmod 0644 "$staging/$service_name" "$staging/$timer_name"
+    migrate_service=false
     for file in "$service_name" "$timer_name"; do
         if [[ -e "$units/$file" || -L "$units/$file" ]]; then
+            if [[ "$file" == "$service_name" && ! -L "$units/$file" ]] && cmp -s "$units/$file" <(sed 's/^TimeoutStartSec=22min$/TimeoutStartSec=16min/' "$staging/$file"); then
+                migrate_service=true
+                continue
+            fi
             cmp -s "$units/$file" "$staging/$file" || { echo "Existing unit differs: $units/$file" >&2; exit 1; }
         fi
     done
+    if [[ "$migrate_service" == true ]]; then
+        mv -fT -- "$staging/$service_name" "$units/$service_name"
+    fi
     for file in "$service_name" "$timer_name"; do
         if [[ ! -e "$units/$file" && ! -L "$units/$file" ]]; then
             ln -- "$staging/$file" "$units/$file"
@@ -162,6 +170,100 @@ proxy_probe() {
         [[ "$status" == 404 ]]
 }
 
+load_forwarding_canary() {
+    python3 -I - <<'PY'
+import base64
+import json
+import re
+import ssl
+import stat
+from pathlib import Path
+
+config = Path('/etc/niubwaf/program-update-canary.conf')
+ca_file = config.with_name('program-update-canary-ca.pem')
+
+def require(path, kind):
+    info = path.lstat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or not kind(info.st_mode):
+        raise ValueError(f'unsafe ownership, mode, or type: {path}')
+
+def read_small(path, limit):
+    require(path, stat.S_ISREG)
+    with path.open('rb') as stream:
+        contents = stream.read(limit + 1)
+    if len(contents) > limit:
+        raise ValueError(f'file too large: {path}')
+    return contents
+
+try:
+    config.lstat()
+except FileNotFoundError:
+    raise SystemExit(0)
+
+try:
+    for parent in reversed(config.parents):
+        require(parent, stat.S_ISDIR)
+    settings = json.loads(read_small(config, 4096))
+    if not isinstance(settings, dict) or settings.keys() != {'host', 'https_port', 'upstream_port', 'token'}:
+        raise ValueError('expected host, https_port, upstream_port, and token')
+    host, port, upstream_port, token = (settings[key] for key in ('host', 'https_port', 'upstream_port', 'token'))
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    if (not isinstance(host, str) or len(host) > 253 or
+            not re.fullmatch(rf'(?:{label}\.)+(?=[a-z0-9-]*[a-z]){label}', host) or
+            host == 'update-probe.invalid'):
+        raise ValueError('host must be a dedicated lowercase DNS name')
+    if any(type(p) is not int or not 1 <= p <= 65535 for p in (port, upstream_port)) or port == upstream_port:
+        raise ValueError('https_port and upstream_port must be distinct integers from 1 to 65535')
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', token):
+        raise ValueError('token must contain 16 to 128 letters, digits, underscores, or hyphens')
+    ca = read_small(ca_file, 32768)
+    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=ca.decode('ascii'))
+    print(host, port, upstream_port, token, base64.b64encode(ca).decode('ascii'))
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'Invalid program update forwarding canary: {exc}')
+PY
+}
+
+verify_forwarding_canary() {
+    [[ -n "$canary_host" ]] || return 0
+    timeout 4s python3 -I - "$db" "$canary_host" "$canary_port" "$canary_upstream_port" "$canary_token" "$canary_ca" <<'PY'
+import base64
+import http.client
+import socket
+import sqlite3
+import ssl
+import sys
+from contextlib import closing
+from pathlib import Path
+
+db, host, port, upstream_port, token, ca = sys.argv[1:]
+body = (token + '\n').encode('ascii')
+try:
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as database:
+        site = database.execute('SELECT enabled, upstream FROM sites WHERE domain = ?', (host,)).fetchone()
+    upstream = f'http://127.0.0.1:{upstream_port}'
+    if site not in ((1, upstream), (1, upstream + '/')):
+        raise SystemExit(1)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.hostname_checks_common_name = False
+    context.load_verify_locations(cadata=base64.b64decode(ca).decode('ascii'))
+    with socket.create_connection(('127.0.0.1', int(port)), timeout=3) as conn:
+        with context.wrap_socket(conn, server_hostname=host) as tls:
+            tls.sendall((f'GET /niubwaf-upgrade-canary.txt HTTP/1.1\r\nHost: {host}\r\n'
+                         'Accept-Encoding: identity\r\nConnection: close\r\n\r\n').encode('ascii'))
+            with http.client.HTTPResponse(tls) as response:
+                response.begin()
+                encoding = response.headers.get_all('Content-Encoding', [])
+                length = response.headers.get_all('Content-Length', [])
+                if (response.status != 200 or [v.lower() for v in encoding] not in ([], ['identity']) or
+                    response.headers.get_all('Transfer-Encoding') or length != [str(len(body))] or
+                    response.read() != body):
+                    raise SystemExit(1)
+except (OSError, http.client.HTTPException, sqlite3.Error):
+    raise SystemExit(1)
+PY
+}
+
 active_worker() {
     local worker
     worker=$(curl -kfSs --noproxy '*' --max-time 3 -D - -o /dev/null "$console/_niubwaf/health" 2>/dev/null |
@@ -184,6 +286,18 @@ verify_worker() {
         [[ "$(ps -o ppid= -p "$serving_pid" | tr -d '[:space:]')" == "$pid" && "/proc/$serving_pid/exe" -ef "$binary" ]]
 }
 
+check_retiring_capacity() {
+    local headers
+    headers=$(curl -kSs --noproxy '*' --max-time 3 -D - -o /dev/null "$console/_niubwaf/health") || return 1
+    if grep -qi $'^X-NiuBWAF-Retiring-Limit-Reached: true\r$' <<< "$headers"; then
+        echo 'Hot upgrade deferred: wait for retiring worker connections to drain' >&2
+        return 1
+    fi
+}
+
+# Linux allows 90s for Ready + Activate. Allow another 30s for health probes.
+worker_health_seconds=120
+
 restore_previous() {
     local old_version
     old_version=$(cat -- "$pending") || return 1
@@ -193,7 +307,8 @@ restore_previous() {
         sync -f "$binary" &&
         systemctl restart "$unit" &&
         systemctl is-active --quiet "$unit" || return 1
-    for attempt in {1..15}; do
+    local deadline=$((SECONDS + worker_health_seconds))
+    while (( SECONDS < deadline )); do
         if [[ "$(console_get /_niubwaf/health 2>/dev/null)" == "$old_version" ]]; then
             rm -f -- "$pending" && sync -f "$state"
             return $?
@@ -251,6 +366,15 @@ current=${current#NiuB WAF }
 if [[ "$mode" == --check ]]; then
     exec "$binary" program-update-fetch -source "$source" -feed "$feed" -mirror "$mirror" -key "$public_key" -release-floor "$state/release-floor" -current "$current"
 fi
+canary_settings=$(load_forwarding_canary)
+read -r canary_host canary_port canary_upstream_port canary_token canary_ca <<< "$canary_settings"
+unset canary_settings
+readonly canary_host canary_port canary_upstream_port canary_token canary_ca
+if [[ -n "$canary_host" ]]; then
+    [[ "$probe_https" == 1 ]] || { echo 'Program update forwarding canary requires an active HTTPS listener' >&2; exit 1; }
+    [[ "$proxy_https" == "https://127.0.0.1:$canary_port" ]] ||
+        { echo 'Program update forwarding canary port must match NIUB_UPDATE_PROXY_HTTPS on 127.0.0.1' >&2; exit 1; }
+fi
 fetch_binary=$binary
 if [[ "$mode" == --bootstrap ]]; then
     [[ "$current" == v1.5.0 && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
@@ -278,6 +402,7 @@ fi
 trap 'rm -f -- "$candidate" "$restore" "$state/database.next" "$state/binary.next" "$state/bootstrap.pub"' EXIT
 [[ "$("$candidate" -version)" == "NiuB WAF $version" ]]
 console_get / >/dev/null
+verify_forwarding_canary || { echo 'Current worker did not pass the forwarding canary' >&2; exit 1; }
 
 [[ "$(active_worker)" == "$worker" && "$worker_exe" -ef "$binary" ]]
 cp -pL --preserve=mode,ownership,timestamps -- "$worker_exe" "$state/binary.next"
@@ -314,6 +439,10 @@ finish() {
 trap finish EXIT
 trap 'exit 1' TERM INT HUP
 [[ "$(active_worker)" == "$worker" && "$worker_exe" -ef "$binary" ]]
+# v1.5.0 bootstrap uses the legacy worker without a health endpoint.
+if [[ "$mode" != --bootstrap ]]; then
+    check_retiring_capacity
+fi
 printf '%s\n' "$current" >"$pending"
 sync -f "$state"
 chmod --reference="$binary" "$candidate"
@@ -321,11 +450,15 @@ chown --reference="$binary" "$candidate"
 mv -fT -- "$candidate" "$binary"
 sync -f "$binary"
 systemctl reload "$unit"
-for attempt in {1..30}; do
+deadline=$((SECONDS + worker_health_seconds))
+# The old worker shares the proxy listener during handover. Its response cannot verify the candidate.
+while (( SECONDS < deadline )); do
     if systemctl is-active --quiet "$unit" &&
        verify_worker "$version" "$worker" &&
        { [[ "$probe_http" == 0 ]] || proxy_probe "$proxy_http/"; } &&
-       { [[ "$probe_https" == 0 ]] || proxy_probe "$proxy_https/"; }; then
+    { [[ "$probe_https" == 0 ]] || proxy_probe "$proxy_https/"; } &&
+    { [[ -z "$canary_host" ]] || [[ ! -e "/proc/$worker" ]]; } &&
+    verify_forwarding_canary; then
         rm -f -- "$pending"
         sync -f "$state"
         printf 'NiuB WAF %s is active\n' "$version"
@@ -334,4 +467,7 @@ for attempt in {1..30}; do
     sleep 1
 done
 echo 'New worker did not pass health checks' >&2
+if [[ -n "$canary_host" ]]; then
+    echo "Upgrade required the HTTPS forwarding canary for $canary_host" >&2
+fi
 exit 1

@@ -17,11 +17,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +33,7 @@ import (
 	"niubwaf/internal/metrics"
 	"niubwaf/internal/monitor"
 	"niubwaf/internal/proxy"
+	"niubwaf/internal/service"
 	"niubwaf/internal/store"
 )
 
@@ -183,30 +181,14 @@ func (a *API) deleteSessionLocked(token string) {
 // purgeExpiredSessionsLocked 清扫全部过期会话，防止 sessions map 随登录次数无界增长。
 // 调用方必须持有 a.mu。
 func (a *API) purgeExpiredSessionsLocked() {
-	now := time.Now()
-	for k, exp := range a.sessions {
-		if !now.Before(exp) {
-			a.deleteSessionLocked(k)
-		}
-	}
-	for k := range a.csrfTokens {
-		if _, ok := a.sessions[k]; !ok {
-			delete(a.csrfTokens, k)
-		}
-	}
+	service.PurgeLocalSessions(time.Now(), a.sessions, a.csrfTokens, a.deleteSessionLocked)
 }
 
 // PurgeExpiredSessions 是过期会话清扫的加锁入口，供定期维护或测试调用。
 func (a *API) PurgeExpiredSessions() {
-	if a.ConsoleSessionScope != "" {
-		if err := a.Store.PurgeConsoleSessions(); err != nil {
-			log.Printf("清理过期控制台会话失败: %v", err)
-		}
-		return
+	if err := a.Maintenance().PurgeSessions(); err != nil {
+		log.Printf("清理过期控制台会话失败: %v", err)
 	}
-	a.mu.Lock()
-	a.purgeExpiredSessionsLocked()
-	a.mu.Unlock()
 }
 
 const (
@@ -723,7 +705,7 @@ func (a *API) metricsHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	metrics.Default.Handler().ServeHTTP(w, r)
+	a.serveResourceMetrics(w, r)
 }
 
 func (a *API) route(w http.ResponseWriter, r *http.Request) {
@@ -737,12 +719,17 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		}{identity, max(0, time.Until(identity.Expires).Milliseconds())})
 	case path == "/api/session/activity" && r.Method == "POST":
 		a.renewConsoleSession(w, r)
+	case path == "/api/runtime-versions" && r.Method == "GET", strings.HasPrefix(path, "/api/runtime-versions/") && r.Method == "POST":
+		a.runtimeVersions(w, r)
 	case path == "/api/accounts" && (r.Method == "GET" || r.Method == "POST"):
 		a.listOrCreateAccount(w, r)
 	case strings.HasPrefix(path, "/api/accounts/") && (r.Method == "PUT" || r.Method == "DELETE"):
 		a.updateConsoleAccount(w, r, strings.TrimPrefix(path, "/api/accounts/"))
 	case path == "/api/csrf" && r.Method == "GET":
 		a.serveCSRF(w, r)
+	case path == "/api/intel/drop/status" && r.Method == "GET":
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, a.Proxy.ExternalBlocklistStatus())
 	case path == "/api/stats" && r.Method == "GET":
 		a.stats(w, r)
 	case path == "/api/stats/sites" && r.Method == "GET":
@@ -752,7 +739,7 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		if hours <= 0 || hours > 168 {
 			hours = 24
 		}
-		t, err := a.Store.Trend(hours)
+		t, err := a.Store.TrendContext(r.Context(), hours)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -830,12 +817,11 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.saveSite(w, r, id)
 	case strings.HasPrefix(path, "/api/sites/") && r.Method == "DELETE":
 		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/sites/"), 10, 64)
-		if err := a.Store.DeleteSite(id); err != nil {
-			writeErr(w, 500, err.Error())
+		if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.DeleteSite(id) }); err != nil {
+			writeRuntimeEditError(w, err, "删除站点失败")
 			return
 		}
 		a.audit(r, "删除站点", fmt.Sprintf("id=%d", id))
-		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
 	case path == "/api/ip-policy" && r.Method == "GET":
 		a.ipPolicyLookup(w, r)
@@ -872,13 +858,20 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, "添加IP名单", e.Kind+" "+e.IP)
-		a.Proxy.Reload()
+		if !a.applySavedConfig(w) {
+			return
+		}
 		writeJSON(w, map[string]string{"ok": "true"})
 	case strings.HasPrefix(path, "/api/ips/") && r.Method == "DELETE":
 		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/ips/"), 10, 64)
-		a.Store.DeleteIP(id)
+		if err := a.Store.DeleteIP(id); err != nil {
+			writeErr(w, 500, "删除 IP 名单失败")
+			return
+		}
 		a.audit(r, "删除IP名单", fmt.Sprintf("id=%d", id))
-		a.Proxy.Reload()
+		if !a.applySavedConfig(w) {
+			return
+		}
 		writeJSON(w, map[string]string{"ok": "true"})
 	case path == "/api/exclusions" && r.Method == "GET":
 		list, err := a.Store.ListExclusions()
@@ -891,12 +884,11 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.addExclusion(w, r)
 	case strings.HasPrefix(path, "/api/exclusions/") && r.Method == "DELETE":
 		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/exclusions/"), 10, 64)
-		if err := a.Store.DeleteExclusion(id); err != nil {
-			writeErr(w, 500, err.Error())
+		if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.DeleteExclusion(id) }); err != nil {
+			writeRuntimeEditError(w, err, "删除规则豁免失败")
 			return
 		}
 		a.audit(r, "删除规则豁免", fmt.Sprintf("id=%d", id))
-		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
 	case path == "/api/rules" && r.Method == "GET":
 		list, err := a.Store.ListRules()
@@ -926,12 +918,11 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "规则编号无效")
 			return
 		}
-		if err := a.Store.DeleteRule(id); err != nil {
-			writeErr(w, 500, err.Error())
+		if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.DeleteRule(id) }); err != nil {
+			writeRuntimeEditError(w, err, "删除自定义规则失败")
 			return
 		}
 		a.audit(r, "删除自定义规则", fmt.Sprintf("id=%d", id))
-		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
 	case path == "/api/alert/subscriptions" || strings.HasPrefix(path, "/api/alert/subscriptions/") || path == "/api/alert/deliveries":
 		a.alertSubscriptions(w, r)
@@ -1032,15 +1023,16 @@ func (a *API) stats(w http.ResponseWriter, r *http.Request) {
 	location := a.screenLocation.target(func(ctx context.Context) screenLocationResult {
 		return resolveScreenLocation(ctx, a.Proxy.Geo, a.ScreenEgressEnabled)
 	})
-	st := a.Store.Stats()
-	sites, enabled, _ := a.Store.CountSites(r.Context())
+	st := a.Store.StatsContext(r.Context())
+	sites, enabled, countErr := a.Store.CountSites(r.Context())
 	writeJSON(w, map[string]any{
-		"today_reqs": st.TodayReqs, "today_blocks": st.TodayBlocks,
+		"incomplete": st.Incomplete || countErr != nil, "site_counts_incomplete": countErr != nil, "today_reqs": st.TodayReqs, "today_blocks": st.TodayBlocks,
 		"total_reqs": st.TotalReqs, "total_blocks": st.TotalBlocks,
 		"dropped_attack_logs": st.DroppedAttackLogs,
 		"sites":               sites, "sites_enabled": enabled,
 		"geoip_available":     a.Proxy.Geo.Available(),
 		"crs_version":         engine.CRSVersion,
+		"runtime_config":      a.Proxy.ConfigStatus(),
 		"version":             a.Version,
 		"response_inspection": metrics.Default.ResponseInspectionCounts(),
 		"screen_target":       location.point,
@@ -1095,6 +1087,7 @@ func (a *API) top(w http.ResponseWriter, r *http.Request, kind string) {
 
 type consoleSite struct {
 	store.Site
+	Revision          int64                    `json:"revision"`
 	TLSConfigured     bool                     `json:"tls_configured"`
 	UpstreamRedacted  bool                     `json:"upstream_redacted,omitempty"`
 	Ingress           *proxy.SiteIngressStatus `json:"ingress,omitempty"`
@@ -1104,22 +1097,28 @@ type consoleSite struct {
 func siteForConsole(site store.Site, tlsConfigured bool) consoleSite {
 	var redacted bool
 	site.Upstream, redacted = store.DisplayUpstreams(site.Upstream)
-	return consoleSite{Site: site, TLSConfigured: tlsConfigured, UpstreamRedacted: redacted}
+	return consoleSite{Site: site, Revision: site.Revision, TLSConfigured: tlsConfigured, UpstreamRedacted: redacted}
 }
 
 func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 	var input struct {
 		store.Site
-		AuthPass        string `json:"auth_pass"`
-		CertPEM         string `json:"cert_pem"`
-		KeyPEM          string `json:"key_pem"`
-		ClearTLS        bool   `json:"clear_tls"`
-		ReplaceUpstream bool   `json:"replace_upstream"`
+		AuthPass        string          `json:"auth_pass"`
+		CertPEM         string          `json:"cert_pem"`
+		KeyPEM          string          `json:"key_pem"`
+		ClearTLS        bool            `json:"clear_tls"`
+		ReplaceUpstream bool            `json:"replace_upstream"`
+		Revision        json.RawMessage `json:"revision"`
 	}
 	if !decodeJSON(w, r, &input, jsonBodyLimit) {
 		return
 	}
 	s := input.Site
+	var expected int64
+	if id != 0 && input.Revision != nil && (json.Unmarshal(input.Revision, &expected) != nil || expected < 1) {
+		writeErr(w, http.StatusBadRequest, "站点版本无效，请刷新站点列表后重新编辑")
+		return
+	}
 	s.Domain = strings.ToLower(strings.TrimSpace(s.Domain))
 	s.AuthPass = input.AuthPass
 	s.CertPEM = strings.TrimSpace(input.CertPEM)
@@ -1167,27 +1166,27 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 	tlsConfigured := s.CertPEM != ""
 	action := "新增站点"
 	if id == 0 {
-		err = a.Store.CreateSite(&s)
+		err = a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.CreateSite(&s) })
 	} else {
 		s.ID = id
 		action = "修改站点"
 		replaceTLS := input.ClearTLS || tlsConfigured
-		keepUpstream := false
-		var previous *store.Site
-		if !input.ReplaceUpstream || !replaceTLS {
-			var readErr error
-			previous, readErr = a.Store.GetSite(id)
-			if errors.Is(readErr, sql.ErrNoRows) {
-				writeErr(w, http.StatusNotFound, "站点不存在")
-				return
-			}
-			if readErr != nil {
-				writeErr(w, http.StatusInternalServerError, "读取站点失败")
-				return
-			}
-			visible, redacted := store.DisplayUpstreams(previous.Upstream)
-			keepUpstream = !input.ReplaceUpstream && redacted && visible == s.Upstream
+		const conflict = "站点已更改，本次修改未保存。请刷新站点列表，重新打开并核对修改后再保存。"
+		previous, readErr := a.Store.GetSite(id)
+		if errors.Is(readErr, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "站点不存在")
+			return
 		}
+		if readErr != nil {
+			writeErr(w, http.StatusInternalServerError, "读取站点失败")
+			return
+		}
+		if expected != 0 && previous.Revision != expected {
+			writeErr(w, http.StatusConflict, conflict)
+			return
+		}
+		visible, redacted := store.DisplayUpstreams(previous.Upstream)
+		keepUpstream := !input.ReplaceUpstream && redacted && visible == s.Upstream
 		if !replaceTLS {
 			if !strings.EqualFold(strings.TrimSpace(previous.Domain), s.Domain) && previous.CertPEM != "" && previous.KeyPEM != "" {
 				if err := validateSiteCertificate(previous.CertPEM, previous.KeyPEM, s.Domain); err != nil {
@@ -1195,27 +1194,24 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 					return
 				}
 			}
-			tlsConfigured, err = a.Store.UpdateSiteRetainingTLS(&s, previous, keepUpstream)
-			if errors.Is(err, sql.ErrNoRows) {
-				writeErr(w, http.StatusConflict, "站点或证书已更改，请刷新后重试")
-				return
-			}
-		} else if keepUpstream {
-			tlsConfigured, err = a.Store.UpdateSitePreservingUpstream(&s, true)
 		} else {
-			tlsConfigured, err = a.Store.UpdateSite(&s, true)
+			previous = nil // No retained TLS pair to validate at write time.
 		}
-		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "站点不存在")
+		err = a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error {
+			var err error
+			tlsConfigured, err = edit.UpdateSiteIfRevision(&s, replaceTLS, keepUpstream, previous, expected)
+			return err
+		})
+		if errors.Is(err, sql.ErrNoRows) && !errors.Is(err, store.ErrRuntimeCandidate) {
+			writeErr(w, http.StatusConflict, conflict)
 			return
 		}
 	}
 	if err != nil {
-		writeErr(w, 500, "保存失败（域名可能已存在）: "+err.Error())
+		writeRuntimeEditError(w, err, "保存失败（域名可能已存在）")
 		return
 	}
 	a.audit(r, action, s.Domain)
-	a.Proxy.Reload()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, siteForConsole(s, tlsConfigured))
 }
@@ -1264,12 +1260,11 @@ func (a *API) addExclusion(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数名仅允许字母、数字、_ . - [ ]")
 		return
 	}
-	if err := a.Store.AddExclusion(&e); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.AddExclusion(&e) }); err != nil {
+		writeRuntimeEditError(w, err, "保存规则豁免失败")
 		return
 	}
 	a.audit(r, "添加规则豁免", fmt.Sprintf("rule=%d site=%d prefix=%q param=%q", e.RuleID, e.SiteID, e.URLPrefix, e.Param))
-	a.Proxy.Reload()
 	writeJSON(w, e)
 }
 
@@ -1308,34 +1303,37 @@ func (a *API) saveRule(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	compiled, err := engine.CompileRule(engine.RuleDef{
 		ID: cr.ID, SiteID: cr.SiteID, Name: cr.Name, Priority: cr.Priority,
-		Logic: cr.Logic, Conditions: cr.Conditions, Action: cr.Action, ActionParam: cr.ActionParam,
+		Logic: cr.Logic, Conditions: cr.Conditions, Action: cr.Action, ActionParam: cr.ActionParam, Shadow: cr.Shadow,
 	})
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if compiled.AutoShield != nil {
-		if _, err := a.Store.GetSite(cr.SiteID); errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, 400, "规则所属站点不存在")
-			return
-		} else if err != nil {
-			writeErr(w, 500, "读取规则所属站点失败")
-			return
+	cr.ID = id
+	err = a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error {
+		if compiled.AutoShield != nil {
+			if _, err := edit.GetSite(cr.SiteID); err != nil {
+				return err
+			}
 		}
-	}
-	if id == 0 {
-		err = a.Store.CreateRule(&cr)
-		a.audit(r, "新增自定义规则", fmt.Sprintf("%s action=%s site=%d", cr.Name, cr.Action, cr.SiteID))
-	} else {
-		cr.ID = id
-		err = a.Store.UpdateRule(&cr)
-		a.audit(r, "修改自定义规则", fmt.Sprintf("id=%d %s", id, cr.Name))
-	}
-	if err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+		if id == 0 {
+			return edit.CreateRule(&cr)
+		}
+		return edit.UpdateRule(&cr)
+	})
+	if errors.Is(err, sql.ErrNoRows) && !errors.Is(err, store.ErrRuntimeCandidate) {
+		writeErr(w, http.StatusBadRequest, "规则所属站点不存在")
 		return
 	}
-	a.Proxy.Reload()
+	if err != nil {
+		writeRuntimeEditError(w, err, "保存自定义规则失败")
+		return
+	}
+	if id == 0 {
+		a.audit(r, "新增自定义规则", fmt.Sprintf("%s action=%s site=%d", cr.Name, cr.Action, cr.SiteID))
+	} else {
+		a.audit(r, "修改自定义规则", fmt.Sprintf("id=%d %s", id, cr.Name))
+	}
 	writeJSON(w, cr)
 }
 
@@ -1380,15 +1378,18 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 	}
 	described := make([]describedAttackLog, 0, len(list))
 	for _, entry := range list {
-		described = append(described, describeAttackLog(entry))
+		row := describeAttackLog(entry)
+		row.ExternalIntel = a.Proxy.ExternalBlocklistMatch(entry.ClientIP)
+		described = append(described, row)
 	}
 	writeJSON(w, map[string]any{"list": described, "total": total, "page": page, "size": size})
 }
 
 type describedAttackLog struct {
 	store.AttackLog
-	Description string `json:"description"`
-	CountryName string `json:"country_name,omitempty"`
+	ExternalIntel *proxy.DROPMatch `json:"external_intel,omitempty"`
+	Description   string           `json:"description"`
+	CountryName   string           `json:"country_name,omitempty"`
 }
 
 func describeAttackLog(entry store.AttackLog) describedAttackLog {
@@ -1582,54 +1583,6 @@ func csvText(s string) string {
 	return s
 }
 
-func (a *API) reputationLookup(w http.ResponseWriter, r *http.Request) {
-	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
-	if ip == "" {
-		writeErr(w, 400, "需要 ip 参数")
-		return
-	}
-	intel := a.Proxy.IntelLookup(ip)
-	writeJSON(w, map[string]any{
-		"ip":              ip,
-		"whitelisted":     a.Proxy.IsWhitelisted(ip),
-		"blacklisted":     a.Proxy.IsBlacklisted(ip),
-		"banned":          a.Proxy.IsRepBanned(ip),
-		"attack_count":    a.Store.IPAttackCount(ip),
-		"reputation":      a.Store.GetReputation(ip),
-		"geo_country":     intel.Country,
-		"country_name":    proxy.CountryDisplayName(intel.Country),
-		"region":          intel.Region,
-		"region_name":     (proxy.GeoCity{Country: intel.Country, Region: intel.Region}).LocalizedRegion(),
-		"city":            intel.City,
-		"latitude":        intel.Latitude,
-		"longitude":       intel.Longitude,
-		"asn":             intel.ASN,
-		"asn_org":         intel.ASNOrg,
-		"idc":             intel.IDC,
-		"tor":             intel.Tor,
-		"threat_tags":     intel.ThreatTags,
-		"threat_score":    intel.ThreatScore,
-		"threat_provider": intel.ThreatProvider,
-	})
-}
-
-func (a *API) intelTest(w http.ResponseWriter, r *http.Request) {
-	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
-	if ip == "" {
-		ip = "8.8.8.8"
-	}
-	if net.ParseIP(ip) == nil {
-		writeErr(w, 400, "ip 参数无效")
-		return
-	}
-	if !a.Proxy.ThreatEnabled() {
-		writeJSON(w, map[string]any{"enabled": false, "message": "付费情报未启用（需配置 intel_provider=generic + 密钥 + 地址）"})
-		return
-	}
-	res := a.Proxy.ThreatLookup(ip)
-	writeJSON(w, map[string]any{"enabled": true, "ip": ip, "provider": res.Provider, "tags": res.Tags, "score": res.Score})
-}
-
 func (a *API) getSettings(w http.ResponseWriter) {
 	keys := []string{"block_page", "geoip_mode", "geoip_countries", "log_retention_days", "semantic_mode",
 		"reputation_enabled", "rep_window", "rep_threshold", "rep_ban_ttl", "rep_max_ttl", "trusted_proxies",
@@ -1691,10 +1644,6 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		"inspect_geoip_max_age_days": {1, 3650}, "inspect_ip2region_max_age_days": {1, 3650}, "inspect_geo_warn_days": {0, 3650}, "inspect_cooldown_sec": {300, 604800},
 		"bot_path_limit": {0, 128}}
 	repChanged := false
-	trustedChanged := false
-	ctChanged := false
-	scanChanged := false
-	botChanged := false
 	updates := make(map[string]string, len(body))
 	for k, v := range body {
 		if !allowed[k] {
@@ -1721,11 +1670,8 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "bot_verify_crawlers 必须是 on/off")
 				return
 			}
-			botChanged = true
 		}
-		if k == "bot_path_limit" {
-			botChanged = true
-		}
+
 		if k == "intel_provider" && v != "off" && v != "generic" {
 			writeErr(w, 400, "intel_provider 必须是 off/generic")
 			return
@@ -1757,7 +1703,6 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "allowed_content_types 最多 32 项")
 				return
 			}
-			ctChanged = true
 		}
 		if (k == "alert_webhook" || k == "alert_dingtalk" || k == "alert_wecom") && v != "" &&
 			!strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
@@ -1785,7 +1730,6 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			trustedChanged = true
 		}
 		if rg, ok := numRange[k]; ok {
 			n, err := strconv.Atoi(v)
@@ -1797,40 +1741,43 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(k, "rep_") || k == "reputation_enabled" {
 			repChanged = true
 		}
-		if k == "body_scan_kb" {
-			scanChanged = true
-		}
+
 		updates[k] = v
 	}
-	commit := func() error {
-		return a.Store.SetSettingsWithAudit(updates, consoleUser(r).Username, "修改设置", strings.Join(keysOf(updates), ","))
-	}
-	var err error
-	if ctChanged {
-		err = a.Proxy.Engine.SetContentTypesWithCommit(engine.ParseContentTypes(updates["allowed_content_types"]), commit)
-	} else {
-		err = commit()
-	}
+	// Finish the SQLite write before runtime publication acquires the engine build lock.
+	err := a.Store.SetSettingsWithAudit(updates, consoleUser(r).Username, "修改设置", strings.Join(keysOf(updates), ","))
 	if err != nil {
 		log.Printf("应用或保存设置失败: %v", err)
 		writeErr(w, http.StatusInternalServerError, "应用或保存设置失败")
 		return
 	}
-	if scanChanged {
-		// 送检上限是热路径参数，同步生效（不重建引擎）
-		kb, _ := strconv.Atoi(a.Store.GetSetting("body_scan_kb"))
-		a.Proxy.Engine.SetScanLimit(kb << 10)
+	if a.Proxy != nil && store.ChangesRuntimeSettings(updates) && !a.applySavedConfig(w) {
+		return
 	}
 	if repChanged {
 		go a.Proxy.RefreshReputation()
 	}
-	if trustedChanged {
-		go a.Proxy.Reload()
-	}
-	if botChanged {
-		a.Proxy.Reload()
-	}
 	writeJSON(w, map[string]string{"ok": "true"})
+}
+
+func writeRuntimeEditError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, store.ErrRuntimeCandidate) {
+		log.Printf("代理候选配置未提交: %v", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]any{"saved": false, "applied": false, "error": "配置未保存。代理未能校验并发布候选配置，请检查服务日志。"})
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, message)
+}
+
+// The transaction has committed. Clients must not repeat a create operation.
+func (a *API) applySavedConfig(w http.ResponseWriter) bool {
+	if err := a.Proxy.ApplyConfig(); err != nil {
+		writeSavedConfigConflict(w)
+		return false
+	}
+	return true
 }
 
 func keysOf(m map[string]string) []string {
@@ -1898,50 +1845,4 @@ func (a *API) changePass(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, a.sessionCookie(token, consoleIdleSeconds))
 	a.audit(r, "修改控制台密码", "")
 	writeJSON(w, map[string]any{"ok": "true", "must_change": false, "idle_remaining_ms": consoleIdleTimeout.Milliseconds()})
-}
-
-func (a *API) backupDir() string {
-	return filepath.Join(a.DataDir, "backups")
-}
-
-// RunBackup 生成带时间戳的一致性热备份，并清理超出保留份数的旧备份
-func (a *API) RunBackup() (name string, err error) {
-	defer func() {
-		if a.Inspector != nil {
-			if recordErr := a.Inspector.RecordBackupResult(name, err); recordErr != nil {
-				log.Printf("记录数据库备份巡检结果失败: %v", recordErr)
-			}
-		}
-	}()
-	return a.Store.CreateBackup(a.backupDir())
-}
-
-func (a *API) backup(w http.ResponseWriter, r *http.Request) {
-	name, err := a.RunBackup()
-	if err != nil {
-		writeErr(w, 500, "备份失败: "+err.Error())
-		return
-	}
-	a.audit(r, "数据库备份", name)
-	writeJSON(w, map[string]string{"ok": "true", "name": name})
-}
-
-func (a *API) listBackups(w http.ResponseWriter, r *http.Request) {
-	dir := a.backupDir()
-	names, err := store.BackupNames(dir)
-	if err != nil {
-		log.Printf("读取数据库备份目录失败: %v", err)
-		writeErr(w, http.StatusInternalServerError, "读取备份列表失败")
-		return
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	out := []map[string]any{}
-	for _, n := range names {
-		info, err := os.Stat(filepath.Join(dir, n))
-		if err != nil {
-			continue
-		}
-		out = append(out, map[string]any{"name": n, "size": info.Size(), "mtime": info.ModTime().Format("2006-01-02 15:04:05")})
-	}
-	writeJSON(w, out)
 }

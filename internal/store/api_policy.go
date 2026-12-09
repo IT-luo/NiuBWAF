@@ -22,7 +22,11 @@ func (s *Store) APIPolicy(siteID int64) (APIPolicy, error) {
 }
 
 func (s *Store) SetAPIPolicy(siteID int64, p APIPolicy) error {
-	result, err := s.DB.Exec(`INSERT INTO site_api_policies(site_id,mode,prefix,document)
+	return (&RuntimeEdit{s.DB}).SetAPIPolicy(siteID, p)
+}
+
+func (e *RuntimeEdit) SetAPIPolicy(siteID int64, p APIPolicy) error {
+	result, err := e.db.Exec(`INSERT INTO site_api_policies(site_id,mode,prefix,document)
 		SELECT id,?,?,? FROM sites WHERE id=?
 		ON CONFLICT(site_id) DO UPDATE SET mode=excluded.mode,prefix=excluded.prefix,document=excluded.document`,
 		p.Mode, p.Prefix, p.Document, siteID)
@@ -37,7 +41,11 @@ func (s *Store) SetAPIPolicy(siteID int64, p APIPolicy) error {
 }
 
 func (s *Store) EnabledAPIPolicies() (map[int64]APIPolicy, error) {
-	rows, err := s.DB.Query(`SELECT site_id,mode,prefix,document FROM site_api_policies WHERE mode != 'off'`)
+	return queryEnabledAPIPolicies(s.DB)
+}
+
+func queryEnabledAPIPolicies(db configQueryer) (map[int64]APIPolicy, error) {
+	rows, err := db.Query(`SELECT site_id,mode,prefix,document FROM site_api_policies WHERE mode != 'off'`)
 	if err != nil {
 		return nil, err
 	}

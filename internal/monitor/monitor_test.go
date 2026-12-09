@@ -16,8 +16,21 @@ import (
 	"testing"
 	"time"
 
+	"niubwaf/internal/geodata"
 	"niubwaf/internal/store"
 )
+
+func TestGeoSnapshotSanitizesProviderAndPersistedFinding(t *testing.T) {
+	raw := `Get "https://private.invalid/file?token=secret": context deadline exceeded`
+	xdb := &geodata.XDBStatus{Error: raw, LoadedDigest: "current"}
+	m := &Monitor{geoUpdateStatus: func() geodata.Status { return geodata.Status{XDB: xdb} },
+		alerts: map[string]*alertState{"geo_update:ip2region": {Finding: Finding{Kind: "geo_update_failed", Message: raw}}}}
+	s := m.Snapshot()
+	const friendly = "连接更新源超时，请稍后重试"
+	if s.GeoUpdate.XDB.Error != friendly || s.GeoUpdate.XDB.LoadedDigest != "current" || s.Findings[0].Message != "地域库更新失败："+friendly || xdb.Error != raw {
+		t.Fatal("snapshot did not isolate public status from raw provider diagnostics")
+	}
+}
 
 type recordedNotification struct {
 	event   string

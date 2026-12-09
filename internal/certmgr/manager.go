@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/mail"
+	"niubwaf/internal/background"
 	"regexp"
 	"sort"
 	"strings"
@@ -307,10 +308,12 @@ func (m *Manager) Run(ctx context.Context) <-chan struct{} {
 	go func() {
 		defer close(done)
 		tick := time.NewTicker(time.Minute)
+		t := background.Open(ctx, "cert.issue")
+		defer t.Close()
 		defer tick.Stop()
 		for ctx.Err() == nil {
 			for ctx.Err() == nil {
-				worked, err := m.processNext(ctx)
+				worked, err := m.processNextObserved(ctx, t)
 				if err != nil {
 					log.Printf("托管证书任务失败: %v", err)
 				}
@@ -330,6 +333,10 @@ func (m *Manager) Run(ctx context.Context) <-chan struct{} {
 }
 
 func (m *Manager) processNext(ctx context.Context) (bool, error) {
+	return m.processNextObserved(ctx, background.Task{})
+}
+
+func (m *Manager) processNextObserved(ctx context.Context, t background.Task) (worked bool, resultErr error) {
 	now := time.Now()
 	lease := store.RandToken()
 	var c Certificate
@@ -342,6 +349,9 @@ func (m *Manager) processNext(ctx context.Context) (bool, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
+	t.Begin()
+	var issueErr error
+	defer func() { t.End(ctx, errors.Join(resultErr, issueErr)) }()
 	if err != nil {
 		return false, err
 	}
@@ -360,6 +370,7 @@ func (m *Manager) processNext(ctx context.Context) (bool, error) {
 		expires, err = validatePair(certPEM, keyPEM, c.Domains, finished)
 	}
 	if err != nil {
+		issueErr = err
 		result, saveErr := m.db.Exec(`UPDATE managed_certificates SET status='failed',last_error=?,lease='',next_attempt=?
 			WHERE id=? AND lease=?`, err.Error(), finished.Add(time.Hour).Unix(), c.ID, lease)
 		if saveErr == nil && !c.Staging && c.ExpiresAt > 0 && c.LastError == "" && m.alert != nil && ctx.Err() == nil {

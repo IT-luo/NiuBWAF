@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,11 +17,37 @@ import (
 
 // Backup stages and checks a consistent SQLite snapshot before publishing it.
 func (s *Store) Backup(dest string) error {
+	return withBackupLock(filepath.Dir(dest), func() error { return s.backupLocked(dest) })
+}
+
+const pendingPrefix = ".backup-pending-"
+
+// CreateTemp appends decimal digits. SQLite may also leave a sidecar on interruption.
+var pendingBackupName = regexp.MustCompile(`^` + regexp.QuoteMeta(pendingPrefix) + `[0-9]+(-(journal|wal|shm))?$`)
+
+func withBackupLock(dir string, fn func() error) error {
+	return withFileLock(filepath.Join(dir, ".backup.lock"), func() error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Type().IsRegular() && pendingBackupName.MatchString(entry.Name()) {
+				if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		return fn()
+	})
+}
+
+func (s *Store) backupLocked(dest string) error {
 	dest, err := filepath.Abs(dest)
 	if err != nil {
 		return err
 	}
-	pending, err := os.CreateTemp(filepath.Dir(dest), ".backup-pending-*")
+	pending, err := os.CreateTemp(filepath.Dir(dest), pendingPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -79,9 +106,9 @@ func (s *Store) CreateBackup(dir string) (string, error) {
 		return "", err
 	}
 	var name string
-	err := withFileLock(filepath.Join(dir, ".backup.lock"), func() error {
+	err := withBackupLock(dir, func() error {
 		candidate := "niubwaf-" + time.Now().Format("20060102-150405.000000000") + "-" + RandToken()[:12] + ".db"
-		if err := s.Backup(filepath.Join(dir, candidate)); err != nil {
+		if err := s.backupLocked(filepath.Join(dir, candidate)); err != nil {
 			return err
 		}
 		name = candidate

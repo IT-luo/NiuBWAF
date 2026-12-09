@@ -6,7 +6,7 @@ const path = require('node:path');
 
 test('program updater explains missing prerequisites and submits the exact verified version', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
-  const elements = Object.fromEntries(['[data-update-check]', '[data-update-install]', '[data-update-current]', '[data-update-last-result]', 'select', '[role=status]'].map(selector => [selector, {}]));
+  const elements = Object.fromEntries(['[data-update-check]', '[data-update-install]', '[data-update-current]', '[data-update-last-result]', '[data-upgrade-retirement]', '[data-upgrade-refresh]', 'select', '[role=status]'].map(selector => [selector, {}]));
   elements.select.value = 'gitee';
   const panel = {isConnected: true, querySelector: selector => elements[selector]};
   const requests = [];
@@ -34,7 +34,7 @@ test('program updater explains missing prerequisites and submits the exact verif
       assert.equal(url, '/api/program-update');
       if (!options) return capabilities;
       requests.push(JSON.parse(JSON.stringify(options.body)));
-      if (checkError) throw new Error("无法验证正式发行版");
+      if (checkError) throw checkError;
       return options.body.version ? {queued: true} : available;
     },
     panel,
@@ -69,10 +69,15 @@ test('program updater explains missing prerequisites and submits the exact verif
   assert.equal(reloads, 1);
   capabilities = {current: 'v1.6.0', can_check: true, can_install: true,
     last_result: {version: 'v1.6.0', state: 'succeeded'}};
-  checkError = true;
+  elements.select.value = 'gitee';
+  checkError = new Error('发行信息未通过验证，升级已阻止。');
   await init();
   assert.match(elements['[data-update-last-result]'].textContent, /v1.6.0.*通过健康检查/);
-  assert.match(elements['[role=status]'].textContent, /无法验证正式发行版/);
+  assert.match(elements['[role=status]'].textContent, /^Gitee：发行信息未通过验证/);
+  assert.equal(elements['[data-update-install]'].disabled, true);
+  checkError = new TypeError('Failed to fetch');
+  await init();
+  assert.match(elements['[role=status]'].textContent, /无法连接管理台/);
   checkError = false;
   capabilities = {current: 'v1.5.1', can_check: true, can_install: false,
     reason: '服务器尚未启用管理台升级权限。'};
@@ -87,4 +92,16 @@ test('program updater explains missing prerequisites and submits the exact verif
   assert.match(elements['[role=status]'].textContent, /可用新版 v1.6.0.*尚未启用管理台升级权限/);
   assert.equal(elements['[data-update-install]'].disabled, true);
 
+  capabilities = {current: 'v1.5.1', can_check: true, can_install: false, hot_upgrade: {
+    state: 'available', retiring_count: 2, retiring_limit: 2,
+    retiring: [{pid: 100, elapsed_seconds: 15, open_connections: 0}, {pid: 101, elapsed_seconds: 5}],
+  }};
+  await elements['[data-upgrade-refresh]'].onclick();
+  const retirement = elements['[data-upgrade-retirement]'];
+  assert.match(retirement.textContent, /2 \/ 2.*达到上限.*PID 100.*15 秒.*0 条连接.*PID 101.*连接数不可用/);
+  assert.equal(elements['[data-update-install]'].disabled, true);
+  capabilities = {...capabilities, can_install: true, hot_upgrade: {state: 'available', retiring_count: 0, retiring_limit: 2}};
+  await elements['[data-upgrade-refresh]'].onclick();
+  assert.match(retirement.textContent, /0 \/ 2/);
+  assert.equal(elements['[data-update-install]'].disabled, false);
 });

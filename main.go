@@ -25,11 +25,13 @@ import (
 	"time"
 
 	"niubwaf/internal/api"
+	"niubwaf/internal/background"
 	"niubwaf/internal/certmgr"
 	"niubwaf/internal/engine"
 	"niubwaf/internal/geodata"
 	"niubwaf/internal/installstats"
 	"niubwaf/internal/monitor"
+	"niubwaf/internal/programupdate"
 	"niubwaf/internal/proxy"
 	"niubwaf/internal/store"
 	"niubwaf/internal/web"
@@ -146,6 +148,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("打开数据存储失败: %v", err)
 	}
+	if programupdate.ValidVersion(version) {
+		st.SetRuntimeProgramVersion(version)
+	}
 	log.Printf("攻击和审计日志存储: %s", *logStorage)
 	installReporter, err := installstats.NewReporter(*dataDir,
 		os.Getenv("NIUBWAF_INSTALL_STATS_URL"), os.Getenv("NIUBWAF_INSTALL_STATS_TOKEN"))
@@ -196,15 +201,25 @@ func main() {
 		st.SetSetting("cookie_secret", secret)
 	}
 
-	idc := proxy.NewIDCMatcher(*dataDir)
-	tor := proxy.NewTorList(*dataDir)
+	tasks := new(background.Registry)
+	intelCtx := tasks.Context(context.Background())
+	idc := proxy.NewIDCMatcherContext(intelCtx, *dataDir)
+	defer idc.Close()
+	tor := proxy.NewTorListContext(intelCtx, *dataDir)
+	defer tor.Close()
 	log.Printf("IP 情报源就绪（IDC CIDR %d 条 / Tor 出口 %d 个，后台自动刷新）", idc.Status()["count"], tor.Status()["count"])
 
-	newProxy := proxy.NewWithUpstreamLimit
-	if worker != nil {
-		newProxy = proxy.NewWithPausedBackgroundJobs
+	p := proxy.NewPausedWithTasks(st, eng, geo, idc, tor, secret, *upstreamConnections, tasks)
+	p.DROP = &proxy.DROPFeed{}
+	defer p.DROP.Close()
+	if worker == nil {
+		p.ResumeBackgroundJobs()
 	}
-	p := newProxy(st, eng, geo, idc, tor, secret, *upstreamConnections)
+	// A cold start keeps the console available for repairs. A replacement
+	// must never displace a working process without a published configuration.
+	if worker != nil && os.Getenv(upgradeCandidateEnv) == "1" {
+		worker.validate = p.ApplyConfig
+	}
 	if p.Cap.ConfigureTurnstile(os.Getenv("NIUBWAF_TURNSTILE_SITE_KEY"), os.Getenv("NIUBWAF_TURNSTILE_SECRET_KEY")) {
 		log.Println("Turnstile 人机验证已配置")
 	}
@@ -268,6 +283,7 @@ func main() {
 		},
 	}
 	inspector, err := monitor.New(monitor.Config{
+		Tasks: tasks,
 		Store: st, DataDir: *dataDir, DefaultCertFile: defaultCertPath, AdminCertFile: adminCertPath,
 		UpstreamSource: monitor.UpstreamSourceFunc(func(ctx context.Context) ([]monitor.UpstreamStatus, error) {
 			if err := ctx.Err(); err != nil {
@@ -314,6 +330,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx = p.Tasks.Context(ctx)
 	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
 	defer stopMaintenance()
 	geoRequest := func(ctx context.Context, run func(context.Context) error) error {
@@ -326,7 +343,15 @@ func main() {
 		}
 		return run(ctx)
 	}
-	a.ProgramUpdate = a.ProgramUpdateHandler(version, worker != nil)
+	var hotUpgradeStatus func(context.Context) api.HotUpgradeStatus
+	if worker != nil {
+		hotUpgradeStatus = worker.hotUpgradeStatus
+	}
+	var atRetiringLimit func(context.Context) bool
+	if hotUpgradeStatus != nil {
+		atRetiringLimit = func(ctx context.Context) bool { return hotUpgradeStatus(ctx).AtLimit() }
+	}
+	a.ProgramUpdate = a.ProgramUpdateHandler(version, worker != nil, programUpdatePublicKey, hotUpgradeStatus)
 	a.GeoDiscover = func(ctx context.Context) error {
 		return geoRequest(ctx, func(ctx context.Context) error {
 			return geoUpdater.Refresh(ctx, geoRuntime, nil, false)
@@ -350,7 +375,7 @@ func main() {
 
 	adminServer := &http.Server{
 		Addr:              *adminAddr,
-		Handler:           withProgramHealth(a.Handler(console), version, st.DB.PingContext),
+		Handler:           withProgramHealth(a.Handler(console), version, st.DB.PingContext, atRetiringLimit),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -391,52 +416,36 @@ func main() {
 		upgrade = worker
 		settingsDone = watchSharedSettings(ctx, st, p)
 	}
-	var maintenanceDone, certificatesDone, installReportDone, geoUpdateDone, geoFollowDone, programAuditDone <-chan struct{}
+	var maintenanceTasks serviceJoins
 	runErr := runHTTPServices(ctx, services, upgrade, func() {
-		installReportDone = installReporter.Start(maintenanceCtx)
+		p.DROP.Start(tasks.Context(maintenanceCtx))
+		maintenanceTasks.track(installReporter.Start(maintenanceCtx))
 		p.ResumeBackgroundJobs()
-		geoUpdateDone = geoUpdater.RunRefresh(maintenanceCtx, geoRuntime, *geoAutoUpdate)
+		maintenanceTasks.track(geoUpdater.RunRefresh(maintenanceCtx, geoRuntime, *geoAutoUpdate))
 		if worker != nil {
-			geoFollowDone = watchLiveGeoBundle(maintenanceCtx, func() error {
+			maintenanceTasks.track(watchLiveGeoBundle(maintenanceCtx, func() error {
 				geoSwitchMu.Lock()
 				defer geoSwitchMu.Unlock()
 				return errors.Join(followLiveGeoBundle(geo, *dataDir), followLiveXDB(geo, *dataDir))
-			})
+			}))
 		}
 		inspector.Start(maintenanceCtx)
-		maintenanceDone = runMaintenance(maintenanceCtx, st, a)
-		programAuditDone = a.RunProgramUpdateAudit(maintenanceCtx, version)
-		certificatesDone = a.Certificates.Run(maintenanceCtx)
+		maintenanceTasks = append(maintenanceTasks, inspector.Wait)
+		maintenanceTasks.track(runMaintenance(maintenanceCtx, a.Maintenance()))
+		maintenanceTasks.track(a.RunProgramUpdateAudit(maintenanceCtx, version))
+		maintenanceTasks.track(a.Certificates.Run(maintenanceCtx))
 	}, func() {
 		stopMaintenance()
 		p.Hub.Retire()
 		p.RetireBackgroundJobs()
 	})
 	stopMaintenance()
-	p.FinishBackgroundJobs(ctx)
+	runErr = errors.Join(runErr, p.FinishBackgroundJobs(ctx))
 	stop()
 	if settingsDone != nil {
 		<-settingsDone
 	}
-	if maintenanceDone != nil {
-		<-maintenanceDone
-		inspector.Wait()
-	}
-	if certificatesDone != nil {
-		<-certificatesDone
-	}
-	if installReportDone != nil {
-		<-installReportDone
-	}
-	if geoUpdateDone != nil {
-		<-geoUpdateDone
-	}
-	if geoFollowDone != nil {
-		<-geoFollowDone
-	}
-	if programAuditDone != nil {
-		<-programAuditDone
-	}
+	maintenanceTasks.wait()
 	st.Close()
 	if runErr != nil {
 		log.Fatalf("HTTP 服务异常终止: %v", runErr)
@@ -490,6 +499,8 @@ func watchLiveGeoBundle(ctx context.Context, follow func() error) <-chan struct{
 	go func() {
 		defer close(done)
 		const pollInterval = time.Second
+		t := background.Open(ctx, "geo.follow")
+		defer t.Close()
 		const maxRetryInterval = time.Minute
 		timer := time.NewTimer(0)
 		defer timer.Stop()
@@ -504,7 +515,10 @@ func watchLiveGeoBundle(ctx context.Context, follow func() error) <-chan struct{
 			if ctx.Err() != nil {
 				return
 			}
-			if err := follow(); err == nil {
+			t.Begin()
+			err := follow()
+			t.End(ctx, err)
+			if err == nil {
 				lastError = ""
 				delay = pollInterval
 				timer.Reset(delay)

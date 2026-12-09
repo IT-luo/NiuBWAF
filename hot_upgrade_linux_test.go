@@ -32,10 +32,17 @@ func TestLinuxHotUpgradePreservesConnectionsAndRollsBack(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	var retiring upgradeRetirements
+	statusAddress, stopStatus, err := retiring.listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopStatus()
 	start := func(version string) (*upgradeProcess, error) {
 		return launchUpgradeProcess(ctx, path, []string{"-test.run=^TestLinuxHotUpgradeWorker$"}, []string{
 			upgradeListenersEnv + "=1",
 			upgradeScopeEnv + "=" + base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+			upgradeStatusEnv + "=" + statusAddress,
 			upgradeTestWorkerEnv + "=" + version,
 		}, []*os.File{inherited})
 	}
@@ -85,6 +92,7 @@ func TestLinuxHotUpgradePreservesConnectionsAndRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer newWorker.kill()
+	retiring.add(old)
 	if err := old.send(upgradeRetire); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +103,19 @@ func TestLinuxHotUpgradePreservesConnectionsAndRollsBack(t *testing.T) {
 	if got := request(newConn, newReader, "ping"); got != "new:ping\n" {
 		t.Fatalf("new worker did not serve alongside the retiring worker: %q", got)
 	}
+	readerWorker := &upgradeWorker{statusAddress: statusAddress}
+	for {
+		status := readerWorker.hotUpgradeStatus(ctx)
+		if status.RetiringCount == 1 && status.Retiring[0].PID == old.cmd.Process.Pid &&
+			status.Retiring[0].OpenConnections != nil && *status.Retiring[0].OpenConnections == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("retiring worker status: %+v", status)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 	// After the old worker drains and exits, the inherited socket keeps
 	// accepting new connections without rebinding the port.
 	conn.Close()
@@ -102,6 +123,9 @@ func TestLinuxHotUpgradePreservesConnectionsAndRollsBack(t *testing.T) {
 	case <-old.done:
 	case <-ctx.Done():
 		t.Fatal("old worker did not exit after its connection closed")
+	}
+	if status := readerWorker.hotUpgradeStatus(ctx); status.State != "available" || status.RetiringCount != 0 {
+		t.Fatalf("exited worker still present: %+v", status)
 	}
 	if got := request(newConn, newReader, "ping"); got != "new:ping\n" {
 		t.Fatalf("new worker replied %q", got)

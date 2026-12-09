@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -32,7 +33,9 @@ type idcNode struct {
 
 // IDCMatcher 以二进制前缀 trie 做最长匹配，识别 IP 是否属于云厂商/IDC 机房网段
 type IDCMatcher struct {
+	intelRefresh
 	mu      sync.RWMutex
+	entries []idcEntry
 	root4   *idcNode
 	root6   *idcNode
 	count   int
@@ -42,11 +45,16 @@ type IDCMatcher struct {
 }
 
 func NewIDCMatcher(dataDir string) *IDCMatcher {
+	return NewIDCMatcherContext(context.Background(), dataDir)
+}
+
+func NewIDCMatcherContext(ctx context.Context, dataDir string) *IDCMatcher {
 	m := &IDCMatcher{dataDir: dataDir, source: "内置基线", updated: "内置快照"}
 	entries := parseIDCLines(idcBaseline)
+	m.entries = entries
 	m.root4, m.root6, m.count = buildIDCTries(entries)
 	m.loadCache()
-	go m.refreshLoop()
+	m.startLoop(ctx, "intel.idc", 24*time.Hour, m.Refresh)
 	return m
 }
 
@@ -158,27 +166,42 @@ func (m *IDCMatcher) Status() map[string]any {
 	return map[string]any{"count": m.count, "updated": m.updated, "source": m.source}
 }
 
-func (m *IDCMatcher) refreshLoop() {
-	m.Refresh()
-	for range time.Tick(24 * time.Hour) {
-		m.Refresh()
-	}
-}
-
 // Refresh 拉取公开云厂商 CIDR 并重建 trie；失败时沿用现有数据
 func (m *IDCMatcher) Refresh() {
+	if !m.begin() {
+		return
+	}
+	defer m.writer.Unlock()
+	m.task.Begin()
 	entries, err := m.fetch()
+	defer func() { m.task.End(m.context(), err) }()
 	if err != nil {
 		log.Printf("IDC 情报刷新失败（沿用现有数据）: %v", err)
 		return
 	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		seen[entry.provider] = true
+	}
+	source := "在线更新"
+	for _, provider := range []string{"AWS", "GCP", "Cloudflare"} {
+		if !seen[provider] {
+			err = fmt.Errorf("incomplete IDC refresh")
+			source += " · " + provider + " 未更新"
+		}
+	}
+	entries = mergeIDC(m.entries, entries)
+	m.entries = entries
 	root4, root6, count := buildIDCTries(entries)
 	now := time.Now().Format("2006-01-02 15:04:05")
 	m.mu.Lock()
 	m.root4, m.root6, m.count = root4, root6, count
-	m.updated, m.source = now, "在线更新"
+	m.updated, m.source = now, source
 	m.mu.Unlock()
-	m.saveCache(entries)
+	if cacheErr := m.saveCache(entries); cacheErr != nil {
+		err = cacheErr
+		log.Printf("idc 内存已更新，磁盘缓存保存失败：%v", err)
+	}
 	log.Printf("IDC 情报已更新：%d 条 CIDR", count)
 }
 
@@ -198,7 +221,7 @@ func (m *IDCMatcher) fetch() ([]idcEntry, error) {
 			IP string `json:"ipv6_prefix"`
 		} `json:"ipv6_prefixes"`
 	}
-	if err := httpGetJSON(client, "https://ip-ranges.amazonaws.com/ip-ranges.json", &aws); err == nil {
+	if err := httpGetJSON(m.context(), client, "https://ip-ranges.amazonaws.com/ip-ranges.json", &aws); err == nil {
 		for _, p := range aws.Prefixes {
 			add(p.IP, "AWS")
 		}
@@ -212,13 +235,13 @@ func (m *IDCMatcher) fetch() ([]idcEntry, error) {
 			V6 string `json:"ipv6Prefix"`
 		} `json:"prefixes"`
 	}
-	if err := httpGetJSON(client, "https://www.gstatic.com/ipranges/cloud.json", &gcp); err == nil {
+	if err := httpGetJSON(m.context(), client, "https://www.gstatic.com/ipranges/cloud.json", &gcp); err == nil {
 		for _, p := range gcp.Prefixes {
 			add(p.V4, "GCP")
 			add(p.V6, "GCP")
 		}
 	}
-	if body, err := httpGetText(client, "https://www.cloudflare.com/ips-v4/"); err == nil {
+	if body, err := httpGetText(m.context(), client, "https://www.cloudflare.com/ips-v4/"); err == nil {
 		for _, line := range strings.Split(body, "\n") {
 			add(line, "Cloudflare")
 		}
@@ -227,6 +250,20 @@ func (m *IDCMatcher) fetch() ([]idcEntry, error) {
 		return nil, fmt.Errorf("所有 IDC 数据源拉取失败")
 	}
 	return entries, nil
+}
+
+// Replace complete provider groups, retaining the last usable data for absent sources.
+func mergeIDC(old, fresh []idcEntry) []idcEntry {
+	replaced := map[string]bool{}
+	for _, e := range fresh {
+		replaced[e.provider] = true
+	}
+	for _, e := range old {
+		if !replaced[e.provider] {
+			fresh = append(fresh, e)
+		}
+	}
+	return fresh
 }
 
 type idcCache struct {
@@ -246,6 +283,11 @@ func (m *IDCMatcher) loadCache() {
 		return
 	}
 	entries := parseIDCLines(strings.Join(c.Lines, "\n"))
+	if len(entries) == 0 {
+		return
+	}
+	entries = mergeIDC(m.entries, entries)
+	m.entries = entries
 	root4, root6, count := buildIDCTries(entries)
 	m.mu.Lock()
 	m.root4, m.root6, m.count = root4, root6, count
@@ -253,17 +295,23 @@ func (m *IDCMatcher) loadCache() {
 	m.mu.Unlock()
 }
 
-func (m *IDCMatcher) saveCache(entries []idcEntry) {
+func (m *IDCMatcher) saveCache(entries []idcEntry) error {
 	lines := make([]string, 0, len(entries))
 	for _, e := range entries {
 		lines = append(lines, fmt.Sprintf("%s/%d|%s", e.ip.String(), e.plen, e.provider))
 	}
-	data, _ := json.Marshal(idcCache{Updated: time.Now().Format("2006-01-02 15:04:05"), Lines: lines})
-	os.WriteFile(m.cachePath(), data, 0644)
+	return writeIntelCache(m.cachePath(), idcCache{Updated: time.Now().Format("2006-01-02 15:04:05"), Lines: lines})
 }
 
-func httpGetJSON(client *http.Client, url string, v any) error {
-	resp, err := client.Get(url)
+func getIntelResponse(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+func httpGetJSON(ctx context.Context, client *http.Client, url string, v any) error {
+	resp, err := getIntelResponse(ctx, client, url)
 	if err != nil {
 		return err
 	}
@@ -271,15 +319,18 @@ func httpGetJSON(client *http.Client, url string, v any) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
 	if err != nil {
 		return err
+	}
+	if len(body) > 32<<20 {
+		return fmt.Errorf("情报响应超过大小限制")
 	}
 	return json.Unmarshal(body, v)
 }
 
-func httpGetText(client *http.Client, url string) (string, error) {
-	resp, err := client.Get(url)
+func httpGetText(ctx context.Context, client *http.Client, url string) (string, error) {
+	resp, err := getIntelResponse(ctx, client, url)
 	if err != nil {
 		return "", err
 	}
@@ -287,9 +338,12 @@ func httpGetText(client *http.Client, url string) (string, error) {
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > 8<<20 {
+		return "", fmt.Errorf("情报响应超过大小限制")
 	}
 	return string(body), nil
 }

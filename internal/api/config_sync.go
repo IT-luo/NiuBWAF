@@ -99,7 +99,11 @@ func (a *API) applyConfigImport(w http.ResponseWriter, r *http.Request) {
 	if !decodeConfigSyncJSON(w, r, &req, configSyncWrapperLimit) {
 		return
 	}
-	preview, err := a.Store.ApplyConfigImport(&req.Package, req.Mode, store.ConfigApplyExpectation{
+	apply := a.Store.ApplyConfigImport
+	if a.Proxy != nil {
+		apply = a.Proxy.ImportRuntime
+	}
+	preview, err := apply(&req.Package, req.Mode, store.ConfigApplyExpectation{
 		PackageSHA256: req.PackageSHA256, TargetSHA256: req.TargetSHA256,
 		PreviewSHA256: req.PreviewSHA256, ConfirmDeletes: req.ConfirmDeletes,
 	})
@@ -107,27 +111,27 @@ func (a *API) applyConfigImport(w http.ResponseWriter, r *http.Request) {
 		writeConfigSyncError(w, err)
 		return
 	}
-	// Store 已在提交时原子交换 settings 缓存；Reload 同步重建代理规则、站点、名单与证书视图。
-	if a.Proxy != nil {
-		a.Proxy.Reload()
-		if preview.ReputationChanged {
-			a.Proxy.RefreshReputation()
-		}
+	deletes := 0
+	for _, stat := range preview.Stats {
+		deletes += stat.Delete
 	}
-	a.audit(r, "应用配置导入", fmt.Sprintf("mode=%s deletes=%d diff=%d", preview.Mode, configSyncAPIDeleteCount(preview.Stats), len(preview.Diff)))
+	a.audit(r, "应用配置导入", fmt.Sprintf("mode=%s deletes=%d diff=%d", preview.Mode, deletes, len(preview.Diff)))
+	if a.Proxy != nil && preview.ReputationChanged {
+		a.Proxy.RefreshReputation()
+	}
 	writeJSON(w, configImportApplyResponse{OK: true, Preview: *preview})
 }
 
-func configSyncAPIDeleteCount(stats map[string]store.ConfigChangeStats) int {
-	total := 0
-	for _, stat := range stats {
-		total += stat.Delete
-	}
-	return total
+func writeSavedConfigConflict(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusConflict)
+	writeJSON(w, map[string]any{"saved": true, "applied": false, "error": "配置已保存，但代理未能发布新版本。请勿重复提交，请在运行维护中查看状态并检查服务日志。"})
 }
 
 func writeConfigSyncError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrRuntimeCandidate):
+		writeRuntimeEditError(w, err, "配置同步失败")
 	case errors.Is(err, store.ErrConfigConflict):
 		writeErr(w, http.StatusConflict, "目标配置已在预览后变化，请重新预览")
 	case errors.Is(err, store.ErrConfigDigest):

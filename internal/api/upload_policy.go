@@ -55,16 +55,15 @@ func (a *API) siteUploadPolicy(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := a.Store.SetUploadPolicies(siteID, policies); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+		if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.SetUploadPolicies(siteID, policies) }); err != nil {
+			if errors.Is(err, sql.ErrNoRows) && !errors.Is(err, store.ErrRuntimeCandidate) {
 				writeErr(w, http.StatusNotFound, "站点不存在")
 			} else {
-				writeErr(w, http.StatusInternalServerError, "保存上传策略失败")
+				writeRuntimeEditError(w, err, "保存上传策略失败")
 			}
 			return
 		}
 		a.audit(r, "修改上传策略", fmt.Sprintf("%s count=%d", site.Domain, len(policies)))
-		a.Proxy.Reload()
 		writeJSON(w, map[string]string{"ok": "true"})
 	default:
 		w.Header().Set("Allow", "GET, PUT")

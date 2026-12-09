@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"niubwaf/internal/background"
 	"niubwaf/internal/store"
 )
 
@@ -58,6 +59,40 @@ func TestShieldAlertPollDeliversSubscribedSites(t *testing.T) {
 	}
 	if _, reserved := p.lastShield[p.sites["unsubscribed.test"].ID]; reserved {
 		t.Fatal("unsubscribed site consumed a cooldown")
+	}
+}
+
+func TestShieldAlertPartialDeliveryMarksRegistryFailure(t *testing.T) {
+	useAlertTestTransport(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})
+	p := newAlertTestProxy(t)
+	setAlertSetting(t, p, "alert_routing_mode", store.AlertSubscriptionsMode)
+	setAlertSetting(t, p, "alert_enabled", "on")
+	setAlertSetting(t, p, "alert_webhook", "https://notify.test/webhook")
+	setAlertSetting(t, p, "alert_wecom", "invalid")
+	site := store.Site{Name: "one", Domain: "one.test", Upstream: "http://origin.test", Enabled: true}
+	if err := p.Store.CreateSite(&site); err != nil {
+		t.Fatal(err)
+	}
+	p.sites = map[string]*cachedSite{site.Domain: {Site: site}}
+	sub := store.AlertSubscription{Event: store.AlertAutoShield, Channels: []string{"webhook", "wecom"}, Enabled: true}
+	if err := p.Store.SaveAlertSubscription(&sub); err != nil {
+		t.Fatal(err)
+	}
+	p.RefreshShieldAlertRoutes()
+	p.queueShieldAlert(site.ID, site.Domain, 1)
+	var registry background.Registry
+	drain := make(chan struct{})
+	close(drain)
+	p.shieldAlertLoop(registry.Context(t.Context()), drain)
+	jobs := registry.Snapshot()
+	if len(jobs) != 1 || jobs[0].ErrorKind != "failed" || jobs[0].LastError.IsZero() || !jobs[0].LastSuccess.IsZero() {
+		t.Fatalf("unexpected shield task status: %+v", jobs)
+	}
+	records, err := p.Store.ListAlertDeliveries(10)
+	if err != nil || len(records) != 2 || records[0].Result == records[1].Result {
+		t.Fatalf("expected mixed delivery outcomes: %+v, %v", records, err)
 	}
 }
 

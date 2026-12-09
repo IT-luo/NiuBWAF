@@ -7,7 +7,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
+	"niubwaf/internal/background"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"runtime"
+
 	"sort"
 	"strconv"
 	"strings"
@@ -32,18 +34,12 @@ import (
 	"niubwaf/internal/store"
 )
 
-type upstreamTarget struct {
-	u            *url.URL
-	dialAddress  string
-	slots        chan struct{}
-	downUntil    int64 // Unix 秒，0 表示健康
-	nextErrorLog int64 // Unix 秒，限制同一上游故障的重复日志
-}
-
 type cachedSite struct {
+	runtimeEngine *engine.Engine
+	trusted       []*net.IPNet
+	settings      map[string]string
 	store.Site
-	targets        []*upstreamTarget
-	rr             uint64
+	upstreamManager
 	excl           []engine.Exclusion
 	rules          []engine.CompiledRule
 	rateRules      []engine.CompiledRule
@@ -56,23 +52,6 @@ type cachedSite struct {
 	verifyCrawlers bool
 	botPathLimit   int
 	ingressSeen    *atomic.Int64
-}
-
-// pick 轮询选择健康上游；全部故障时仍返回一个尝试转发
-func (s *cachedSite) pick() *upstreamTarget {
-	n := len(s.targets)
-	if n == 0 {
-		return nil
-	}
-	now := time.Now().Unix()
-	start := int(atomic.AddUint64(&s.rr, 1))
-	for i := 0; i < n; i++ {
-		t := s.targets[(start+i)%n]
-		if atomic.LoadInt64(&t.downUntil) <= now {
-			return t
-		}
-	}
-	return s.targets[start%n]
 }
 
 type Hub struct {
@@ -126,6 +105,9 @@ func (h *Hub) broadcastLocked(data []byte) {
 }
 
 type Proxy struct {
+	DROP              *DROPFeed
+	healthCursor      atomic.Uint64
+	Tasks             *background.Registry
 	Store             *store.Store
 	Engine            *engine.Engine
 	Geo               *GeoIP
@@ -139,6 +121,7 @@ type Proxy struct {
 	crawlers          *crawlerVerifier
 	botPaths          botPathTracker
 	upstreamLimit     int
+	upstreamPools     upstreamPools
 	upstreamTransport *http.Transport
 	uploadBudget      uploadBudget
 	inspectionBytes   atomic.Int64
@@ -149,6 +132,9 @@ type Proxy struct {
 	// HTTPSAddr 提供 HTTP→HTTPS 跳转使用的对外端口。
 	HTTPSAddr string
 
+	activeConfig *store.RuntimeConfig
+	activeEngine *engine.Engine
+	publication  ConfigStatus
 	reloadMu     sync.Mutex
 	mu           sync.RWMutex
 	sites        map[string]*cachedSite
@@ -180,6 +166,9 @@ type Proxy struct {
 	lastShield          map[int64]time.Time
 
 	backgroundMu   sync.Mutex
+	stopWorker     context.CancelFunc
+	workerJobs     sync.WaitGroup
+	activeJobs     sync.WaitGroup
 	stopBackground context.CancelFunc
 	drainShield    chan struct{}
 	shieldDone     chan struct{}
@@ -199,10 +188,15 @@ func NewWithUpstreamLimit(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *
 // NewWithPausedBackgroundJobs initializes a worker without running global
 // reputation calculations or alerts before that worker is active.
 func NewWithPausedBackgroundJobs(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *IDCMatcher, tor *TorList, secret string, limit int) *Proxy {
+	return NewPausedWithTasks(st, eng, geo, idc, tor, secret, limit, new(background.Registry))
+}
+
+func NewPausedWithTasks(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *IDCMatcher, tor *TorList, secret string, limit int, tasks *background.Registry) *Proxy {
 	if limit < 0 {
 		limit = DefaultUpstreamConnections
 	}
 	p := &Proxy{
+		Tasks: tasks,
 		Store: st, Engine: eng, Geo: geo, IDC: idc, Tor: tor,
 		Limiter: NewLimiter(), Cap: NewCaptcha(secret), Hub: NewHub(),
 		Ana:       NewAnalytics(st, geo),
@@ -212,13 +206,20 @@ func NewWithPausedBackgroundJobs(st *store.Store, eng *engine.Engine, geo *GeoIP
 	p.Hub.pauseRateFeed(true)
 	p.Reload()
 	p.RefreshShieldAlertRoutes()
-	go func() {
-		for range time.Tick(30 * time.Second) {
-			p.Reload()
-		}
-	}()
-	go p.healthLoop()
-	go p.qpsLoop()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.stopWorker = cancel
+	start := func(name string, interval time.Duration, run func() error) {
+		t := background.Open(p.Tasks.Context(ctx), name)
+		p.workerJobs.Go(func() {
+			defer t.Close()
+			periodically(ctx, interval, func() { t.Begin(); t.End(ctx, run()) })
+		})
+	}
+	start("proxy.reload", 30*time.Second, p.ApplyConfig)
+	start("proxy.qps", time.Second, func() error { p.broadcastQPS(); return nil })
+	start("proxy.analytics", time.Minute, p.Ana.Persist)
+	start("proxy.limiter", 5*time.Minute, func() error { p.Limiter.gc(); return nil })
+	start("proxy.health", 5*time.Second, func() error { p.refreshHealth(ctx); return nil })
 	return p
 }
 
@@ -232,12 +233,14 @@ func (p *Proxy) ResumeBackgroundJobs() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.stopBackground = cancel
+	ctx = p.Tasks.Context(ctx)
 	p.Hub.pauseRateFeed(false)
 	p.RefreshShieldAlertRoutes()
-	go p.reputationLoop(ctx)
-	go p.alertLoop(ctx)
+	p.activeJobs.Go(func() { p.reputationLoop(ctx) })
+	p.activeJobs.Go(func() { p.alertLoop(ctx) })
 	if p.shieldDone == nil {
 		shieldCtx, cancelShield := context.WithCancel(context.Background())
+		shieldCtx = p.Tasks.Context(shieldCtx)
 		drain, done := make(chan struct{}), make(chan struct{})
 		p.drainShield, p.shieldDone, p.cancelShield = drain, done, cancelShield
 		go func() {
@@ -259,15 +262,30 @@ func (p *Proxy) RetireBackgroundJobs() {
 func (p *Proxy) PauseBackgroundJobs() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	p.FinishBackgroundJobs(ctx)
+	p.backgroundMu.Lock()
+	defer p.backgroundMu.Unlock()
+	p.stopActiveJobs()
+	p.finishShield(ctx)
 }
 
 // FinishBackgroundJobs drains this worker's final shield batch before its store
 // closes. Process shutdown can cancel pending delivery through ctx.
-func (p *Proxy) FinishBackgroundJobs(ctx context.Context) {
+func (p *Proxy) FinishBackgroundJobs(ctx context.Context) error {
 	p.backgroundMu.Lock()
 	defer p.backgroundMu.Unlock()
+	if p.stopWorker != nil {
+		p.stopWorker()
+	}
 	p.stopActiveJobs()
+	p.finishShield(ctx)
+	p.workerJobs.Wait()
+	if p.Ana != nil {
+		return p.Ana.Persist()
+	}
+	return nil
+}
+
+func (p *Proxy) finishShield(ctx context.Context) {
 	if p.shieldDone == nil {
 		return
 	}
@@ -285,21 +303,40 @@ func (p *Proxy) FinishBackgroundJobs(ctx context.Context) {
 func (p *Proxy) stopActiveJobs() {
 	if p.stopBackground != nil {
 		p.stopBackground()
+		p.activeJobs.Wait()
 		p.stopBackground = nil
 	}
 }
 
 const healthCheckUserAgent = "NiuBWAF-HealthCheck/1.0"
 
-// healthLoop 定期探测已启用站点的上游。
-func (p *Proxy) healthLoop() {
-	for range time.Tick(5 * time.Second) {
-		metrics.Default.SetUpstreams(p.checkUpstreams())
+func periodically(ctx context.Context, interval time.Duration, run func()) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if ctx.Err() == nil {
+				run()
+			}
+		}
 	}
 }
 
-// 只探测配置的上游。任意 HTTP 响应仍视为可达，连接失败时摘除 5 秒。
-func (p *Proxy) checkUpstreams() []metrics.UpstreamSample {
+func (p *Proxy) refreshHealth(ctx context.Context) {
+	round, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	ups := p.checkUpstreams(round)
+	if ctx.Err() == nil {
+		metrics.Default.SetUpstreams(ups)
+	}
+}
+
+const healthProbeWorkers = 8
+
+func (p *Proxy) checkUpstreams(ctx context.Context) []metrics.UpstreamSample {
 	client := &http.Client{
 		Timeout: 2 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -307,30 +344,70 @@ func (p *Proxy) checkUpstreams() []metrics.UpstreamSample {
 		},
 	}
 	p.mu.RLock()
-	var sites []*cachedSite
+	type job struct {
+		domain string
+		target *upstreamTarget
+	}
+	var jobs []job
 	for _, site := range p.sites {
 		if site.Enabled {
-			sites = append(sites, site)
+			for _, target := range site.targets {
+				jobs = append(jobs, job{site.Domain, target})
+			}
 		}
 	}
 	p.mu.RUnlock()
-	var ups []metrics.UpstreamSample
-	for _, site := range sites {
-		for _, target := range site.targets {
-			up := probeUpstream(client, target.u.String()+"/") == nil
-			var downUntil int64
-			if !up {
-				downUntil = time.Now().Unix() + 5
+	sort.SliceStable(jobs, func(i, j int) bool {
+		if jobs[i].domain != jobs[j].domain {
+			return jobs[i].domain < jobs[j].domain
+		}
+		return jobs[i].target.u.String() < jobs[j].target.u.String()
+	})
+	start := 0
+	if len(jobs) > 0 {
+		start = int(p.healthCursor.Load() % uint64(len(jobs)))
+	}
+	dispatched := uint64(0)
+	indices := make(chan int)
+	var workers sync.WaitGroup
+	for range min(healthProbeWorkers, len(jobs)) {
+		workers.Go(func() {
+			for i := range indices {
+				if ctx.Err() != nil {
+					return
+				}
+				j := jobs[i]
+				j.target.probe(ctx, client)
 			}
-			atomic.StoreInt64(&target.downUntil, downUntil)
-			ups = append(ups, metrics.UpstreamSample{Site: site.Domain, URL: store.DisplayUpstreamURL(target.u), Up: up})
+		})
+	}
+dispatch:
+	for i := range jobs {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case indices <- (start + i) % len(jobs):
+			dispatched++
+		}
+	}
+	close(indices)
+	workers.Wait()
+	p.healthCursor.Add(dispatched)
+	if ctx.Err() == context.Canceled {
+		return nil
+	}
+	ups := make([]metrics.UpstreamSample, 0, len(jobs))
+	for _, j := range jobs {
+		status := j.target.healthStatus()
+		if status.CheckedAt != nil {
+			ups = append(ups, metrics.UpstreamSample{Site: j.domain, URL: status.URL, Up: status.Up, CheckedAt: *status.CheckedAt})
 		}
 	}
 	return ups
 }
 
-func probeUpstream(client *http.Client, target string) error {
-	req, err := http.NewRequest(http.MethodGet, target, nil)
+func probeUpstream(ctx context.Context, client *http.Client, target string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return err
 	}
@@ -340,12 +417,18 @@ func probeUpstream(client *http.Client, target string) error {
 		return err
 	}
 	_ = resp.Body.Close()
+	// Redirects (without following them) and 4xx such as authentication or
+	// a missing root route still establish reachability. 5xx indicates failure.
+	if resp.StatusCode/100 == 5 {
+		return fmt.Errorf("upstream probe returned HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
 type TargetStatus struct {
-	URL string `json:"url"`
-	Up  bool   `json:"up"`
+	CheckedAt *time.Time `json:"checked_at,omitempty"`
+	URL       string     `json:"url"`
+	Up        bool       `json:"up"`
 }
 
 type UpstreamStatus struct {
@@ -357,314 +440,12 @@ type UpstreamStatus struct {
 func (p *Proxy) UpstreamHealth() []UpstreamStatus {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	now := time.Now().Unix()
 	out := []UpstreamStatus{}
 	for _, s := range p.sites {
-		st := UpstreamStatus{SiteID: s.ID, Domain: s.Domain, Targets: []TargetStatus{}}
-		for _, t := range s.targets {
-			st.Targets = append(st.Targets, TargetStatus{URL: store.DisplayUpstreamURL(t.u), Up: atomic.LoadInt64(&t.downUntil) <= now})
-		}
+		st := UpstreamStatus{SiteID: s.ID, Domain: s.Domain, Targets: s.status()}
 		out = append(out, st)
 	}
 	return out
-}
-
-func (p *Proxy) Reload() {
-	p.reloadMu.Lock()
-	defer p.reloadMu.Unlock()
-
-	sites, err := p.Store.ListSites()
-	if err != nil {
-		log.Printf("加载站点失败: %v", err)
-		return
-	}
-	policies, err := p.Store.EnabledAPIPolicies()
-	if err != nil {
-		log.Printf("加载 API 契约失败: %v", err)
-		return
-	}
-	uploadPolicies, err := p.Store.UploadPoliciesBySite()
-	if err != nil {
-		log.Printf("加载上传策略失败: %v", err)
-		return
-	}
-	m := map[string]*cachedSite{}
-	excls, err := p.Store.ListExclusions()
-	if err != nil {
-		log.Printf("加载规则豁免失败: %v", err)
-		return
-	}
-	var globalExcl []engine.Exclusion
-	perSite := map[int64][]engine.Exclusion{}
-	for _, x := range excls {
-		e := engine.Exclusion{RuleID: x.RuleID, URLPrefix: x.URLPrefix, Param: x.Param}
-		if x.SiteID == 0 {
-			globalExcl = append(globalExcl, e)
-		} else {
-			perSite[x.SiteID] = append(perSite[x.SiteID], e)
-		}
-	}
-	crs, err := p.Store.ListRules()
-	if err != nil {
-		log.Printf("加载自定义规则失败: %v", err)
-		return
-	}
-	var globalRules []engine.CompiledRule
-	var globalShadowRules []cachedShadowRule
-	perSiteRules := map[int64][]engine.CompiledRule{}
-	perSiteShadowRules := map[int64][]cachedShadowRule{}
-	for _, r := range crs {
-		if !r.Enabled {
-			continue
-		}
-		cr, err := engine.CompileRule(engine.RuleDef{
-			ID: r.ID, SiteID: r.SiteID, Name: r.Name, Priority: r.Priority,
-			Logic: r.Logic, Conditions: r.Conditions, Action: r.Action, ActionParam: r.ActionParam, Shadow: r.Shadow,
-		})
-		if err != nil {
-			log.Printf("自定义规则 %d(%s) 编译失败，已跳过: %v", r.ID, r.Name, err)
-			continue
-		}
-		if r.Shadow {
-			sr := cachedShadowRule{rule: cr, definition: shadowRuleDefinition(r)}
-			if r.SiteID == 0 {
-				globalShadowRules = append(globalShadowRules, sr)
-			} else {
-				perSiteShadowRules[r.SiteID] = append(perSiteShadowRules[r.SiteID], sr)
-			}
-		} else if r.SiteID == 0 {
-			globalRules = append(globalRules, cr)
-		} else {
-			perSiteRules[r.SiteID] = append(perSiteRules[r.SiteID], cr)
-		}
-	}
-	p.mu.RLock()
-	type targetKey struct {
-		siteID int64
-		url    string
-	}
-	oldTargets := map[targetKey]*upstreamTarget{}
-	originSlots := map[string]chan struct{}{}
-	oldShadow := map[shadowRuleKey]cachedShadowRule{}
-	oldShields := map[shadowRuleKey]*shieldRuleVersion{}
-	oldPolicies := map[int64]*cachedSite{}
-	for _, os := range p.sites {
-		if os.apiPolicy != nil {
-			oldPolicies[os.ID] = os
-		}
-		for _, t := range os.targets {
-			oldTargets[targetKey{os.ID, t.u.String()}] = t
-			originSlots[upstreamOrigin(t.u)] = t.slots
-		}
-		for _, sr := range os.shadowRules {
-			oldShadow[shadowRuleKey{siteID: os.ID, ruleID: sr.rule.ID}] = sr
-		}
-		for id, version := range os.shieldVersions {
-			oldShields[shadowRuleKey{siteID: os.ID, ruleID: id}] = version
-		}
-	}
-	p.mu.RUnlock()
-	limit := p.upstreamLimit
-	if p.upstreamTransport == nil {
-		limit = DefaultUpstreamConnections
-	}
-	verifyCrawlers := p.Store.GetSetting("bot_verify_crawlers") == "on"
-	botPathLimit, _ := strconv.Atoi(p.Store.GetSetting("bot_path_limit"))
-	botPathLimit = max(0, min(128, botPathLimit))
-	for _, s := range sites {
-		var targets []*upstreamTarget
-		for _, raw := range strings.Split(s.Upstream, ",") {
-			raw = strings.TrimSpace(raw)
-			if raw == "" {
-				continue
-			}
-			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" {
-				log.Printf("站点 %s 存在无效上游地址", s.Domain)
-				continue
-			}
-			target := oldTargets[targetKey{s.ID, u.String()}]
-			if target == nil {
-				address := upstreamAddress(u)
-				origin := u.Scheme + "://" + address
-				slots := originSlots[origin]
-				if slots == nil && limit > 0 {
-					slots = make(chan struct{}, limit)
-					originSlots[origin] = slots
-				}
-				target = &upstreamTarget{u: u, dialAddress: address, slots: slots}
-			}
-			targets = append(targets, target)
-		}
-		if len(targets) == 0 {
-			log.Printf("站点 %s 无有效上游地址", s.Domain)
-			continue
-		}
-		cs := &cachedSite{Site: s, targets: targets, verifyCrawlers: verifyCrawlers, botPathLimit: botPathLimit}
-		if policies := uploadPolicies[s.ID]; len(policies) > 0 {
-			cs.uploadPolicies = make(map[uploadRoute]store.UploadPolicy, len(policies))
-			for _, policy := range policies {
-				cs.uploadPolicies[uploadRoute{method: policy.Method, path: policy.Path}] = policy
-			}
-		}
-		if cs.verifyCrawlers && cs.Enabled && cs.BotMode != "" && cs.BotMode != "off" && p.crawlers != nil {
-			p.crawlers.refreshIfDue()
-		}
-		if config, ok := policies[s.ID]; ok {
-			digest := sha256.Sum256([]byte(config.Document))
-			old := oldPolicies[s.ID]
-			if old != nil && old.apiDigest == digest && old.apiPolicy.Mode == config.Mode && old.apiPolicy.Prefix == config.Prefix {
-				cs.apiPolicy, cs.apiDigest = old.apiPolicy, digest
-			} else {
-				policy, err := apispec.Compile(context.Background(), config.Mode, config.Prefix, config.Document)
-				if err != nil {
-					log.Printf("站点 %s API 契约编译失败: %v", s.Domain, err)
-					if old != nil {
-						cs.apiPolicy, cs.apiDigest = old.apiPolicy, old.apiDigest
-					}
-				} else {
-					cs.apiPolicy, cs.apiDigest = policy, digest
-				}
-			}
-		}
-		cs.excl = append(append([]engine.Exclusion{}, globalExcl...), perSite[s.ID]...)
-		rules := append(append([]engine.CompiledRule{}, globalRules...), perSiteRules[s.ID]...)
-		sort.SliceStable(rules, func(i, j int) bool {
-			if rules[i].Priority != rules[j].Priority {
-				return rules[i].Priority < rules[j].Priority
-			}
-			return rules[i].ID < rules[j].ID
-		})
-		for _, rule := range rules {
-			switch {
-			case rule.AutoShield != nil:
-				if !s.Enabled {
-					continue
-				}
-				if cs.shieldVersions == nil {
-					cs.shieldVersions = make(map[int64]*shieldRuleVersion)
-				}
-				key := shadowRuleKey{siteID: s.ID, ruleID: rule.ID}
-				version := oldShields[key]
-				if version != nil && version.policy == *rule.AutoShield {
-					delete(oldShields, key)
-				} else {
-					version = &shieldRuleVersion{policy: *rule.AutoShield}
-				}
-				cs.shieldVersions[rule.ID] = version
-				cs.shieldRules = append(cs.shieldRules, rule)
-			case rule.Action == engine.RuleActionRateLimit:
-				cs.rateRules = append(cs.rateRules, rule)
-			default:
-				cs.rules = append(cs.rules, rule)
-			}
-		}
-		shadowRules := append(append([]cachedShadowRule{}, globalShadowRules...), perSiteShadowRules[s.ID]...)
-		for _, sr := range shadowRules {
-			key := shadowRuleKey{siteID: s.ID, ruleID: sr.rule.ID}
-			if old, ok := oldShadow[key]; ok && old.definition == sr.definition {
-				sr.stats = old.stats
-			} else {
-				sr.stats = &shadowRuleStats{since: time.Now()}
-			}
-			cs.shadowRules = append(cs.shadowRules, sr)
-		}
-		sort.SliceStable(cs.shadowRules, func(i, j int) bool {
-			if cs.shadowRules[i].rule.Priority != cs.shadowRules[j].rule.Priority {
-				return cs.shadowRules[i].rule.Priority < cs.shadowRules[j].rule.Priority
-			}
-			return cs.shadowRules[i].rule.ID < cs.shadowRules[j].rule.ID
-		})
-		m[strings.ToLower(s.Domain)] = cs
-	}
-	ips, err := p.Store.ListIPs("")
-	if err != nil {
-		log.Printf("加载 IP 名单失败: %v", err)
-		return
-	}
-	var bn, wn []*net.IPNet
-	bi, wi := map[string]bool{}, map[string]bool{}
-	now := time.Now().Format("2006-01-02 15:04:05")
-	for _, e := range ips {
-		if e.ExpiresAt != "" && e.ExpiresAt < now {
-			continue
-		}
-		if strings.Contains(e.IP, "/") {
-			_, n, err := net.ParseCIDR(e.IP)
-			if err != nil {
-				continue
-			}
-			if e.Kind == "black" {
-				bn = append(bn, n)
-			} else {
-				wn = append(wn, n)
-			}
-		} else {
-			if e.Kind == "black" {
-				bi[e.IP] = true
-			} else {
-				wi[e.IP] = true
-			}
-		}
-	}
-	certs := map[string]*tls.Certificate{}
-	for domain, cs := range m {
-		if cs.CertPEM == "" || cs.KeyPEM == "" {
-			continue
-		}
-		cert, err := tls.X509KeyPair([]byte(cs.CertPEM), []byte(cs.KeyPEM))
-		if err != nil {
-			log.Printf("站点 %s 证书解析失败: %v", domain, err)
-			continue
-		}
-		certs[domain] = &cert
-	}
-	managed, err := p.Store.ManagedSiteCertificates()
-	if err != nil {
-		log.Printf("加载托管证书失败: %v", err)
-		return
-	}
-	managedCerts := make(map[string]*tls.Certificate, len(managed))
-	for _, item := range managed {
-		cert, err := tls.X509KeyPair([]byte(item.CertPEM), []byte(item.KeyPEM))
-		if err != nil {
-			log.Printf("站点 %s 托管证书解析失败: %v", item.Domain, err)
-			continue
-		}
-		if cert.Leaf == nil {
-			cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
-			if err != nil {
-				log.Printf("站点 %s 托管证书解析失败: %v", item.Domain, err)
-				continue
-			}
-		}
-		managedCerts[strings.ToLower(item.Domain)] = &cert
-	}
-	dynBlack, err := p.Store.ActiveBans(now)
-	if err != nil {
-		log.Printf("加载 IP 封禁失败: %v", err)
-		return
-	}
-	if err := p.Engine.SetContentTypes(engine.ParseContentTypes(p.Store.GetSetting("allowed_content_types"))); err != nil {
-		log.Printf("应用允许内容类型失败: %v", err)
-	}
-	p.Engine.SetScanLimit(p.bodyScanLimit())
-	p.mu.Lock()
-	for _, version := range oldShields {
-		version.retired.Store(true)
-	}
-	if len(oldShields) != 0 {
-		// Drain retired mutations and free their slots before publishing new snapshots.
-		p.Limiter.purgeRetiredShields()
-	}
-	p.initIngressTraffic(m)
-	p.sites, p.blackNet, p.whiteNet, p.blackIP, p.whiteIP = m, bn, wn, bi, wi
-	p.trustedNet = engine.ParseTrustedProxies(p.Store.GetSetting("trusted_proxies"))
-	p.certs = certs
-	p.managedCerts = managedCerts
-	p.dynBlack = dynBlack
-	p.pruneDynPools(m)
-	p.mu.Unlock()
 }
 
 func (p *Proxy) SetDefaultCert(certPEM, keyPEM []byte) error {
@@ -751,19 +532,33 @@ func httpsRedirectHost(host, listenAddr string) string {
 
 const publicServerName = "NiuBWAF"
 
+func (p *Proxy) engineFor(site *cachedSite) *engine.Engine {
+	if site.runtimeEngine != nil {
+		return site.runtimeEngine
+	}
+	return p.Engine
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", publicServerName)
 	if r.Method == http.MethodConnect {
 		http.Error(w, "CONNECT is not supported", http.StatusMethodNotAllowed)
 		return
 	}
+	host := strings.ToLower(stripPort(r.Host))
+
 	p.mu.RLock()
 	trusted := p.trustedNet
-	p.mu.RUnlock()
 	ip := engine.ClientIP(r, trusted)
+	site := p.sites[host]
+	black := p.matchIP(ip, p.blackNet, p.blackIP)
+	white := p.matchIP(ip, p.whiteNet, p.whiteIP)
+	repBanned := p.dynBlack[ip] > time.Now().Unix()
+	p.mu.RUnlock()
 
 	start := time.Now()
 	metricSite, metricBlocked := "", false
+	var escapedPath string
 	var sw *statusWriter
 	defer func() {
 		if sw != nil && sw.diagnostic.Module == "resp" && sw.diagnostic.Outcome == "blocked" {
@@ -779,10 +574,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if sw != nil {
 			sw.diagnostic.complete(sw.code)
+			p.emitDROP(ip, site.Domain, sw.diagnostic.ReqID, sw.diagnostic.Outcome, sw.code)
 			p.diagnostics.record(sw.diagnostic)
 			refHost, refPage := externalReferer(r.Referer(), metricSite)
 			p.Ana.Record(ReqStat{
-				IP: ip, Host: metricSite, Path: truncStr(r.URL.Path, pathMaxLen), Page: visitedPage(p.requestUsesTLS(r), metricSite, r.URL.EscapedPath()),
+				IP: ip, Host: metricSite, Path: truncStr(r.URL.Path, pathMaxLen), Page: visitedPage(usesTLS(r, site.trusted), metricSite, escapedPath),
 				UA: r.Header.Get("User-Agent"), Referer: refHost, RefererPage: refPage,
 				Status: sw.code, Blocked: metricBlocked,
 			})
@@ -794,20 +590,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host := strings.ToLower(stripPort(r.Host))
 	metricSite = "unknown"
-	p.mu.RLock()
-	site := p.sites[host]
-	black := p.matchIP(ip, p.blackNet, p.blackIP)
-	white := p.matchIP(ip, p.whiteNet, p.whiteIP)
-	repBanned := p.dynBlack[ip] > time.Now().Unix()
-	p.mu.RUnlock()
-
-	reqID := store.RandToken()[:12]
+	reqID := newRequestID()
+	escapedPath = r.URL.EscapedPath()
 	w.Header().Set(requestDiagnosticHeader, reqID)
 	if site == nil {
 		metricBlocked = true
-		d := RequestDiagnostic{ReqID: reqID, TS: start, Method: diagnosticMethod(r.Method), Status: http.StatusNotFound}
+		d := RequestDiagnostic{ReqID: reqID, TS: start, Method: diagnosticMethod(r.Method), Path: escapedPath, Status: http.StatusNotFound}
 		d.setWAFDecision("rejected", "未找到该域名对应的防护站点", "routing", 0)
 		p.diagnostics.record(d)
 		WriteBlock(w, http.StatusNotFound, RenderBlockPage("", map[string]string{
@@ -820,6 +609,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	site.noteIngressTraffic(start, r)
 	sw = &statusWriter{ResponseWriter: w, diagnostic: RequestDiagnostic{
 		ReqID: reqID, TS: start, Domain: site.Domain, Method: diagnosticMethod(r.Method),
+		Path: escapedPath,
 	}}
 	w = sw
 
@@ -835,9 +625,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if site.Enabled && site.HTTPRedirect && p.HTTPSAddr != "" && !p.requestUsesTLS(r) {
+	if site.Enabled && site.HTTPRedirect && p.HTTPSAddr != "" && !usesTLS(r, site.trusted) {
 		if target := httpsRedirectHost(host, p.HTTPSAddr); target != "" {
 			sw.diagnostic.setWAFDecision("redirected", "站点配置将 HTTP 重定向至 HTTPS", "routing", 0)
+			p.Store.AddTraffic(site.ID, false, 0)
 			http.Redirect(w, r, "https://"+target+r.URL.RequestURI(), http.StatusMovedPermanently)
 			return
 		}
@@ -851,7 +642,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if action == "waf" || action == "semantic" {
 			reason = AttackDescription(action, ruleID, reason)
 		}
-		WriteBlock(w, status, RenderBlockPage(p.Store.GetSetting("block_page"), map[string]string{
+		WriteBlock(w, status, RenderBlockPage(site.settings["block_page"], map[string]string{
 			"REQ_ID": reqID, "REASON": reason, "CLIENT_IP": ip,
 			"DOMAIN": host, "TIME": nowStr(), "RULE_ID": fmt.Sprintf("%d", ruleID),
 		}))
@@ -867,20 +658,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !site.Enabled || white {
-		p.forward(w, r, site, ip, reqID, false)
+		p.forward(w, r, site, ip, reqID, site.Enabled)
 		return
 	}
 	if black {
 		block(http.StatusForbidden, "blacklist", "客户端 IP 位于黑名单", 0)
 		return
 	}
-	if repBanned && p.Store.GetSetting("reputation_enabled") != "off" {
+	if repBanned && site.settings["reputation_enabled"] != "off" {
 		block(http.StatusForbidden, "reputation", "IP 信誉自动封禁：近期攻击行为过多", 0)
 		return
 	}
 
-	geoMode := p.Store.GetSetting("geoip_mode")
-	geoCountries := p.Store.GetSetting("geoip_countries")
+	geoMode := site.settings["geoip_mode"]
+	geoCountries := site.settings["geoip_countries"]
 	if !p.Geo.Check(ip, geoMode, geoCountries) {
 		block(http.StatusForbidden, "geo", "基于地理位置的访问控制：该区域被限制访问", 0)
 		return
@@ -889,7 +680,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rateRule, shieldRule *engine.CompiledRule
 	if len(site.rules) > 0 || len(site.shadowRules) > 0 || len(site.rateRules) > 0 || len(site.shieldRules) > 0 {
 		in := &engine.RuleInput{
-			ClientIP: ip, Method: r.Method, Path: r.URL.Path, EscapedPath: r.URL.EscapedPath(), URL: r.URL.RequestURI(),
+			ClientIP: ip, Method: r.Method, Path: r.URL.Path, EscapedPath: escapedPath, URL: r.URL.RequestURI(),
 			Header: r.Header, Query: r.URL.Query(), Country: p.Geo.Country(ip),
 		}
 		// 全部影子规则独立评估完成后，才进入原有真实规则动作链。
@@ -898,7 +689,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rid := customRuleIDBase + int(hit.ID)
 			switch hit.Action {
 			case "allow":
-				p.forward(w, r, site, ip, reqID, false)
+				p.forward(w, r, site, ip, reqID, true)
 				return
 			case "block":
 				reason := hit.ActionParam
@@ -917,6 +708,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case "captcha":
 				purpose := "rule-" + strconv.FormatInt(hit.ID, 10)
 				if !p.Cap.ValidCookie(r, ip, site.ID, purpose) {
+					metricBlocked = true
 					p.Store.AddTraffic(site.ID, true, 0)
 					logEvent("challenged", "custom", "命中自定义规则，触发人机验证："+hit.Name, rid, http.StatusTooManyRequests)
 					p.Cap.Issue(w, ip, host, site.ID, purpose, r.URL.RequestURI())
@@ -1030,9 +822,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	defaultLimit := min(p.bodyInspectLimit(), int64(p.Engine.ScanLimit()))
+	defaultLimit := min(inspectLimit(site.settings["body_inspect_kb"]), int64(p.engineFor(site).ScanLimit()))
 	limit := defaultLimit
-	route := uploadRoute{method: r.Method, path: r.URL.EscapedPath()}
+	route := uploadRoute{method: r.Method, path: escapedPath}
 	uploadPolicy, matchedUpload := site.uploadPolicies[route]
 	if matchedUpload {
 		limit = int64(uploadPolicy.MaxBodyMiB) << 20
@@ -1063,7 +855,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				metrics.Default.IncOverloadRejected("upload_capacity")
 				sw.diagnostic.setWAFDecision("rejected", "大文件上传并发槽位或在途请求体容量已满", "upload_capacity", 0)
 				w.Header().Set("Retry-After", "1")
-				WriteBlock(w, http.StatusServiceUnavailable, RenderBlockPage(p.Store.GetSetting("block_page"), map[string]string{
+				WriteBlock(w, http.StatusServiceUnavailable, RenderBlockPage(site.settings["block_page"], map[string]string{
 					"REQ_ID": reqID, "REASON": "大文件上传繁忙，请稍后重试",
 					"CLIENT_IP": ip, "DOMAIN": host, "TIME": nowStr(),
 				}))
@@ -1146,9 +938,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	detect := func(info *engine.RequestInfo) engine.Result {
 		if matchedUpload {
-			return p.Engine.DetectUpload(site.WAFMode, site.excl, info, int(limit))
+			return p.engineFor(site).DetectUpload(site.WAFMode, site.excl, info, int(limit))
 		}
-		return p.Engine.Detect(site.WAFMode, site.excl, info)
+		return p.engineFor(site).Detect(site.WAFMode, site.excl, info)
 	}
 	res := detect(requestInfo)
 	if !res.Blocked && len(body) > 0 {
@@ -1181,12 +973,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logEvent("observed", "api_schema", "API 契约观察："+diagnostic, 0, http.StatusOK)
 	}
 
-	semMode := p.Store.GetSetting("semantic_mode")
+	semMode := site.settings["semantic_mode"]
 	if semMode == "" {
 		semMode = "observe"
 	}
 	if semMode != "off" {
-		if hit := p.Engine.Semantic(site.excl, r.URL.RequestURI(), body); hit != nil {
+		if hit := p.engineFor(site).Semantic(site.excl, r.URL.RequestURI(), body); hit != nil {
 			if semMode == "block" {
 				block(http.StatusForbidden, "semantic", hit.Msg, hit.RuleID)
 				return
@@ -1252,37 +1044,6 @@ func upstreamAddress(u *url.URL) string {
 	return net.JoinHostPort(host, port)
 }
 
-func (t *upstreamTarget) acquire(ctx context.Context) error {
-	if t.slots == nil {
-		return nil
-	}
-	select {
-	case t.slots <- struct{}{}:
-		return nil
-	default:
-	}
-	waitStart := time.Now()
-	metrics.Default.StartUpstreamWait()
-	defer func() { metrics.Default.FinishUpstreamWait(time.Since(waitStart)) }()
-	timer := time.NewTimer(upstreamSlotWait)
-	defer timer.Stop()
-	select {
-	case t.slots <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errUpstreamBusy
-	}
-}
-
-func (t *upstreamTarget) serve(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Request) {
-	if t.slots != nil {
-		defer func() { <-t.slots }()
-	}
-	rp.ServeHTTP(w, r)
-}
-
 // dialUpstream 限制同时建连的数量，已建立的连接继续服务请求与长流。
 func dialUpstream(ctx context.Context, network, address string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
@@ -1312,15 +1073,6 @@ func (p *proxyBufferPool) Put(buf []byte) {
 	p.pool.Put((*[proxyResponseBufferSize]byte)(buf))
 }
 
-func (t *upstreamTarget) recordFailure(err error) {
-	now := time.Now().Unix()
-	atomic.StoreInt64(&t.downUntil, now+10)
-	next := atomic.LoadInt64(&t.nextErrorLog)
-	if now >= next && atomic.CompareAndSwapInt64(&t.nextErrorLog, next, now+int64(upstreamErrorLogInterval/time.Second)) {
-		log.Printf("上游错误 %s (%T)", store.DisplayUpstreamURL(t.u), err)
-	}
-}
-
 // 取消活跃连接上限时仍保留有界的空闲连接池。
 // ResponseHeaderTimeout 仅约束响应头到达，不限制 SSE/WebSocket 的后续流式 body。
 func newUpstreamTransport(limit int) *http.Transport {
@@ -1345,9 +1097,10 @@ var upstreamTransport = newUpstreamTransport(DefaultUpstreamConnections)
 const inspectionBodyBudget int64 = 32 << 20
 
 // bodyInspectLimit 返回请求体缓冲上限，完整检查还受引擎送检上限约束。
-func (p *Proxy) bodyInspectLimit() int64 {
+func (p *Proxy) bodyInspectLimit() int64 { return inspectLimit(p.Store.GetSetting("body_inspect_kb")) }
+func inspectLimit(value string) int64 {
 	kb := 2048
-	if v := p.Store.GetSetting("body_inspect_kb"); v != "" {
+	if v := value; v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			kb = n
 		}
@@ -1356,9 +1109,9 @@ func (p *Proxy) bodyInspectLimit() int64 {
 }
 
 // bodyScanLimit 返回送检上限（字节）。默认 16KB，可由设置 body_scan_kb 调整（16KB–1MB）。
-func (p *Proxy) bodyScanLimit() int {
+func scanLimit(value string) int {
 	kb := 16
-	if v := p.Store.GetSetting("body_scan_kb"); v != "" {
+	if v := value; v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			kb = n
 		}
@@ -1403,6 +1156,12 @@ const maxSiteAuthChecks = 8
 // A trusted TLS terminator must replace, rather than append to, the incoming
 // X-Forwarded-Proto header. Direct HTTP clients cannot assert HTTPS.
 func (p *Proxy) requestUsesTLS(r *http.Request) bool {
+	p.mu.RLock()
+	trusted := p.trustedNet
+	p.mu.RUnlock()
+	return usesTLS(r, trusted)
+}
+func usesTLS(r *http.Request, nets []*net.IPNet) bool {
 	directTLS := r.TLS != nil
 	proto := r.Header.Values("X-Forwarded-Proto")
 	if len(proto) != 1 {
@@ -1420,9 +1179,7 @@ func (p *Proxy) requestUsesTLS(r *http.Request) bool {
 	if ip == nil {
 		return directTLS
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, trusted := range p.trustedNet {
+	for _, trusted := range nets {
 		if trusted.Contains(ip) {
 			return scheme == "https"
 		}
@@ -1434,7 +1191,7 @@ func (p *Proxy) requireSiteAuth(w http.ResponseWriter, r *http.Request, site *ca
 	if site.AuthUser == "" {
 		return true
 	}
-	if !p.requestUsesTLS(r) {
+	if !usesTLS(r, site.trusted) {
 		if sw, ok := w.(*statusWriter); ok {
 			sw.diagnostic.setWAFDecision("rejected", "站点身份认证要求 HTTPS", "site_auth_tls", 0)
 		}
@@ -1543,7 +1300,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					pr.Out.Header.Del("Authorization")
 				}
 				proto := "http"
-				if p.requestUsesTLS(pr.In) {
+				if usesTLS(pr.In, site.trusted) {
 					proto = "https"
 				}
 				pr.Out.Header.Set("X-Forwarded-For", ip)
@@ -1561,7 +1318,7 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 				w.Header().Set("Server", publicServerName)
 				if errors.Is(err, errResponseInspectionBlocked) {
 					msg := AttackDescription("resp", responseBlock.RuleID, responseBlock.Msg)
-					WriteBlock(w, responseBlock.Status, RenderBlockPage(p.Store.GetSetting("block_page"), map[string]string{
+					WriteBlock(w, responseBlock.Status, RenderBlockPage(site.settings["block_page"], map[string]string{
 						"REQ_ID": reqID, "REASON": msg, "CLIENT_IP": ip,
 						"DOMAIN": site.Domain, "TIME": nowStr(), "RULE_ID": strconv.Itoa(responseBlock.RuleID),
 					}))

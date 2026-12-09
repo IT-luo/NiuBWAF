@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -173,9 +174,9 @@ func (p *Proxy) queueShieldAlert(siteID int64, domain string, ruleID int64) {
 	p.shieldAlerts[siteID] = shieldAlert{siteID: siteID, domain: domain, ruleID: ruleID, queued: now}
 }
 
-func (p *Proxy) checkShieldAlerts(ctx context.Context) {
+func (p *Proxy) checkShieldAlerts(ctx context.Context) error {
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	p.RefreshShieldAlertRoutes()
 	enabled := p.Store.AlertRoutingMode() == store.AlertSubscriptionsMode && p.Store.GetSetting("alert_enabled") == "on"
@@ -202,39 +203,41 @@ func (p *Proxy) checkShieldAlerts(ctx context.Context) {
 		log.Printf("自动加盾告警队列已满，丢弃 %d 次告警", dropped)
 	}
 	slices.SortFunc(pending, func(a, b shieldAlert) int { return a.queued.Compare(b.queued) })
-	jobs := make(chan shieldAlert, len(pending))
-	for _, item := range pending {
-		jobs <- item
+	failures := make([]error, len(pending))
+	jobs := make(chan int, len(pending))
+	for i := range pending {
+		jobs <- i
 	}
 	close(jobs)
 	var deliveries sync.WaitGroup
 	for range min(shieldDeliveryWorkers, len(pending)) {
 		deliveries.Go(func() {
-			for item := range jobs {
+			for i := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				p.deliverShieldAlert(ctx, item)
+				failures[i] = p.deliverShieldAlert(ctx, pending[i])
 			}
 		})
 	}
 	deliveries.Wait()
+	return errors.Join(append(failures, ctx.Err())...)
 }
 
-func (p *Proxy) deliverShieldAlert(ctx context.Context, item shieldAlert) {
+func (p *Proxy) deliverShieldAlert(ctx context.Context, item shieldAlert) error {
 	if time.Since(item.queued) > shieldAlertMaxAge {
-		return
+		return nil
 	}
 	p.mu.RLock()
 	site := p.sites[strings.ToLower(item.domain)]
 	current := site != nil && site.ID == item.siteID && site.Enabled
 	p.mu.RUnlock()
 	if !current {
-		return
+		return nil
 	}
 	msg := fmt.Sprintf("NiuB WAF 告警：站点 %s 已触发接口自动加盾（规则 %d）。", item.domain, item.ruleID)
 	fields := map[string]any{"site_id": item.siteID, "domain": item.domain, "rule_id": item.ruleID}
-	delivered, err := p.Notify(ctx, store.AlertAutoShield, msg, fields)
+	delivered, err := p.notifyChannels(ctx, store.AlertAutoShield, msg, fields)
 	if delivered || err != nil {
 		p.alertMu.Lock()
 		if p.lastShield == nil {
@@ -243,4 +246,5 @@ func (p *Proxy) deliverShieldAlert(ctx context.Context, item shieldAlert) {
 		p.lastShield[item.siteID] = time.Now()
 		p.alertMu.Unlock()
 	}
+	return err
 }

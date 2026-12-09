@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NiuB WAF 管理控制台</title>
 <script src="theme.js?v=2"></script>
-<link rel="stylesheet" href="style.css?v=console-accessibility">
+<link rel="stylesheet" href="style.css?v=task-summary">
 <link rel="stylesheet" href="incident-operations.css?v=1">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 </head>
@@ -78,6 +78,7 @@
       <a href="#/tuning" data-view="tuning" aria-label="规则调优" title="规则调优"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg><span>规则调优</span></a>
       <a href="#/rules" data-view="rules" aria-label="自定义规则" title="自定义规则"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg><span>自定义规则</span></a>
       <a href="#/ips" data-view="ips" aria-label="黑白名单" title="黑白名单"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg><span>黑白名单</span></a>
+      <a href="#/intelLive" data-view="intelLive" aria-label="实时 IP 情报" title="实时 IP 情报"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>实时 IP 情报</span></a>
       <a href="#/reputation" data-view="reputation" aria-label="IP 信誉" title="IP 信誉"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/></svg><span>IP 信誉</span></a>
       <div class="nav-label">系统</div>
       <a href="#/certificates" data-view="certificates" aria-label="证书管理" title="证书管理"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span>证书管理</span></a>
@@ -110,6 +111,10 @@
 <script src="ip-policy.js?v=1"></script>
 <script src="site-diagnostics.js?v=1"></script>
 <script src="alert-subscriptions.js?v=1"></script>
-<script src="app.js?v=group-range"></script>
+<script src="intel-live.js?v=3"></script>
+<script src="reputation.js?v=2"></script>
+<script src="backup-panel.js"></script>
+<script src="runtime-versions.js?v=2"></script>
+<script src="app.js?v=config-origin"></script>
 </body>
 </html>

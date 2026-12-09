@@ -36,7 +36,10 @@ func TestRequestDiagnosticsDistinguishObservationsAndResponseSources(t *testing.
 		p.ServeHTTP(rec, req)
 		return rec, requireDiagnostic(t, p, rec)
 	}
-	allowed, d := perform("/?token=fixture-private-token", browser)
+	allowed, d := perform("/a%2Fb?token=fixture-private-token", browser)
+	if d.Path != "/a%2Fb" {
+		t.Fatalf("diagnostic path = %q", d.Path)
+	}
 	if allowed.Code != 200 || len(allowed.Header().Values(requestDiagnosticHeader)) != 1 || idAtOrigin.Load() != d.ReqID || d.Source != "origin" || d.Outcome != "allowed" || d.UpstreamStatus != 200 || d.Domain != domain {
 		t.Fatalf("可信请求 ID 或正常响应诊断有误: %+v", d)
 	}
@@ -112,7 +115,11 @@ func TestRequestDiagnosticsKeepErrorsOutsideSuccessRingAndExpire(t *testing.T) {
 		t.Fatal("正常请求挤掉了错误事件")
 	}
 	p.diagnostics.record(RequestDiagnostic{ReqID: "000000000000", TS: now.Add(-diagnosticRetention - time.Second), Status: 413})
-	if _, ok := p.FindRequestDiagnostic("000000000000"); ok {
+	d, ok := p.FindRequestDiagnostic("000000000000")
+	if !ok || !d.TS.Before(now.Add(-diagnosticRetention)) {
+		t.Fatal("long-lived request lost its start time or expired at completion")
+	}
+	if _, ok := p.diagnostics[0].events.find(d.ReqID, d.recordedAt.Add(time.Nanosecond)); ok {
 		t.Fatal("过期诊断仍可查询")
 	}
 }

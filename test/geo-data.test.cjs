@@ -62,3 +62,30 @@ test('the operations page discovers a version before offering to install it', as
   await run('runGeoDataAction(true)');
   assert.equal(requests.length, 4);
 });
+
+test('provider versions, inspection findings and task outcomes remain independent', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
+  const nodes = Object.fromEntries(['inspection-geo-update', 'geo-data-check', 'geo-data-install', 'geo-data-install-slot', 'inspection-running', 'inspection-results'].map(id => [id, {setAttribute() {}}]));
+  const context = vm.createContext({$: selector => nodes[selector.slice(1)], esc: String});
+  vm.runInContext(source.slice(source.indexOf('let inspectionRunning ='), source.indexOf('async function saveSemantic()')), context);
+  context.snapshot = {active_geo_bundle: '2026-12', geo_update: {latest: '2026-12', xdb: {
+    loaded_digest: 'a'.repeat(40), latest: 'b'.repeat(40), error: '连接更新源超时，请稍后重试',
+  }}, findings: [{kind: 'ip2region_stale'}], tasks: [
+    {name: 'geo.update', active: true, last_error: '0001-01-01T00:00:00Z'},
+    {name: 'install.report', completed: true}, {name: 'cert.issue', last_success: '2026-12-01'},
+  ]};
+  vm.runInContext('renderInspectionSnapshot(snapshot)', context);
+  const [db, xdb] = nodes['inspection-geo-update'].textContent.split('\n').slice(-2);
+  assert.match(db, /DB-IP Lite.*2026-12.*与上游版本一致/);
+  assert.match(xdb, /ip2region.*本地库 a{12}.*超时.*可用新版：b{12}.*已过期/);
+  assert.doesNotMatch(xdb, /一致|最新/);
+  assert.match(nodes['inspection-running'].textContent, /待命.*1 项活动发现/);
+  const html = nodes['inspection-results'].innerHTML;
+  assert.doesNotMatch(html, /装机统计上报/);
+  assert.match(html, /执行时机/);
+  assert.match(html, /有待办时处理，每 1 分钟检查/);
+  assert.match(html, /本进程后台任务 <span>2 项/);
+  assert.match(html, /<details class="inspection-task-details">/);
+  assert.match(html, /task-state-pending" style="flex-grow:1"/);
+  for (const label of ['inspection-task-table' , '地域库更新', '等待首次执行', '已完成', '证书签发', '已停止']) assert.ok(html.includes(label), label);
+});

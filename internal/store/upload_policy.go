@@ -68,7 +68,11 @@ func (s *Store) UploadPolicies(siteID int64) ([]UploadPolicy, error) {
 }
 
 func (s *Store) UploadPoliciesBySite() (map[int64][]UploadPolicy, error) {
-	rows, err := s.DB.Query(`SELECT site_id, policies FROM site_upload_policies`)
+	return queryUploadPoliciesBySite(s.DB)
+}
+
+func queryUploadPoliciesBySite(db configQueryer) (map[int64][]UploadPolicy, error) {
+	rows, err := db.Query(`SELECT site_id, policies FROM site_upload_policies`)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +105,10 @@ func decodeUploadPolicies(document string) ([]UploadPolicy, error) {
 }
 
 func (s *Store) SetUploadPolicies(siteID int64, policies []UploadPolicy) error {
+	return (&RuntimeEdit{s.DB}).SetUploadPolicies(siteID, policies)
+}
+
+func (e *RuntimeEdit) SetUploadPolicies(siteID int64, policies []UploadPolicy) error {
 	if err := ValidateUploadPolicies(policies); err != nil {
 		return err
 	}
@@ -111,7 +119,7 @@ func (s *Store) SetUploadPolicies(siteID int64, policies []UploadPolicy) error {
 	if err != nil {
 		return err
 	}
-	result, err := s.DB.Exec(`INSERT INTO site_upload_policies(site_id,policies)
+	result, err := e.db.Exec(`INSERT INTO site_upload_policies(site_id,policies)
 		SELECT id,? FROM sites WHERE id=?
 		ON CONFLICT(site_id) DO UPDATE SET policies=excluded.policies`, string(document), siteID)
 	if err != nil {

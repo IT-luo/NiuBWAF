@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"niubwaf/internal/background"
 	"niubwaf/internal/geodata"
 	"niubwaf/internal/store"
 )
@@ -46,11 +47,14 @@ type CheckError struct {
 
 // Snapshot is an immutable-by-convention copy of the current inspection state.
 type Snapshot struct {
-	LastRun         time.Time       `json:"last_run"`
-	Findings        []Finding       `json:"findings"`
-	Errors          []CheckError    `json:"errors"`
-	GeoUpdate       *geodata.Status `json:"geo_update,omitempty"`
-	ActiveGeoBundle string          `json:"active_geo_bundle,omitempty"`
+	Tasks           []background.Status `json:"tasks"`
+	Disk            *DiskUsage          `json:"data_disk,omitempty"`
+	LogCapacity     *store.LogCapacity  `json:"log_capacity,omitempty"`
+	LastRun         time.Time           `json:"last_run"`
+	Findings        []Finding           `json:"findings"`
+	Errors          []CheckError        `json:"errors"`
+	GeoUpdate       *geodata.Status     `json:"geo_update,omitempty"`
+	ActiveGeoBundle string              `json:"active_geo_bundle,omitempty"`
 }
 
 // TargetStatus and UpstreamStatus deliberately mirror the small part of the
@@ -111,8 +115,8 @@ func (f NotifierFunc) Notify(ctx context.Context, event, message string, fields 
 
 // DiskUsage contains bytes visible to an unprivileged user.
 type DiskUsage struct {
-	TotalBytes     uint64
-	AvailableBytes uint64
+	TotalBytes     uint64 `json:"total_bytes"`
+	AvailableBytes uint64 `json:"available_bytes"`
 }
 
 type DiskUsageFunc func(path string) (DiskUsage, error)
@@ -121,6 +125,7 @@ type DiskUsageFunc func(path string) (DiskUsage, error)
 // AdminCertFile default to their conventional names under DataDir. Now and
 // DiskUsage are optional injection points, primarily useful in tests.
 type Config struct {
+	Tasks           *background.Registry
 	Store           *store.Store
 	DataDir         string
 	DefaultCertFile string
@@ -145,6 +150,7 @@ type backupResult struct {
 // Monitor owns only inspection state. Run is serialized; Snapshot uses a
 // separate short-lived lock and never wraps file, database, or notification I/O.
 type Monitor struct {
+	tasks           *background.Registry
 	store           *store.Store
 	dataDir         string
 	defaultCertFile string
@@ -161,11 +167,13 @@ type Monitor struct {
 	startOnce sync.Once
 	done      chan struct{}
 
-	mu      sync.RWMutex
-	alerts  map[string]*alertState
-	pending map[string]*pendingState
-	lastRun time.Time
-	errors  []CheckError
+	mu          sync.RWMutex
+	alerts      map[string]*alertState
+	pending     map[string]*pendingState
+	lastRun     time.Time
+	logCapacity *store.LogCapacity
+	disk        *DiskUsage
+	errors      []CheckError
 
 	backupMu        sync.RWMutex
 	backupPersistMu sync.Mutex
@@ -192,6 +200,7 @@ func New(cfg Config) (*Monitor, error) {
 		cfg.AdminCertFile = joinPath(cfg.DataDir, "admin_cert.pem")
 	}
 	m := &Monitor{
+		tasks: cfg.Tasks,
 		store: cfg.Store, dataDir: cfg.DataDir,
 		defaultCertFile: cfg.DefaultCertFile, adminCertFile: cfg.AdminCertFile,
 		upstreamSource: cfg.UpstreamSource, geoSource: cfg.GeoSource,
@@ -231,11 +240,13 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.startOnce.Do(func() {
 		go func() {
 			defer close(m.done)
+			task := background.Open(ctx, "monitor.inspect")
+			defer task.Close()
 			for {
 				if ctx.Err() != nil {
 					return
 				}
-				m.Run(ctx)
+				m.run(ctx, task)
 				timer := time.NewTimer(m.readSettings().interval)
 				select {
 				case <-ctx.Done():
@@ -256,6 +267,10 @@ func (m *Monitor) Wait() {
 // Run performs one complete inspection. Concurrent callers are serialized.
 // Source and notification failures are exposed through Snapshot.Errors.
 func (m *Monitor) Run(ctx context.Context) bool {
+	return m.run(ctx, background.Task{})
+}
+
+func (m *Monitor) run(ctx context.Context, task background.Task) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -265,9 +280,16 @@ func (m *Monitor) Run(ctx context.Context) bool {
 		return false
 	}
 
+	task.Begin()
+	var runErr error
+	defer func() { task.End(ctx, runErr) }()
 	now := m.now()
 	settings := m.readSettings()
 	collected := m.collect(ctx, now, settings)
+	capacity, capacityErr := m.store.LogCapacity()
+	if capacityErr != nil {
+		collected.errors = append(collected.errors, CheckError{Source: "log_capacity", Message: capacityErr.Error(), Time: now})
+	}
 	if ctx.Err() != nil {
 		return false
 	}
@@ -313,7 +335,12 @@ func (m *Monitor) Run(ctx context.Context) bool {
 	})
 	m.mu.Lock()
 	m.lastRun = now
+	m.disk = collected.disk
+	m.logCapacity = &capacity
 	m.errors = append([]CheckError(nil), collected.errors...)
+	if len(collected.errors) > 0 {
+		runErr = fmt.Errorf("inspection check failed")
+	}
 	m.mu.Unlock()
 	return true
 }
@@ -323,18 +350,37 @@ func (m *Monitor) Snapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := Snapshot{
+		Tasks:   m.tasks.Snapshot(),
 		LastRun: m.lastRun, Findings: make([]Finding, 0, len(m.alerts)),
 		Errors: append(make([]CheckError, 0, len(m.errors)), m.errors...),
 	}
 	if m.activeGeoBundle != nil {
 		out.ActiveGeoBundle = m.activeGeoBundle()
 	}
+	if m.logCapacity != nil {
+		capacity := *m.logCapacity
+		out.LogCapacity = &capacity
+	}
+	if m.disk != nil {
+		disk := *m.disk
+		out.Disk = &disk
+	}
 	if m.geoUpdateStatus != nil {
 		status := m.geoUpdateStatus()
+		status.Error = geoErrorSummary(status.Error)
+		if status.XDB != nil {
+			xdb := *status.XDB
+			xdb.Error = geoErrorSummary(xdb.Error)
+			status.XDB = &xdb
+		}
 		out.GeoUpdate = &status
 	}
 	for _, state := range m.alerts {
-		out.Findings = append(out.Findings, state.Finding)
+		finding := state.Finding
+		if finding.Kind == "geo_update_failed" {
+			finding.Message = "地域库更新失败：" + geoErrorSummary(finding.Message)
+		}
+		out.Findings = append(out.Findings, finding)
 	}
 	sort.Slice(out.Findings, func(i, j int) bool { return out.Findings[i].Key < out.Findings[j].Key })
 	return out

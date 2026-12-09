@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -8,18 +9,22 @@ import (
 	"time"
 
 	"niubwaf/internal/proxy"
+	"niubwaf/internal/service"
 	"niubwaf/internal/store"
 )
 
 func (a *API) report(w http.ResponseWriter, r *http.Request) {
-	st := a.Store.Stats()
-	sites, _ := a.Store.ListSites()
-	topIPs, _ := a.Store.TopIPs(10)
-	topRules, _ := a.Store.TopRules(10)
-	topDomains, _ := a.Store.TopDomains(10)
-	topCountries, _ := a.Store.TopCountries(10)
-	logs, total, _ := a.Store.QueryLogs("", "", "", 50, 0)
+	data, err := service.LoadReportContext(r.Context(), a.Store)
+	if errors.Is(err, service.ErrIncompleteStats) {
+		writeErr(w, 503, "流量统计不完整，请稍后重新导出")
+		return
+	}
+	if err != nil {
+		writeErr(w, 503, "报告数据读取失败，请稍后重新导出")
+		return
+	}
 	a.audit(r, "导出防护报告", "")
+	st, sites := data.Stats, data.Sites
 
 	var b strings.Builder
 	b.WriteString(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>NiuB WAF 防护报告</title><style>
@@ -62,22 +67,22 @@ th{background:#eef3fb}
 		}
 		b.WriteString(`</table>`)
 	}
-	kvTable("三、攻击源 IP Top10", topIPs)
+	kvTable("三、攻击源 IP Top10", data.IPs)
 	b.WriteString(`<h2>四、攻击类型 Top10</h2><table><tr><th>#</th><th>说明</th><th>次数</th></tr>`)
-	for i, item := range topRules {
+	for i, item := range data.Rules {
 		description := proxy.AttackRuleTitle(item.Key)
 		fmt.Fprintf(&b, `<tr><td>%d</td><td>%s</td><td>%d</td></tr>`, i+1, reportAttackDescription(description, item.Key), item.Count)
 	}
 	b.WriteString(`</table>`)
-	kvTable("五、受攻击站点 Top10", topDomains)
-	for i := range topCountries {
-		topCountries[i].Key = proxy.CountryDisplayName(topCountries[i].Key)
+	kvTable("五、受攻击站点 Top10", data.Domains)
+	for i := range data.Countries {
+		data.Countries[i].Key = proxy.CountryDisplayName(data.Countries[i].Key)
 	}
-	kvTable("六、攻击来源国家/地区 Top10", topCountries)
+	kvTable("六、攻击来源国家/地区 Top10", data.Countries)
 
-	fmt.Fprintf(&b, `<h2>七、最近攻击事件（共 %d 条，展示最近 50 条）</h2>`, total)
+	fmt.Fprintf(&b, `<h2>七、最近攻击事件（共 %d 条，展示最近 50 条）</h2>`, data.TotalLogs)
 	b.WriteString(`<table><tr><th>时间</th><th>站点</th><th>IP</th><th>动作</th><th>描述</th><th>状态码</th></tr>`)
-	for _, l := range logs {
+	for _, l := range data.Logs {
 		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>`,
 			html.EscapeString(l.Ts), html.EscapeString(l.Domain), html.EscapeString(l.ClientIP), html.EscapeString(l.Action),
 			reportAttackDescription(proxy.AttackDescription(l.Action, l.RuleID, l.Msg), l.Msg), l.Status)

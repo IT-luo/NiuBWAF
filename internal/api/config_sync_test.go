@@ -127,6 +127,48 @@ func TestConfigSyncAPIConflictAndUnknownFields(t *testing.T) {
 	}
 }
 
+func TestConfigImportRejectsCandidateWithoutSaving(t *testing.T) {
+	source, target := hardenAPI(t), fullTestAPI(t)
+	if err := source.Store.CreateSite(&store.Site{Name: "imported", Domain: "imported.test", Upstream: "http://localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Store.SetSetting("body_scan_kb", "64"); err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := source.Store.ExportConfig("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := target.Store.PreviewConfigImport(pkg, "merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := target.Proxy.ConfigStatus()
+	setting := target.Store.GetSetting("body_scan_kb")
+	if _, err := target.Store.DB.Exec(`CREATE TRIGGER reject_runtime_version BEFORE INSERT ON runtime_versions BEGIN SELECT RAISE(ABORT, 'test version failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	target.applyConfigImport(rec, testJSONRequest("POST", "/api/config/import/apply", mustConfigSyncJSON(t, configImportApplyRequest{
+		Package: *pkg, Mode: "merge", PackageSHA256: preview.PackageSHA256,
+		TargetSHA256: preview.TargetSHA256, PreviewSHA256: preview.PreviewSHA256,
+	})))
+	assertUnsavedCandidate(t, rec)
+	if sites, err := target.Store.ListSites(); err != nil || len(sites) != 0 {
+		t.Fatalf("rejected import changed sites: %+v, %v", sites, err)
+	}
+	if got := target.Store.GetSetting("body_scan_kb"); got != setting || target.Proxy.Engine.ScanLimit() != 16<<10 || target.Proxy.ConfigStatus() != old {
+		t.Fatalf("rejected import changed settings or runtime: %q, %+v", got, target.Proxy.ConfigStatus())
+	}
+	cfg, err := target.Store.ReadRuntimeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Settings["body_scan_kb"] != setting {
+		t.Fatalf("rejected import changed persisted setting: %q", cfg.Settings["body_scan_kb"])
+	}
+}
+
 func mustConfigSyncJSON(t *testing.T, v any) string {
 	t.Helper()
 	raw, err := json.Marshal(v)

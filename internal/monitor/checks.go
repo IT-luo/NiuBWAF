@@ -109,9 +109,22 @@ func (m *Monitor) collectGeoUpdate(collected *collection) {
 func geoUpdateFailure(key, resource, message string) observation {
 	return observation{
 		finding: Finding{Key: key, Kind: "geo_update_failed", Severity: SeverityWarning,
-			Resource: resource, Message: "地域库更新失败：" + message},
+			Resource: resource, Message: "地域库更新失败：" + geoErrorSummary(message)},
 		required: 1,
 	}
+}
+
+func geoErrorSummary(message string) string {
+	if message == "" {
+		return ""
+	}
+	lower := strings.ToLower(message)
+	for _, marker := range []string{"timeout", "timed out", "deadline exceeded", "超时"} {
+		if strings.Contains(lower, marker) {
+			return "连接更新源超时，请稍后重试"
+		}
+	}
+	return "更新未完成，请检查更新源或查看服务日志"
 }
 
 func (m *Monitor) collectCertificates(ctx context.Context, now time.Time, settings inspectionSettings, collected *collection) {
@@ -299,6 +312,7 @@ func (m *Monitor) collectDisk(now time.Time, settings inspectionSettings, collec
 		addCheckError(collected, now, "disk", m.dataDir, fmt.Errorf("filesystem reported total=0"))
 		return
 	}
+	collected.disk = &usage
 	freePercent := float64(usage.AvailableBytes) * 100 / float64(usage.TotalBytes)
 	freeMB := usage.AvailableBytes / (1024 * 1024)
 	lowPercent := freePercent < float64(settings.diskFreePercent)

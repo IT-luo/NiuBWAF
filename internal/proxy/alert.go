@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"niubwaf/internal/background"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,6 +51,8 @@ type attackSpikeAlert struct {
 
 // Keep storage polling independent of delivery, which may wait on several channels.
 func (p *Proxy) alertLoop(ctx context.Context) {
+	t := background.Open(ctx, "proxy.attack-alerts")
+	defer t.Close()
 	tick := time.NewTicker(attackAlertInterval)
 	defer tick.Stop()
 	delivery := make(chan attackSpikeAlert)
@@ -108,7 +111,9 @@ func (p *Proxy) alertLoop(ctx context.Context) {
 			if lastEnd.IsZero() {
 				firstEnd = end.Add(-attackAlertInterval)
 			}
+			t.Begin()
 			notices, err := p.collectAttackSpikes(ctx, firstEnd, end, outstanding)
+			t.End(ctx, err)
 			if err != nil {
 				log.Printf("读取攻击告警窗口失败: %v", err)
 				continue
@@ -127,6 +132,12 @@ func (p *Proxy) alertLoop(ctx context.Context) {
 }
 
 func (p *Proxy) shieldAlertLoop(ctx context.Context, drain <-chan struct{}) {
+	t := background.Open(ctx, "proxy.shield-alerts")
+	defer t.Close()
+	run := func() {
+		t.Begin()
+		t.End(ctx, p.checkShieldAlerts(ctx))
+	}
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
@@ -134,11 +145,11 @@ func (p *Proxy) shieldAlertLoop(ctx context.Context, drain <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-drain:
-			p.checkShieldAlerts(ctx)
+			run()
 			return
 		case <-tick.C:
 			if ctx.Err() == nil {
-				p.checkShieldAlerts(ctx)
+				run()
 			}
 		}
 	}
@@ -272,6 +283,14 @@ func (p *Proxy) deliverSpikeAlert(ctx context.Context, notice attackSpikeAlert) 
 // Notify 实现巡检通知接口。只要一个通道接收成功就视为已送达；部分通道失败
 // 不返回错误，避免 monitor 重试时向已成功的通道重复推送。
 func (p *Proxy) Notify(ctx context.Context, event, message string, fields map[string]any) (delivered bool, err error) {
+	delivered, err = p.notifyChannels(ctx, event, message, fields)
+	if delivered {
+		return true, nil
+	}
+	return false, err
+}
+
+func (p *Proxy) notifyChannels(ctx context.Context, event, message string, fields map[string]any) (delivered bool, err error) {
 	if p.Store.GetSetting("alert_enabled") != "on" {
 		return false, nil
 	}
@@ -321,10 +340,7 @@ func (p *Proxy) deliverAlert(ctx context.Context, event, message string, fields 
 	var failures []error
 	for _, channel := range store.AlertChannels() {
 		if err := ctx.Err(); err != nil {
-			if delivered {
-				return true, nil
-			}
-			return false, errors.Join(append(failures, err)...)
+			return delivered, errors.Join(append(failures, err)...)
 		}
 		siteIDs, selected := channels[channel]
 		if channels != nil && !selected {
@@ -365,10 +381,7 @@ func (p *Proxy) deliverAlert(ctx context.Context, event, message string, fields 
 			delivered = true
 		}
 	}
-	if delivered {
-		return true, nil
-	}
-	return false, errors.Join(failures...)
+	return delivered, errors.Join(failures...)
 }
 
 func (p *Proxy) postJSONContext(ctx context.Context, rawURL string, payload any, robot bool) error {

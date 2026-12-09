@@ -3,8 +3,10 @@ package engine
 import (
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +39,7 @@ type Engine struct {
 	variants  map[string]coraza.WAF
 	extraCT   []string     // 追加允许的请求体 Content-Type（CRS 920420 白名单）
 	scanLimit atomic.Int64 // 请求体送检上限（字节）
-	matched   sync.Map
+	matched   *sync.Map
 }
 
 // defaultScanLimit 请求体送检上限默认值。CRS 正则扫描成本约 4.5µs/字节（实测 64KB
@@ -121,6 +123,43 @@ func (e *Engine) SetContentTypes(extra []string) error {
 func (e *Engine) SetContentTypesWithCommit(extra []string, commit func() error) error {
 	e.buildMu.Lock()
 	defer e.buildMu.Unlock()
+	return e.setContentTypesLocked(extra, commit)
+}
+
+// RuntimeSnapshot pins the compiled rules and size limit for in-flight requests.
+// Coraza callbacks and their transaction consumers must share the match map.
+// Variant caches are private to each published engine.
+func (e *Engine) RuntimeSnapshot(extra []string, limit int) (*Engine, error) {
+	return e.RuntimeSnapshotWithCommit(extra, limit, func(*Engine) error { return nil })
+}
+
+// RuntimeSnapshotWithCommit installs the base engine changes only after the
+// candidate view has passed validation and its configuration has committed.
+func (e *Engine) RuntimeSnapshotWithCommit(extra []string, limit int, commit func(*Engine) error) (*Engine, error) {
+	e.buildMu.Lock()
+	defer e.buildMu.Unlock()
+	e.mu.RLock()
+	view := &Engine{wafs: e.wafs, matched: e.matched, extraCT: e.extraCT, variants: map[string]coraza.WAF{}}
+	e.mu.RUnlock()
+	if err := view.setContentTypesLocked(extra, func() error { return nil }); err != nil {
+		return nil, err
+	}
+	view.SetScanLimit(limit)
+	if err := commit(view); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	if !slices.Equal(e.extraCT, view.extraCT) {
+		e.wafs = view.wafs
+		e.extraCT = view.extraCT
+		e.variants = map[string]coraza.WAF{}
+	}
+	e.SetScanLimit(limit)
+	e.mu.Unlock()
+	return view, nil
+}
+
+func (e *Engine) setContentTypesLocked(extra []string, commit func() error) error {
 	e.mu.RLock()
 	same := len(extra) == len(e.extraCT)
 	if same {
@@ -161,7 +200,7 @@ type Exclusion struct {
 }
 
 func New() (*Engine, error) {
-	e := &Engine{wafs: map[string]coraza.WAF{}, variants: map[string]coraza.WAF{}}
+	e := &Engine{matched: &sync.Map{}, wafs: map[string]coraza.WAF{}, variants: map[string]coraza.WAF{}}
 	e.scanLimit.Store(defaultScanLimit)
 	for _, mode := range []string{"balanced", "strict"} {
 		w, err := e.buildWAF(mode, nil, nil, maxScanLimit)
@@ -300,6 +339,27 @@ func (e *Engine) wafFor(mode string, excl []Exclusion) coraza.WAF {
 	return e.wafs[mode]
 }
 
+// PrepareExclusions checks and warms the WAF variants used by this site.
+func (e *Engine) PrepareExclusions(mode string, excl []Exclusion, upload bool) error {
+	if _, err := e.wafForBodyLimit(mode, excl, maxScanLimit); err != nil {
+		return err
+	}
+	if upload {
+		_, err := e.wafForBodyLimit(mode, excl, (MaxUploadBodyMiB<<20)+1)
+		return err
+	}
+	return nil
+}
+
+// ForkRuntime reuses compiled rules but gives a candidate its own variant cache.
+func (e *Engine) ForkRuntime() *Engine {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	view := &Engine{wafs: e.wafs, matched: e.matched, extraCT: e.extraCT, variants: maps.Clone(e.variants)}
+	view.SetScanLimit(e.ScanLimit())
+	return view
+}
+
 func (e *Engine) wafForBodyLimit(mode string, excl []Exclusion, bodyLimit int) (coraza.WAF, error) {
 	if mode != "strict" {
 		mode = "balanced"
@@ -311,7 +371,7 @@ func (e *Engine) wafForBodyLimit(mode string, excl []Exclusion, bodyLimit int) (
 	}
 	parts := make([]string, len(excl))
 	for i, x := range excl {
-		parts[i] = fmt.Sprintf("%d|%s|%s", x.RuleID, x.URLPrefix, x.Param)
+		parts[i] = fmt.Sprintf("%d|%q|%q", x.RuleID, x.URLPrefix, x.Param)
 	}
 	sort.Strings(parts)
 	key := fmt.Sprintf("%s#%d#%s", mode, bodyLimit, strings.Join(parts, ";"))

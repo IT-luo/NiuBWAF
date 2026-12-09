@@ -14,6 +14,18 @@ import (
 	"modernc.org/sqlite"
 )
 
+func TestReviewIncompleteStats(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Store{DB: db}
+	if !s.Stats().Incomplete {
+		t.Fatal("missing traffic table reported as complete")
+	}
+}
+
 var statsTestFunctionID atomic.Uint64
 
 func TestStatsScanDoesNotHoldTrafficCommitLock(t *testing.T) {
@@ -158,5 +170,35 @@ func TestStatsIncludesPersistedAndBufferedTraffic(t *testing.T) {
 	want := Stats{TodayReqs: 13, TodayBlocks: 3, TotalReqs: 37, TotalBlocks: 8, DroppedAttackLogs: 5}
 	if got != want {
 		t.Fatalf("stats = %+v, want %+v", got, want)
+	}
+}
+
+func TestCanceledStatsDoesNotWaitForConnection(t *testing.T) {
+	s := openHardening(t)
+	s.DB.SetMaxOpenConns(1)
+	conn, err := s.DB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if result := s.StatsContext(ctx); !result.Incomplete {
+		t.Fatal("canceled query reported complete")
+	}
+}
+
+func TestTrendContextReturnsWhenCanceledWithPoolExhausted(t *testing.T) {
+	s := openHardening(t)
+	s.DB.SetMaxOpenConns(1)
+	conn, err := s.DB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.TrendContext(ctx, 24); err != context.Canceled {
+		t.Fatalf("trend error = %v, want context canceled", err)
 	}
 }

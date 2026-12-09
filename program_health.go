@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func withProgramHealth(next http.Handler, version string, ping func(context.Context) error) http.Handler {
+func withProgramHealth(next http.Handler, version string, ping func(context.Context) error, atRetiringLimit func(context.Context) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/_niubwaf/health" {
 			next.ServeHTTP(w, r)
@@ -29,6 +29,9 @@ func withProgramHealth(next http.Handler, version string, ping func(context.Cont
 			return
 		}
 		w.Header().Set("X-NiuBWAF-Worker-PID", strconv.Itoa(os.Getpid()))
+		if atRetiringLimit != nil && atRetiringLimit(ctx) {
+			w.Header().Set("X-NiuBWAF-Retiring-Limit-Reached", "true")
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, version)
 	})

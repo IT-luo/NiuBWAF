@@ -183,7 +183,7 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 		coverage = "engine_error"
 		readBody = func() ([]byte, error) {
 			var body []byte
-			limit := p.Engine.ScanLimit()
+			limit := p.engineFor(site).ScanLimit()
 			// Account for the wire prefix, decompression, charset conversion
 			// and the inspection engine's copy of the decoded body.
 			budget, err := p.reserveResponseBuffer(6 * int64(max(limit, 32<<10)+1024))
@@ -210,7 +210,7 @@ func (p *Proxy) inspectUpstreamResponse(r *http.Request, site *cachedSite, req *
 			return body, readErr
 		}
 	}
-	result, err := p.Engine.DetectResponse(site.WAFMode, site.excl, req, resp.StatusCode, headers, readBody)
+	result, err := p.engineFor(site).DetectResponse(site.WAFMode, site.excl, req, resp.StatusCode, headers, readBody)
 	if body, ok := resp.Body.(*bufferedResponseBody); ok {
 		body.budget.shrink(int64(cap(body.prefix)))
 	}
