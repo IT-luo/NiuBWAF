@@ -134,6 +134,7 @@ detect_upgrade_service() {
     pid=$(systemctl show niubwaf.service -p MainPID --value)
     settings=$(python3 -I - "$pid" <<'PYTHON'
 from pathlib import Path
+import os
 import re
 import stat
 import sys
@@ -142,7 +143,11 @@ pid = sys.argv[1]
 if not pid.isdecimal() or int(pid) < 1:
     raise SystemExit("Cannot identify the NiuBWAF supervisor")
 supervisor = Path("/proc", pid)
-binary = Path(str((supervisor / "exe").readlink()).removesuffix(" (deleted)"))
+executable = os.readlink(supervisor / "exe")
+deleted_suffix = " (deleted)"
+if executable.endswith(deleted_suffix):
+    executable = executable[:-len(deleted_suffix)]
+binary = Path(executable)
 if not binary.is_absolute() or ".." in binary.parts:
     raise SystemExit("Invalid installed program path")
 for path in (*reversed(binary.parents), binary):
