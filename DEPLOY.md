@@ -1,6 +1,8 @@
 # NiuB WAF（NiuBWAF）部署文档
 
-本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。`v1.5.1` 过渡升级需等待所选平台正式发行附件齐全。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
+> 当前正式版：**v1.5.4**。 Linux AMD64 和 Windows x64 安装包及校验文件见 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.5.4) 或 [Gitee Releases](https://gitee.com/dklwj/NiuBWAF/releases/tag/v1.5.4)。Docker Hub 提供 `linux/amd64` 镜像 [v1.5.4](https://hub.docker.com/r/niubwaf/niubwaf/tags?name=v1.5.4)，也保留了 `v1.5.1`、`v1.5.2` 和 `v1.5.3`。
+
+本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
 
 本地文件日志、各站点统计及证书删除、吊销和解绑适用于包含这些功能的构建。给现有服务配置 `-log-storage` 前，先用目标二进制的 `-h` 确认参数可用。使用旧版二进制时，沿用该版本的启动参数。
 
@@ -9,7 +11,7 @@
 | Linux x86_64 + systemd | GitHub Release 提供 `linux-amd64` 包和 SHA-256 校验文件 |
 | Linux arm64 + systemd | 可从版本标签构建，部署前在目标架构验证 |
 | Windows x64 原生 | GitHub Release 提供 `windows-amd64` ZIP，解压为控制台程序，常驻托管需使用 Windows 服务包装器 |
-| Docker Compose | 仓库提供构建文件和非 root 运行配置，部署前验证目标环境和数据卷权限 |
+| Docker Compose | Linux AMD64 可从 Docker Hub 拉取正式镜像。其他架构可从对应标签构建，部署前验证数据卷权限 |
 
 ---
 
@@ -219,7 +221,7 @@ git rev-parse HEAD
 
 ### 3.3 Docker 构建（备选）
 
-用待部署版本的 `Dockerfile` 和 `docker-compose.yml` 构建。按需将 IP 归属库放入运行时数据卷。[Docker 部署](#6-docker-部署备选)
+Linux AMD64 可直接拉取 `niubwaf/niubwaf:v1.5.4`。需要自行构建时，使用目标版本的 `Dockerfile` 和 `docker-compose.yml`。按需将 IP 归属库放入运行时数据卷。[Docker 部署](#6-docker-部署备选)
 
 ### 3.4 Windows x64 原生部署
 
@@ -440,7 +442,52 @@ sudo journalctl -u niubwaf -b --no-pager | grep -F '攻击和审计日志存储:
 
 确认服务状态为 `active`，且启动日志显示选定的 `file` 或 `sqlite`。文件模式下，记录对应的事件后，可在原数据目录的 `logs/attack/` 和 `logs/audit/` 查到 `.ndjson` 文件。控制台可查询仍在保留期内的 SQLite 和文件历史记录。文件模式也会继续使用 `niubwaf.db` 保存站点、规则和流量统计。
 
+### Linux AMD64 一键安装
+
+从同一个 v1.5.4 发布页下载 `install.sh` 和 `SHA256SUMS`，在下载目录校验脚本后安装。示例将管理台限定在宿主机 IPv4 回环地址。
+
+```bash
+grep '  install.sh$' SHA256SUMS | sha256sum -c - &&
+  sudo bash install.sh --source github --version v1.5.4 \
+    --admin-bind 127.0.0.1 --admin-port 9443
+```
+
+使用 Gitee 附件时，将 `--source github` 改为 `--source gitee`。默认业务端口为 80 和 443；可用 `--http-port` 和 `--https-port` 改用其他空闲端口。脚本使用 `/opt/niubwaf` 和 `niubwaf.service`，已部署的同名实例请走对应升级流程。安装成功后用 `systemctl is-active niubwaf.service` 查看服务状态，并按脚本输出的地址与初始口令登录管理台。
+
 ## 6. Docker 部署（备选）
+
+### 使用 Docker Hub 正式镜像
+
+以下 Compose 配置适用于 Linux x86-64。保存为 `compose.yaml`，在空目录首次部署。管理台端口仅绑定宿主机环回地址，站点业务端口按实际网络环境开放。
+
+```yaml
+services:
+  niubwaf:
+    image: niubwaf/niubwaf:v1.5.4
+    restart: unless-stopped
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "127.0.0.1:9443:9443"
+    volumes:
+      - niubwaf-data:/app/data
+
+volumes:
+  niubwaf-data:
+```
+
+```bash
+docker compose pull niubwaf
+docker compose up -d niubwaf
+docker compose exec -T niubwaf /app/niubwaf -version
+docker compose logs --tail=50 niubwaf
+```
+
+确认输出版本为 `v1.5.4`，浏览器访问 `https://127.0.0.1:9443/`。运维电脑可用 `ssh -N -L 9443:127.0.0.1:9443 用户@服务器` 建立隧道。首次登录使用日志中的初始管理员口令，并按提示修改。
+
+已有 Compose 部署先备份数据，保留原 Compose 项目、卷、端口和证书挂载。改用 Docker Hub 镜像时，将服务的 `image` 设为所需正式标签，移除该服务的 `build` 配置，然后运行 `docker compose pull niubwaf` 和 `docker compose up -d niubwaf`。新版启动时可能迁移数据库，回滚前核对该版本的发布说明和备份。
+
+### 从发布标签构建
 
 镜像以非 root 用户 `niubwaf`（UID/GID 均为 `10001`）运行。默认将宿主机的 80 和 443 映射到容器内的 8080 和 8443。容器需能进入和写入 `/app/data`，直接挂载宿主机目录时也需预先设置相应权限。IP 离线库可在控制台检查和安装更新。主程序按镜像版本升级，控制台程序更新需要 Linux systemd 安装。
 
@@ -844,7 +891,7 @@ go run ./cmd/serviceupdate -signing-key /secure/niubwaf-program.key \
 
 将同目录的 `linux-amd64-update.json` 和 `linux-amd64-update.json.sig` 与安装包同步到 GitHub、Gitee 相同标签的正式 Release。也可以在运行 `cmd/release` 时一并指定 `-update-signing-key`、`-update-sequence` 和 `-hot-upgrade-from`，一次生成安装包及签名附件。通过此方式构建的程序内置验签公钥，官方安装器可直接调用 `program-update --setup-console`。上述版本为示例，只有确认可热升级且可用旧程序安全读取现有数据库的来源版本才能加入允许列表。迁移不兼容的版本省略 `-hot-upgrade-from`，检查仍会报告版本和手动升级要求。私钥留在签名环境，服务器只接收独立分发的公钥。 每次签发使用递增的发布序号并在有效期内同步两边的相同附件。旧版无有效期和序号的清单需要重新签发。更新任务在 root 管理的目录保存历史最高序号，清单到期后拒绝安装。
 
-**从 v1.5.0 过渡到 v1.5.1。** 适用于已启用热升级的标准 Linux amd64 systemd 安装。待正式发布后，从同一版本的发布页下载 `install.sh` 与 `SHA256SUMS`，在下载目录校验安装器，再选择对应来源运行：
+**从 v1.5.0 过渡到 v1.5.1。** 适用于已启用热升级的标准 Linux amd64 systemd 安装。从同一版本的发布页下载 `install.sh` 与 `SHA256SUMS`，在下载目录校验安装器，再选择对应来源运行：
 
 ```sh
 sed 's/\r$//' SHA256SUMS | grep -E '^[[:xdigit:]]{64}  install[.]sh$' | sha256sum -c - &&
