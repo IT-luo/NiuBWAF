@@ -854,7 +854,7 @@ sed 's/\r$//' SHA256SUMS | grep -E '^[[:xdigit:]]{64}  install[.]sh$' | sha256su
 从 Gitee 下载时，把 `--source github` 换成 `--source gitee`。沿用原服务和数据目录。管理端口必须可通过本机环回地址访问；自定义端口时传入原来的 `--http-port`、`--https-port` 和 `--admin-port`。安装器先验证目标发布签名和来源版本，再备份、热切换并注册后续控制台升级能力。如果热切换成功但注册失败，修复配置问题后用同一目标版本重新执行该命令。该流程需要正式签名清单明确允许 `v1.5.0`；尚未启用热升级的实例需按 §5.6 过渡。
 
 **从 v1.5.1 接入新版后台更新。** 使用目标正式版附带的安装器，运行
-`sudo bash install.sh --upgrade --source github --version v1.5.2`。安装器从服务进程识别安装和数据路径及端口，目标签名清单必须允许从 `v1.5.1` 热升级。相同正式包重跑只补齐后台升级注册。旧系统无需配置 JavaScript polkit 规则。程序及上级目录须由 root 管理，数据目录仍归服务账号使用。
+`sudo bash install.sh --upgrade --source github --version v1.5.3`。从 Gitee 下载时，将 `github` 改为 `gitee`。安装器从服务进程识别安装和数据路径及端口，目标签名清单必须允许从 `v1.5.1` 热升级。相同正式包重跑只补齐后台升级注册。旧系统无需配置 JavaScript polkit 规则。程序及上级目录须由 root 管理，数据目录仍归服务账号使用。
 
 **服务器端。** 程序更新已内置于 Linux amd64 的 `niubwaf`。现有服务需配置 `-hot-upgrade` 和 `ExecReload`，并由发版方提供独立分发的验签公钥。标准安装的公钥路径为 `/etc/niubwaf/program-update.pub`。
 
