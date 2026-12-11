@@ -42,7 +42,15 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
 ```
 
-安装使用 GitHub 最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会直接显示登录地址、初始账号和初始密码。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
+国内也可使用 Gitee，版本信息、校验清单和安装包均从 Gitee 获取：
+
+```bash
+curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s -- --source gitee
+```
+
+安装使用所选平台的最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会直接显示登录地址、初始账号和初始密码。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
+
+已有 v1.5.1 的 Linux amd64 systemd 用户可用官方安装器过渡到 v1.5.3。完成过渡后，可在 **运行维护 → 程序更新** 检查并安装后续支持热升级的版本。[Linux 程序更新与过渡步骤](DEPLOY.md#linux-systemd-程序更新)
 
 ## 快速开始
 
