@@ -28,7 +28,13 @@ func TestUpstreamProbeStatusAndSelection(t *testing.T) {
 		status.Store(int32(code))
 		want := code < 500
 		samples := p.checkUpstreams(t.Context())
-		if len(samples) != 2 || samples[0].Up != want || p.UpstreamHealth()[0].Targets[0].Up != want {
+		byURL := make(map[string]bool, len(samples))
+		for _, sample := range samples {
+			byURL[sample.URL] = sample.Up
+		}
+		originUp, originFound := byURL[origin.URL]
+		if len(samples) != 2 || !originFound || !byURL[other.URL] || originUp != want ||
+			p.UpstreamHealth()[0].Targets[0].Up != want {
 			t.Fatalf("HTTP %d: samples=%v status=%v", code, samples, p.UpstreamHealth())
 		}
 		first, second := s.pick(), s.pick()

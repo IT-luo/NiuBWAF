@@ -128,10 +128,10 @@ func (r *upgradeRetirements) listen(ctx context.Context) (string, func(), error)
 }
 
 func (w *upgradeWorker) hotUpgradeStatus(ctx context.Context) api.HotUpgradeStatus {
-	unavailable := api.HotUpgradeStatus{State: "unavailable"}
 	if w.statusAddress == "" {
-		return unavailable
+		return api.HotUpgradeStatus{State: "legacy_supervisor"}
 	}
+	unavailable := api.HotUpgradeStatus{State: "unavailable"}
 	ctx, cancel := context.WithTimeout(ctx, upgradeStatusTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", w.statusAddress)

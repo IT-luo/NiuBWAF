@@ -4,7 +4,7 @@ const hotUpgradeLimitReason = "退役工作进程已达到上限，请等待现�
 
 // HotUpgradeStatus is returned to authenticated console administrators.
 type HotUpgradeStatus struct {
-	State         string                  `json:"state"` // disabled, unavailable, or available
+	State         string                  `json:"state"` // disabled, legacy_supervisor, unavailable, or available
 	RetiringCount int                     `json:"retiring_count"`
 	RetiringLimit int                     `json:"retiring_limit"`
 	Retiring      []RetiringUpgradeWorker `json:"retiring,omitempty"`
