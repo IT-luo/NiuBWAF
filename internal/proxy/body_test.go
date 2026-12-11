@@ -46,8 +46,18 @@ func TestInspectionBudgetReleasedWhileOriginResponseStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || p.inspectionBytes.Load() != 0 {
-		t.Fatalf("stream status %d, request storage still reserved: %d", resp.StatusCode, p.inspectionBytes.Load())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	// The transport may close the request body after forwarding the response headers.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for p.inspectionBytes.Load() != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("request storage still reserved while response streams: %d", p.inspectionBytes.Load())
+		case <-tick.C:
+		}
 	}
 }
 
