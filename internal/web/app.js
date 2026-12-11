@@ -136,6 +136,21 @@ function showLogin(message = '') {
 }
 let programUpdateNoticeTimer;
 let programUpdateNoticeSource;
+let programUpdateCheckQueue = Promise.resolve();
+const programUpdateChecks = new Map();
+
+function checkProgramUpdate(source) {
+  const pending = programUpdateChecks.get(source);
+  if (pending) return pending;
+  const account = currentAccount;
+  const request = programUpdateCheckQueue.then(() => {
+    if (currentAccount !== account) throw new Error('登录会话已变化，请重新检查。');
+    return api('/api/program-update', {method: 'POST', body: {source}});
+  }).finally(() => programUpdateChecks.delete(source));
+  programUpdateChecks.set(source, request);
+  programUpdateCheckQueue = request.catch(() => {});
+  return request;
+}
 
 function startProgramUpdateNotice() {
   clearTimeout(programUpdateNoticeTimer);
@@ -157,7 +172,7 @@ function startProgramUpdateNotice() {
         const capabilities = await api('/api/program-update');
         if (currentAccount !== account || !capabilities.can_check) return;
         let source = programUpdateNoticeSource || 'gitee';
-        const read = () => api('/api/program-update', {method: 'POST', body: {source}});
+        const read = () => checkProgramUpdate(source);
         let release;
         try {
           release = await read();
@@ -2031,6 +2046,9 @@ async function initProgramUpdate(panel) {
   const current = panel.querySelector('[data-update-current]');
   let capabilities, release, busy = false, queued = false, refreshing = false;
   const render = () => {
+    const upgradeAvailable = !!(capabilities?.can_install && release?.can_apply);
+    check.hidden = upgradeAvailable || queued;
+    install.hidden = !upgradeAvailable && !queued;
     check.disabled = busy || queued || refreshing || !capabilities?.can_check;
     install.disabled = busy || queued || refreshing || !capabilities?.can_install || !release?.can_apply;
     install.textContent = release?.can_apply ? '升级至 ' + release.version : '立即升级';
@@ -2133,7 +2151,7 @@ async function initProgramUpdate(panel) {
     feedback.textContent = apply ? '正在提交升级任务…' : '正在检查更新…';
     render();
     try {
-      const result = await api('/api/program-update', {method: 'POST', body});
+      const result = apply ? await api('/api/program-update', {method: 'POST', body}) : await checkProgramUpdate(body.source);
       if (!active()) return;
       if (apply) {
         const job = {...body, deadline: Date.now() + 17 * 60 * 1000};
@@ -2201,24 +2219,26 @@ async function operations() {
   </div>
   <section id="program-update" class="panel inspection-panel" aria-labelledby="program-update-title">
     <div class="inspection-header">
-      <div><h2 id="program-update-title">程序更新</h2><p>检查并升级 NiuB WAF 主程序。</p></div>
+      <div><h2 id="program-update-title">程序更新</h2><p>当前版本 <strong data-update-current>—</strong></p></div>
       <div class="inspection-actions">
         <button class="btn ghost" type="button" data-update-check disabled>检查更新</button>
-        <button class="btn" type="button" data-update-install disabled>立即升级</button>
+        <button class="btn" type="button" data-update-install disabled hidden>立即升级</button>
       </div>
     </div>
-    <div class="toolbar">
+    <details class="program-update-options">
+      <summary>更新选项</summary>
+      <div class="toolbar">
       <label for="program-update-source">下载来源</label>
       <select id="program-update-source">
         <option value="gitee">国内（Gitee）</option>
         <option value="github">海外（GitHub）</option>
       </select>
-      <span>当前版本 <strong data-update-current>—</strong></span>
     </div>
     <div class="toolbar">
       <span class="hint" data-upgrade-retirement aria-live="polite">正在读取退役状态…</span>
       <button class="btn ghost sm" type="button" data-upgrade-refresh disabled>刷新退役状态</button>
     </div>
+    </details>
     <p class="inspection-feedback" data-update-last-result aria-live="polite" hidden></p>
     <p class="inspection-feedback" role="status">正在读取程序更新状态…</p>
   </section>

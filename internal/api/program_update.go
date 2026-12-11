@@ -250,6 +250,8 @@ func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan 
 func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey string, hotUpgradeStatus func(context.Context) HotUpgradeStatus) http.Handler {
 	const key = "/etc/niubwaf/program-update.pub"
 	const service = "/etc/systemd/system/niubwaf-program-update@.service"
+	const dispatchTimer = "niubwaf-program-update-dispatch.timer"
+	const dispatchTimerPath = "/etc/systemd/system/" + dispatchTimer
 	var check sync.Mutex
 	verified := make(map[string]programupdate.AvailableRelease, 2)
 
@@ -270,6 +272,7 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 			HotUpgrade *HotUpgradeStatus    `json:"hot_upgrade,omitempty"`
 		}{Current: version}
 		public, keyErr := programupdate.ConsoleKey(key, embeddedKey)
+		useDispatch := false
 		switch {
 		case runtime.GOOS != "linux" || runtime.GOARCH != "amd64":
 			status.Reason = "程序更新目前支持 Linux amd64。"
@@ -283,6 +286,14 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 				status.Reason = "服务尚未启用热升级。"
 			} else if _, err := os.Stat(service); err != nil {
 				status.Reason = "服务器尚未启用管理台升级权限。"
+			} else if _, err := os.Stat(dispatchTimerPath); err == nil {
+				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				useDispatch = exec.CommandContext(ctx, "/usr/bin/systemctl", "is-active", "--quiet", dispatchTimer).Run() == nil
+				cancel()
+				status.CanInstall = useDispatch
+				if !useDispatch {
+					status.Reason = "后台升级任务分发服务未启动，请检查 systemd 定时器。"
+				}
 			} else {
 				status.CanInstall = true
 			}
@@ -397,6 +408,12 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 			unit := job.unit()
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			defer cancel()
+			// Older polkit cannot scope permission to this unit. A root timer
+			// can dispatch the authenticated queue entry without granting it.
+			if useDispatch {
+				reply(http.StatusAccepted, map[string]bool{"queued": true})
+				return
+			}
 			if err := exec.CommandContext(ctx, "/usr/bin/systemctl", "--no-ask-password", "--no-block", "start", unit).Run(); err != nil {
 				// A timeout can mean systemd accepted the request before the client exited.
 				// Leave it queued for reconciliation rather than allowing another submission.

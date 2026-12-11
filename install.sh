@@ -16,7 +16,7 @@ usage() {
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
 --check-only 只下载、校验并检查端口。Gitee 源仅访问 Gitee，默认自动查版本需要 python3。
 --package-url 指定完整的安装包地址，须与 --version 一起使用。
---upgrade 将已启用热升级的 v1.5.0 systemd 安装过渡到支持控制台升级的正式版本，保留数据。
+--upgrade 将已启用热升级的 v1.5.0 或 v1.5.1 systemd 安装过渡到签名清单允许的正式版本，保留数据。
 HELP
 }
 
@@ -134,15 +134,23 @@ detect_upgrade_service() {
     pid=$(systemctl show niubwaf.service -p MainPID --value)
     settings=$(python3 -I - "$pid" <<'PYTHON'
 from pathlib import Path
+import os
 import re
+import ssl
 import stat
 import sys
+import urllib.request
 
 pid = sys.argv[1]
 if not pid.isdecimal() or int(pid) < 1:
     raise SystemExit("Cannot identify the NiuBWAF supervisor")
 supervisor = Path("/proc", pid)
-binary = Path(str((supervisor / "exe").readlink()).removesuffix(" (deleted)"))
+def executable_path(process):
+    executable = os.readlink(process / "exe")
+    suffix = " (deleted)"
+    return Path(executable[:-len(suffix)] if executable.endswith(suffix) else executable)
+
+binary = executable_path(supervisor)
 if not binary.is_absolute() or ".." in binary.parts:
     raise SystemExit("Invalid installed program path")
 for path in (*reversed(binary.parents), binary):
@@ -150,18 +158,60 @@ for path in (*reversed(binary.parents), binary):
     expected = stat.S_ISREG if path == binary else stat.S_ISDIR
     if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
         raise SystemExit("Installed program and parent directories must be controlled by root")
-children = (supervisor / "task" / pid / "children").read_text().split()
-workers = [Path("/proc", child) for child in children
-           if Path("/proc", child, "exe").exists() and Path("/proc", child, "exe").samefile(binary)]
-if len(workers) != 1:
-    raise SystemExit("Cannot identify exactly one worker using the installed binary")
-worker = workers[0]
-args = iter((worker / "cmdline").read_bytes().decode().rstrip("\0").split("\0")[1:])
-flags = {"data": "./data", "admin": "127.0.0.1:9443", "proxy": ":80", "tls": ":443"}
-for arg in args:
-    key, sep, value = arg.lstrip("-").partition("=")
-    if arg.startswith("-") and key in flags:
-        flags[key] = value if sep else next(args)
+def child_processes(supervisor):
+    # Linux records children on the thread that started them. Go may fork
+    # on a thread other than the thread group leader.
+    children = set()
+    for thread in (supervisor / "task").iterdir():
+        try:
+            children.update((thread / "children").read_text().split())
+        except FileNotFoundError:
+            continue  # A thread can exit while enumerating /proc.
+    return children
+
+children = child_processes(supervisor)
+def worker_flags(worker):
+    args = iter((worker / "cmdline").read_bytes().decode().rstrip("\0").split("\0")[1:])
+    flags = {"data": "data", "proxy": "", "tls": "", "admin": "127.0.0.1:9443"}
+    for arg in args:
+        key, sep, value = arg.lstrip("-").partition("=")
+        if arg.startswith("-") and key in flags:
+            flags[key] = value if sep else next(args)
+    return flags
+
+workers = {}
+for child in children:
+    process = Path("/proc", child)
+    try:
+        if executable_path(process) == binary:
+            workers[child] = (process, worker_flags(process))
+    except (OSError, StopIteration, UnicodeError):
+        continue
+if not workers:
+    raise SystemExit("No NiuBWAF worker matches the supervisor executable path: " + str(binary))
+if len(workers) == 1:
+    worker, flags = next(iter(workers.values()))
+else:
+    # The listener identifies the active worker while older workers drain.
+    selected = set()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+    )
+    for address in {flags["admin"] for _, flags in workers.values()}:
+        host, sep, port = address.rpartition(":")
+        if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            continue
+        try:
+            with opener.open("https://127.0.0.1:" + port + "/_niubwaf/health", timeout=2) as response:
+                active = response.headers.get("X-NiuBWAF-Worker-PID", "")
+                if active in workers and workers[active][1]["admin"] == address:
+                    selected.add(active)
+        except OSError:
+            continue
+    if len(selected) != 1:
+        raise SystemExit("Cannot identify active NiuBWAF worker among " + str(len(workers)) + " matching processes")
+    worker, flags = workers[next(iter(selected))]
 db = (worker / "cwd" / flags["data"] / "niubwaf.db").resolve()
 for path in (binary, db):
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)) or not path.is_file():
@@ -185,6 +235,19 @@ PYTHON
     http_port=${service_settings[2]}
     https_port=${service_settings[3]}
     admin_port=${service_settings[4]}
+}
+
+# Identical binaries only need the final console registration. A different
+# binary may be installed only via the signed transition from a supported source.
+upgrade_action() {
+    if cmp -s -- "$1" "$2"; then
+        printf '%s\n' repair
+        return
+    fi
+    case "$("$1" -version)" in
+        'NiuB WAF v1.5.0'|'NiuB WAF v1.5.1') printf '%s\n' bootstrap ;;
+        *) return 1 ;;
+    esac
 }
 
 save_update_ports() {
@@ -260,8 +323,8 @@ main() {
         if (( upgrade )); then
             systemctl is-active --quiet niubwaf.service || fail 'NiuB WAF 服务未运行'
             detect_upgrade_service
-            [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf && -d /etc/polkit-1/rules.d ]] ||
-                fail '过渡升级需要标准 niubwaf 服务账号和 polkit'
+            [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf ]] ||
+                fail '过渡升级需要 niubwaf 服务账号'
             curl -kfSs --noproxy '*' --max-time 3 -o /dev/null "https://127.0.0.1:$admin_port/" ||
                 fail '过渡升级要求本机通过环回地址访问原管理端口，请核对 --admin-port 和管理监听地址'
         else
@@ -329,14 +392,16 @@ main() {
             "$bin" program-update --has-custom-update-path >/dev/null 2>&1 ||
                 fail '目标发行包尚未支持自定义安装路径，现有服务未改动'
         fi
-        if [[ "$("$installed_binary" -version)" == 'NiuB WAF v1.5.0' ]]; then
+        local action
+        action=$(upgrade_action "$installed_binary" "$bin") ||
+            fail '过渡升级仅支持签名清单允许的 v1.5.0、v1.5.1，或已切换到相同正式包的实例'
+        if [[ "$action" == bootstrap ]]; then
             NIUB_UPDATE_SOURCE="$source" NIUB_UPDATE_BINARY="$installed_binary" NIUB_UPDATE_DB="$database_path" \
+                NIUB_UPDATE_BOOTSTRAP_DIGEST="${sha,,}" \
                 NIUB_UPDATE_CONSOLE="https://127.0.0.1:$admin_port" \
                 NIUB_UPDATE_PROXY_HTTP="http://127.0.0.1:$http_port" \
                 NIUB_UPDATE_PROXY_HTTPS="https://127.0.0.1:$https_port" \
                 "$bin" program-update --bootstrap || fail '签名验证或热切换未完成，请查看上述输出'
-        elif ! cmp -s -- "$bin" "$installed_binary"; then
-            fail '过渡升级仅支持 v1.5.0 或已切换到相同正式发行包的实例'
         fi
         save_update_ports "$http_port" "$https_port" "$admin_port"
         local setup=(program-update --setup-console)
@@ -397,7 +462,7 @@ UNIT
         "$install_dir/niubwaf" program-update --has-console-setup >/dev/null 2>&1; then
         save_update_ports "$http_port" "$https_port" "$admin_port"
         if ! "$install_dir/niubwaf" program-update --setup-console; then
-            fail '控制台升级配置失败，请检查 systemd 和 polkit。'
+            fail '控制台升级配置失败，请检查 systemd 更新服务和定时器。'
         fi
     fi
     if systemctl enable --now niubwaf.service; then

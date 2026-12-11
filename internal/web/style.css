@@ -379,6 +379,10 @@ tbody tr:last-child td{border-bottom:0}
 .inspection-header{justify-content:space-between;align-items:flex-start}
 .inspection-header>div{min-width:0}
 .inspection-actions{gap:8px}
+#program-update button[hidden]{display:none}
+.program-update-options{margin-top:10px}
+.program-update-options summary{width:fit-content;cursor:pointer;color:var(--dim)}
+.program-update-options .toolbar{margin:10px 0 0}
 .inspection-actions>span:not([hidden]){display:inline-flex;min-width:0}
 .inspection-panel .btn,.inspection-panel summary,.inspection-field input{min-height:44px}
 .inspection-panel .btn{justify-content:center;white-space:normal;text-align:center;min-width:0;max-width:100%;font-size:.875rem}
