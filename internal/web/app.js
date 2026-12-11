@@ -2064,6 +2064,10 @@ async function initProgramUpdate(panel) {
       capabilities = data;
       const status = data.hot_upgrade;
       if (!retirement) return;
+      if (status?.state === 'legacy_supervisor') {
+        retirement.textContent = '旧版主进程暂不提供退役统计，程序更新可继续使用。下次完整重启服务后将显示统计。';
+        return;
+      }
       if (status?.state !== 'available') {
         retirement.textContent = status?.state === 'disabled' ? '进程热升级未启用。' : '热升级退役状态不可用。';
         return;

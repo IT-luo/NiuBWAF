@@ -48,7 +48,9 @@ test('program updater explains missing prerequisites and submits the exact verif
   assert.match(elements['[role=status]'].textContent, /验签公钥/);
 
   capabilities = {current: 'v1.5.0', can_check: true, can_install: true};
+  capabilities.hot_upgrade = {state: 'legacy_supervisor'};
   await init();
+  assert.match(elements['[data-upgrade-retirement]'].textContent, /旧版主进程.*继续使用/);
   assert.deepEqual(requests[0], {source: 'gitee'});
   assert.equal(elements['[data-update-install]'].textContent, '升级至 v1.6.0');
   assert.equal(elements['[data-update-check]'].hidden, true);
