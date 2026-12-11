@@ -31,6 +31,11 @@ func runProgramUpdateCommand(args []string) (bool, error) {
 		return false, nil
 	}
 	switch args[0] {
+	case "program-update-dispatch":
+		if runtime.GOOS != "linux" || os.Geteuid() != 0 || len(args) != 1 {
+			return true, errors.New("program update dispatch requires Linux root")
+		}
+		return true, programupdate.DispatchConsoleJob(os.Getenv("NIUB_UPDATE_DB"))
 	case "program-update":
 		bootstrap := len(args) >= 2 && args[1] == "--bootstrap"
 		if bootstrap && len(args) != 2 {
@@ -66,6 +71,9 @@ func runProgramUpdateCommand(args []string) (bool, error) {
 		if bootstrap {
 			if !programupdate.ValidVersion(version) || programUpdatePublicKey == "" {
 				return true, errors.New("bootstrap requires a signed stable Linux release")
+			}
+			if !programupdate.ValidDigest(os.Getenv("NIUB_UPDATE_BOOTSTRAP_DIGEST")) {
+				return true, errors.New("bootstrap requires the installation archive SHA-256")
 			}
 			executable, err := os.Executable()
 			if err != nil {

@@ -15,9 +15,22 @@ elif [[ "$mode" == --setup-console && "$#" -le 2 ]]; then
     [[ -x "${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" && -n "${NIUB_UPDATE_CONSOLE_SERVICE:-}" ]]
     systemctl cat niubwaf.service >/dev/null
     [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf ]]
-    [[ -d /etc/polkit-1/rules.d ]]
+    python3 -I - "${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+binary = Path(sys.argv[1])
+if not binary.is_absolute() or ".." in binary.parts:
+    raise SystemExit("Update executable must use an absolute trusted path")
+for path in list(reversed(binary.parents)) + [binary]:
+    info = path.lstat()
+    expected = stat.S_ISREG if path == binary else stat.S_ISDIR
+    if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
+        raise SystemExit("Unsafe update executable or parent: " + str(path))
+PY
     staging=$(mktemp -d)
-    trap 'rm -f -- "$staging/key" "$staging/unit" "$staging/reload" "$staging/rule"; rmdir -- "$staging"' EXIT
+    trap 'rm -f -- "$staging/key" "$staging/unit" "$staging/reload"; rmdir -- "$staging"' EXIT
     if [[ "$#" == 2 ]]; then
         cat -- "$2" >"$staging/key"
     else
@@ -32,22 +45,37 @@ Environment=NIUBWAF_HOT_UPGRADE=1
 ExecReload=
 ExecReload=/bin/kill -HUP $MAINPID
 EOF
-    cat >"$staging/rule" <<'EOF'
-polkit.addRule(function(action, subject) {
-    if (subject.user === "niubwaf" &&
-        action.id === "org.freedesktop.systemd1.manage-units" &&
-        action.lookup("verb") === "start" &&
-        /^niubwaf-program-update@(github|gitee)-v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})-[a-f0-9]{64}(_[a-f0-9]{16})?[.]service$/.test(action.lookup("unit"))) {
-        return polkit.Result.YES;
-    }
-});
-EOF
     install -d -m 0755 /etc/niubwaf /etc/systemd/system/niubwaf.service.d
     install -m 0644 "$staging/key" /etc/niubwaf/program-update.pub
     install -m 0644 "$staging/unit" /etc/systemd/system/niubwaf-program-update@.service
     install -m 0644 "$staging/reload" /etc/systemd/system/niubwaf.service.d/50-program-update.conf
-    install -m 0644 "$staging/rule" /etc/polkit-1/rules.d/50-niubwaf-program-update.rules
+    cat > /etc/systemd/system/niubwaf-program-update-dispatch.service <<'EOF'
+[Unit]
+Description=Dispatch an explicitly requested NiuB WAF update
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
+EnvironmentFile=-/etc/niubwaf/program-update.conf
+ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update-dispatch'
+TimeoutStartSec=15s
+UMask=0077
+EOF
+    cat > /etc/systemd/system/niubwaf-program-update-dispatch.timer <<'EOF'
+[Unit]
+Description=Check for an explicitly requested NiuB WAF update
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+    chmod 0644 /etc/systemd/system/niubwaf-program-update-dispatch.{service,timer}
     systemctl daemon-reload
+    systemctl enable --now niubwaf-program-update-dispatch.timer
     exit
 elif [[ "$#" -gt 1 || ( "$#" -eq 1 && "$mode" != --check && "$mode" != --enable && "$mode" != --disable && "$mode" != --bootstrap ) ]]; then
     echo 'Usage: niubwaf program-update [--check | --enable | --disable | --bootstrap]' >&2
@@ -377,9 +405,11 @@ if [[ -n "$canary_host" ]]; then
 fi
 fetch_binary=$binary
 if [[ "$mode" == --bootstrap ]]; then
-    [[ "$current" == v1.5.0 && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
-        { echo 'Bootstrap requires a running v1.5.0 hot-upgrade worker and a signed target release' >&2; exit 1; }
+    [[ ( "$current" == v1.5.0 || "$current" == v1.5.1 ) && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
+        { echo 'Bootstrap requires a running v1.5.0 or v1.5.1 hot-upgrade worker and a signed target release' >&2; exit 1; }
     fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE
+    expected=$NIUB_UPDATE_BOOTSTRAP_VERSION
+    expected_digest=$NIUB_UPDATE_BOOTSTRAP_DIGEST
     if [[ -z "$key_to_check" ]]; then
         public_key="$state/bootstrap.pub"
         rm -f -- "$public_key"
@@ -391,7 +421,7 @@ rm -f -- "$candidate"
 version=$("$fetch_binary" program-update-fetch -source "$source" -feed "$feed" -mirror "$mirror" -key "$public_key" -release-floor "$state/release-floor" -current "$current" -expect "$expected" -expect-sha256 "$expected_digest" -prepare "$candidate")
 if [[ "$mode" == --bootstrap && "$version" != "$NIUB_UPDATE_BOOTSTRAP_VERSION" ]]; then
     rm -f -- "$candidate"
-    echo 'Signed release does not permit upgrading v1.5.0 to this target' >&2
+    printf 'Signed release does not permit upgrading %s to this target\n' "$current" >&2
     exit 1
 fi
 if [[ -z "$version" ]]; then
@@ -440,7 +470,7 @@ trap finish EXIT
 trap 'exit 1' TERM INT HUP
 [[ "$(active_worker)" == "$worker" && "$worker_exe" -ef "$binary" ]]
 # v1.5.0 bootstrap uses the legacy worker without a health endpoint.
-if [[ "$mode" != --bootstrap ]]; then
+if [[ "$mode" != --bootstrap || "$current" != v1.5.0 ]]; then
     check_retiring_capacity
 fi
 printf '%s\n' "$current" >"$pending"

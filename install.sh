@@ -16,7 +16,7 @@ usage() {
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
 --check-only 只下载、校验并检查端口。Gitee 源仅访问 Gitee，默认自动查版本需要 python3。
 --package-url 指定完整的安装包地址，须与 --version 一起使用。
---upgrade 将已启用热升级的 v1.5.0 systemd 安装过渡到支持控制台升级的正式版本，保留数据。
+--upgrade 将已启用热升级的 v1.5.0 或 v1.5.1 systemd 安装过渡到签名清单允许的正式版本，保留数据。
 HELP
 }
 
@@ -237,6 +237,19 @@ PYTHON
     admin_port=${service_settings[4]}
 }
 
+# Identical binaries only need the final console registration. A different
+# binary may be installed only via the signed transition from a supported source.
+upgrade_action() {
+    if cmp -s -- "$1" "$2"; then
+        printf '%s\n' repair
+        return
+    fi
+    case "$("$1" -version)" in
+        'NiuB WAF v1.5.0'|'NiuB WAF v1.5.1') printf '%s\n' bootstrap ;;
+        *) return 1 ;;
+    esac
+}
+
 save_update_ports() {
     install -d -m 0755 /etc/niubwaf
     printf '%s\n' "NIUB_UPDATE_CONSOLE=https://127.0.0.1:$3" \
@@ -310,8 +323,8 @@ main() {
         if (( upgrade )); then
             systemctl is-active --quiet niubwaf.service || fail 'NiuB WAF 服务未运行'
             detect_upgrade_service
-            [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf && -d /etc/polkit-1/rules.d ]] ||
-                fail '过渡升级需要标准 niubwaf 服务账号和 polkit'
+            [[ "$(systemctl show niubwaf.service -p User --value)" == niubwaf ]] ||
+                fail '过渡升级需要 niubwaf 服务账号'
             curl -kfSs --noproxy '*' --max-time 3 -o /dev/null "https://127.0.0.1:$admin_port/" ||
                 fail '过渡升级要求本机通过环回地址访问原管理端口，请核对 --admin-port 和管理监听地址'
         else
@@ -379,14 +392,16 @@ main() {
             "$bin" program-update --has-custom-update-path >/dev/null 2>&1 ||
                 fail '目标发行包尚未支持自定义安装路径，现有服务未改动'
         fi
-        if [[ "$("$installed_binary" -version)" == 'NiuB WAF v1.5.0' ]]; then
+        local action
+        action=$(upgrade_action "$installed_binary" "$bin") ||
+            fail '过渡升级仅支持签名清单允许的 v1.5.0、v1.5.1，或已切换到相同正式包的实例'
+        if [[ "$action" == bootstrap ]]; then
             NIUB_UPDATE_SOURCE="$source" NIUB_UPDATE_BINARY="$installed_binary" NIUB_UPDATE_DB="$database_path" \
+                NIUB_UPDATE_BOOTSTRAP_DIGEST="${sha,,}" \
                 NIUB_UPDATE_CONSOLE="https://127.0.0.1:$admin_port" \
                 NIUB_UPDATE_PROXY_HTTP="http://127.0.0.1:$http_port" \
                 NIUB_UPDATE_PROXY_HTTPS="https://127.0.0.1:$https_port" \
                 "$bin" program-update --bootstrap || fail '签名验证或热切换未完成，请查看上述输出'
-        elif ! cmp -s -- "$bin" "$installed_binary"; then
-            fail '过渡升级仅支持 v1.5.0 或已切换到相同正式发行包的实例'
         fi
         save_update_ports "$http_port" "$https_port" "$admin_port"
         local setup=(program-update --setup-console)
@@ -447,7 +462,7 @@ UNIT
         "$install_dir/niubwaf" program-update --has-console-setup >/dev/null 2>&1; then
         save_update_ports "$http_port" "$https_port" "$admin_port"
         if ! "$install_dir/niubwaf" program-update --setup-console; then
-            fail '控制台升级配置失败，请检查 systemd 和 polkit。'
+            fail '控制台升级配置失败，请检查 systemd 更新服务和定时器。'
         fi
     fi
     if systemctl enable --now niubwaf.service; then

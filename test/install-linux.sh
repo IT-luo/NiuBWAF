@@ -2,7 +2,7 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 temp=$(mktemp -d)
-trap 'rm -f -- "$temp/"{niubwaf,build.tar.gz,SHA256SUMS,ports,output,curl,resumed,accelerator}; rmdir -- "$temp"' EXIT
+trap 'rm -f -- "$temp/"{niubwaf,build.tar.gz,SHA256SUMS,ports,output,curl,resumed,accelerator,previous,next}; rmdir -- "$temp"' EXIT
 export FIXTURE="$temp"
 
 cat >"$temp/niubwaf" <<'BIN'
@@ -145,3 +145,17 @@ echo 'PASS direct browser URL and SSH hint for loopback'
     grep -q 'journalctl' "$temp/output"
 )
 echo 'PASS initial password is shown only from the current start'
+
+(
+    source <(sed '/^main "\$@"$/d' "$root/install.sh")
+    printf '#!/bin/bash\nprintf "NiuB WAF v1.5.1\\n"\n' >"$temp/previous"
+    printf '#!/bin/bash\nprintf "NiuB WAF v1.5.2\\n"\n' >"$temp/next"
+    chmod 700 "$temp/previous" "$temp/next"
+    [[ "$(upgrade_action "$temp/previous" "$temp/next")" == bootstrap ]]
+    [[ "$(upgrade_action "$temp/next" "$temp/next")" == repair ]]
+    if upgrade_action "$temp/next" "$temp/previous"; then
+        echo 'unexpected bootstrap source was accepted' >&2
+        exit 1
+    fi
+)
+echo 'PASS supported v1.5.1 transition and same-release repair'

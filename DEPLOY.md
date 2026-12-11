@@ -853,15 +853,18 @@ sed 's/\r$//' SHA256SUMS | grep -E '^[[:xdigit:]]{64}  install[.]sh$' | sha256su
 
 从 Gitee 下载时，把 `--source github` 换成 `--source gitee`。沿用原服务和数据目录。管理端口必须可通过本机环回地址访问；自定义端口时传入原来的 `--http-port`、`--https-port` 和 `--admin-port`。安装器先验证目标发布签名和来源版本，再备份、热切换并注册后续控制台升级能力。如果热切换成功但注册失败，修复配置问题后用同一目标版本重新执行该命令。该流程需要正式签名清单明确允许 `v1.5.0`；尚未启用热升级的实例需按 §5.6 过渡。
 
+**从 v1.5.1 接入新版后台更新。** 使用目标正式版附带的安装器，运行
+`sudo bash install.sh --upgrade --source github --version v1.5.2`。安装器从服务进程识别安装和数据路径及端口，目标签名清单必须允许从 `v1.5.1` 热升级。相同正式包重跑只补齐后台升级注册。旧系统无需配置 JavaScript polkit 规则。程序及上级目录须由 root 管理，数据目录仍归服务账号使用。
+
 **服务器端。** 程序更新已内置于 Linux amd64 的 `niubwaf`。现有服务需配置 `-hot-upgrade` 和 `ExecReload`，并由发版方提供独立分发的验签公钥。标准安装的公钥路径为 `/etc/niubwaf/program-update.pub`。
 
-官方 Linux amd64 安装器在写入标准 `niubwaf.service` 后、首次启动前，对内置验签公钥的发行包自动配置升级能力。服务器需装有支持 JavaScript 规则的 polkit。已有部署也可使用独立分发的官方公钥调用同一配置流程。
+官方 Linux amd64 安装器在写入标准 `niubwaf.service` 后、首次启动前，对内置验签公钥的发行包自动配置升级能力。新版配置使用 root 管理的 systemd 队列分发定时器，无需 JavaScript polkit 规则。已有 polkit 安装仍可继续使用原授权方式。已有部署也可使用独立分发的官方公钥调用同一配置流程。
 
 ```sh
 /opt/niubwaf/niubwaf program-update --setup-console /path/to/trusted-program-update.pub
 ```
 
-这一步注册控制台升级任务和授予 `niubwaf` 服务账号启动该任务所需的权限，并为原服务添加热升级配置。已有实例在首次启用时随安装流程重启一次。后续兼容版本可在「运行维护 → 程序更新」直接切换，控制台确认新版通过健康检查后会自动刷新。
+这一步注册控制台升级任务和 root 管理的队列分发定时器，并为原服务添加热升级配置。定时器只处理管理员在控制台提交的更新任务，安装服务仍独立验证官方签名和安装包摘要。已有实例在首次启用时随安装流程重启一次。后续兼容版本可在「运行维护 → 程序更新」直接切换，控制台确认新版通过健康检查后会自动刷新。
 
 ```sh
 sudo /opt/niubwaf/niubwaf program-update --check

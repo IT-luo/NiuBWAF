@@ -39,6 +39,7 @@ test('program updater explains missing prerequisites and submits the exact verif
     },
     panel,
   });
+  vm.runInContext(source.slice(source.indexOf('let programUpdateCheckQueue'), source.indexOf('function startProgramUpdateNotice()')), context);
   vm.runInContext(source.slice(source.indexOf('async function initProgramUpdate('), source.indexOf('async function operations()')), context);
   const init = () => vm.runInContext('initProgramUpdate(panel)', context);
   await init();
@@ -50,8 +51,12 @@ test('program updater explains missing prerequisites and submits the exact verif
   await init();
   assert.deepEqual(requests[0], {source: 'gitee'});
   assert.equal(elements['[data-update-install]'].textContent, '升级至 v1.6.0');
+  assert.equal(elements['[data-update-check]'].hidden, true);
+  assert.equal(elements['[data-update-install]'].hidden, false);
   elements.select.value = 'github';
   elements.select.onchange();
+  assert.equal(elements['[data-update-check]'].hidden, false);
+  assert.equal(elements['[data-update-install]'].hidden, true);
   assert.equal(elements['[data-update-install]'].disabled, true);
   elements['[data-update-check]'].onclick();
   await new Promise(setImmediate);
@@ -104,4 +109,27 @@ test('program updater explains missing prerequisites and submits the exact verif
   await elements['[data-upgrade-refresh]'].onclick();
   assert.match(retirement.textContent, /0 \/ 2/);
   assert.equal(elements['[data-update-install]'].disabled, false);
+});
+
+test('program update checks share requests and wait for the other source', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
+  const requests = [];
+  let finishFirst;
+  const context = vm.createContext({
+    currentAccount: {},
+    api: async (_url, options) => {
+      const platform = options.body.source;
+      requests.push(platform);
+      return platform === 'gitee' ? new Promise(resolve => { finishFirst = resolve; }) : 'second';
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf('let programUpdateCheckQueue'), source.indexOf('function startProgramUpdateNotice()')), context);
+  const [first, duplicate, next] = vm.runInContext("[checkProgramUpdate('gitee'), checkProgramUpdate('gitee'), checkProgramUpdate('github')]", context);
+  assert.equal(first, duplicate);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, ['gitee']);
+  finishFirst('first');
+  assert.equal(await first, 'first');
+  assert.equal(await next, 'second');
+  assert.deepEqual(requests, ['gitee', 'github']);
 });
