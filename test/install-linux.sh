@@ -153,9 +153,28 @@ echo 'PASS initial password is shown only from the current start'
     chmod 700 "$temp/previous" "$temp/next"
     [[ "$(upgrade_action "$temp/previous" "$temp/next")" == bootstrap ]]
     [[ "$(upgrade_action "$temp/next" "$temp/next")" == repair ]]
-    if upgrade_action "$temp/next" "$temp/previous"; then
-        echo 'unexpected bootstrap source was accepted' >&2
+    [[ "$(upgrade_action "$temp/next" "$temp/previous")" == bootstrap ]]
+    printf '#!/bin/bash\nprintf "NiuB WAF development\\n"\n' >"$temp/previous"
+    if upgrade_action "$temp/previous" "$temp/next"; then
+        echo 'non-release bootstrap source was accepted' >&2
         exit 1
     fi
 )
-echo 'PASS supported v1.5.1 transition and same-release repair'
+echo 'PASS stable transitions use signed manifest authorization and same-release repair'
+
+(
+    source <(sed '/^main "\$@"$/d' "$root/install.sh")
+    printf '#!/bin/bash\nexit 1\n' >"$temp/previous"
+    printf '#!/bin/bash\n[[ "$*" == "program-update --has-console-setup" ]]\n' >"$temp/next"
+    chmod 700 "$temp/next"
+    python3() { :; }
+    check_console_setup "$temp/next" 0.0.0.0
+    check_console_setup "$temp/next" 127.0.0.1
+    if (check_console_setup "$temp/next" 192.0.2.24) >"$temp/output" 2>&1; then
+        echo 'unsupported console binding silently accepted' >&2; exit 1
+    fi
+    if (check_console_setup "$temp/previous" 0.0.0.0) >"$temp/output" 2>&1; then
+        echo 'unsigned release silently accepted' >&2; exit 1
+    fi
+)
+echo 'PASS installer rejects missing update capability before changing the service'

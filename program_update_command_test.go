@@ -56,10 +56,18 @@ func TestProgramUpdateHealthDeadline(t *testing.T) {
 		{"canary recovered", "recovered", true},
 		{"canary failed", "failed", false},
 		{"old worker still present", "old-worker", false},
+		{"console setup failed", "setup-failed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(bash, "-c", `set -eu
-unit=test version=v1 worker=0 probe_http=0 probe_https=0 pending=unused state=unused
+unit=test version=v1 worker=0 probe_http=0 probe_https=0 pending=unused state=unused binary=setup_binary
+setup_done=0
+setup_binary() {
+    [[ "$*" == 'program-update --setup-console' && "$NIUB_UPDATE_BINARY" == setup_binary ]] || exit 57
+    setup_done=1
+    [[ $MODE != setup-failed ]]
+}
+
 canary_host=
 case "$MODE" in
     recovered|failed) canary_host=canary.example.test ;;
@@ -73,14 +81,39 @@ verify_forwarding_canary() {
     [[ -z $canary_host || ( $MODE == recovered && $SECONDS -ge 110 ) ]]
 }
 sleep() { SECONDS=$((SECONDS+5)); if (( SECONDS > 150 )); then exit 55; fi; }
-rm() { :; }
+rm() { [[ $setup_done == 1 && $MODE != setup-failed ]] || exit 58; }
 sync() { :; }
 worker_health_seconds=`+budget+"\n"+poll)
 			cmd.Env = append(os.Environ(), "MODE="+tc.mode)
 			output, err := cmd.CombinedOutput()
 			if tc.wantOK && (err != nil || !strings.Contains(string(output), "is active")) ||
-				!tc.wantOK && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(output), "did not pass")) {
+				!tc.wantOK && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 ||
+					(!strings.Contains(string(output), "did not pass") && !strings.Contains(string(output), "Console update setup failed"))) {
 				t.Fatalf("%v, %s", err, output)
+			}
+		})
+	}
+}
+
+func TestBootstrapSourceVersionGate(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
+	_, block, ok := strings.Cut(script, "fetch_binary=$binary\nif [[ \"$mode\" == --bootstrap ]]; then\n")
+	gate, _, end := strings.Cut(block, "    fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE")
+	if !ok || !end {
+		t.Fatal("missing bootstrap source gate")
+	}
+	for _, version := range []string{"v1.5.0", "v1.5.1", "v1.5.2", "v1.5.3", "development", "v1.5.2-rc.1"} {
+		t.Run(version, func(t *testing.T) {
+			cmd := exec.Command(bash, "-c", "set -eu\nNIUB_UPDATE_BOOTSTRAP_EXECUTABLE=/bin/true\nNIUB_UPDATE_EMBEDDED_PUBLIC_KEY=fixture\n"+gate)
+			cmd.Env = append(os.Environ(), "current="+version)
+			output, err := cmd.CombinedOutput()
+			wantOK := version != "development" && version != "v1.5.2-rc.1"
+			if (err == nil) != wantOK {
+				t.Fatalf("bootstrap source %s: %v, %s", version, err, output)
 			}
 		})
 	}

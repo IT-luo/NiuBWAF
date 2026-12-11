@@ -405,8 +405,9 @@ if [[ -n "$canary_host" ]]; then
 fi
 fetch_binary=$binary
 if [[ "$mode" == --bootstrap ]]; then
-    [[ ( "$current" == v1.5.0 || "$current" == v1.5.1 ) && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
-        { echo 'Bootstrap requires a running v1.5.0 or v1.5.1 hot-upgrade worker and a signed target release' >&2; exit 1; }
+    # The signed target manifest authorizes source-version compatibility below.
+    [[ "$current" =~ ^v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})$ && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
+        { echo 'Bootstrap requires a running stable hot-upgrade worker and a signed target release' >&2; exit 1; }
     fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE
     expected=$NIUB_UPDATE_BOOTSTRAP_VERSION
     expected_digest=$NIUB_UPDATE_BOOTSTRAP_DIGEST
@@ -489,6 +490,12 @@ while (( SECONDS < deadline )); do
     { [[ "$probe_https" == 0 ]] || proxy_probe "$proxy_https/"; } &&
     { [[ -z "$canary_host" ]] || [[ ! -e "/proc/$worker" ]]; } &&
     verify_forwarding_canary; then
+        # Refresh the privileged dispatcher and unit templates from the verified
+        # release before declaring success (including bootstrap and timer runs).
+        NIUB_UPDATE_BINARY="$binary" "$binary" program-update --setup-console || {
+            echo 'Console update setup failed; rolling back the program update' >&2
+            exit 1
+        }
         rm -f -- "$pending"
         sync -f "$state"
         printf 'NiuB WAF %s is active\n' "$version"

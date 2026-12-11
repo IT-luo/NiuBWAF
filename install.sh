@@ -16,7 +16,7 @@ usage() {
 支持 Linux x86_64。安装需要 root 和 systemd，默认可直接从浏览器访问服务器的管理端口。
 --check-only 只下载、校验并检查端口。Gitee 源仅访问 Gitee，默认自动查版本需要 python3。
 --package-url 指定完整的安装包地址，须与 --version 一起使用。
---upgrade 将已启用热升级的 v1.5.0 或 v1.5.1 systemd 安装过渡到签名清单允许的正式版本，保留数据。
+--upgrade 将已启用热升级的 systemd 安装升级到签名清单允许的正式版本，自动补齐管理台升级配置并保留数据。
 HELP
 }
 
@@ -244,10 +244,19 @@ upgrade_action() {
         printf '%s\n' repair
         return
     fi
-    case "$("$1" -version)" in
-        'NiuB WAF v1.5.0'|'NiuB WAF v1.5.1') printf '%s\n' bootstrap ;;
-        *) return 1 ;;
-    esac
+    # The signed manifest, not an installer version list, authorizes transitions.
+    local current
+    current=$("$1" -version) || return 1
+    [[ "$current" =~ ^NiuB\ WAF\ $stable$ ]] || return 1
+    printf '%s\n' bootstrap
+}
+
+check_console_setup() {
+    "$1" program-update --has-console-setup >/dev/null 2>&1 ||
+        fail '发行包缺少管理台升级能力，请使用正式签名发行包。现有服务未改动。'
+    [[ "$2" == 0.0.0.0 || "$2" == 127.0.0.1 ]] ||
+        fail '管理台自动升级需要本机环回访问，请使用 --admin-bind 0.0.0.0 或 127.0.0.1。现有服务未改动。'
+    command -v python3 >/dev/null || fail '管理台升级需要 python3。现有服务未改动。'
 }
 
 save_update_ports() {
@@ -386,15 +395,20 @@ main() {
     tar -xOzf "$archive" niubwaf >"$bin" || fail '安装包中未找到 NiuB WAF 程序'
     chmod 700 "$bin"
     [[ "$("$bin" -version)" == "NiuB WAF $version" ]] || fail '程序版本或运行平台不符'
+    if (( ! check_only )); then
+        check_console_setup "$bin" "$admin_bind"
+    fi
     if (( upgrade )); then
-        "$bin" program-update --has-console-setup || fail '目标发行包没有配置程序更新签名'
         if [[ "$installed_binary" != /opt/niubwaf/niubwaf || "$database_path" != /opt/niubwaf/data/niubwaf.db ]]; then
             "$bin" program-update --has-custom-update-path >/dev/null 2>&1 ||
                 fail '目标发行包尚未支持自定义安装路径，现有服务未改动'
         fi
         local action
         action=$(upgrade_action "$installed_binary" "$bin") ||
-            fail '过渡升级仅支持签名清单允许的 v1.5.0、v1.5.1，或已切换到相同正式包的实例'
+            fail '升级需要正式来源版本，兼容性由目标发行包签名清单验证'
+        # Bootstrap enables the dispatcher before returning. Persist the detected
+        # paths and ports first so its first invocation uses this installation.
+        save_update_ports "$http_port" "$https_port" "$admin_port"
         if [[ "$action" == bootstrap ]]; then
             NIUB_UPDATE_SOURCE="$source" NIUB_UPDATE_BINARY="$installed_binary" NIUB_UPDATE_DB="$database_path" \
                 NIUB_UPDATE_BOOTSTRAP_DIGEST="${sha,,}" \
@@ -403,12 +417,7 @@ main() {
                 NIUB_UPDATE_PROXY_HTTPS="https://127.0.0.1:$https_port" \
                 "$bin" program-update --bootstrap || fail '签名验证或热切换未完成，请查看上述输出'
         fi
-        save_update_ports "$http_port" "$https_port" "$admin_port"
-        local setup=(program-update --setup-console)
-        if [[ -f /etc/niubwaf/program-update.pub ]]; then
-            setup+=(/etc/niubwaf/program-update.pub)
-        fi
-        NIUB_UPDATE_BINARY="$installed_binary" "$installed_binary" "${setup[@]}" ||
+        NIUB_UPDATE_BINARY="$installed_binary" "$installed_binary" program-update --setup-console ||
             fail "主程序已切换至 $version，但控制台升级配置未完成。请修复配置错误后重跑 --upgrade --version $version。"
         printf '升级成功：NiuB WAF %s 已接管，后续可在控制台更新。\n' "$version"
         return 0
@@ -458,12 +467,9 @@ WantedBy=multi-user.target
 UNIT
     install -m 0644 -o root -g root "$work/niubwaf.service" "$unit"
     systemctl daemon-reload
-    if [[ "$admin_bind" == 0.0.0.0 || "$admin_bind" == 127.0.0.1 ]] &&
-        "$install_dir/niubwaf" program-update --has-console-setup >/dev/null 2>&1; then
-        save_update_ports "$http_port" "$https_port" "$admin_port"
-        if ! "$install_dir/niubwaf" program-update --setup-console; then
-            fail '控制台升级配置失败，请检查 systemd 更新服务和定时器。'
-        fi
+    save_update_ports "$http_port" "$https_port" "$admin_port"
+    if ! "$install_dir/niubwaf" program-update --setup-console; then
+        fail '控制台升级配置失败，安装未完成，请检查上述错误。'
     fi
     if systemctl enable --now niubwaf.service; then
         local probe_host=$admin_bind
