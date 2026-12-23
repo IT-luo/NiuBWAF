@@ -70,7 +70,7 @@ func TestHTTPManagementConnectionClosesOnRetirement(t *testing.T) {
 		<-r.Context().Done()
 	})}
 	go func() {
-		done <- runHTTPServices(ctx, []httpService{{name: "admin", server: server, maxConnections: 2, shutdownOnRetire: true}}, upgrade, func() { close(ready) }, func() {})
+		done <- runHTTPServices(ctx, []httpService{{name: "admin", server: server, maxConnections: 2, shutdownOnRetire: true}}, upgrade, func([]boundService) { close(ready) }, func() {})
 	}()
 	select {
 	case <-ready:
@@ -150,7 +150,7 @@ func TestHTTPServiceRetirementKeepsEstablishedConnections(t *testing.T) {
 	go func() {
 		// All three slots are occupied when retirement begins.
 		services := []httpService{{name: "test", server: &http.Server{Handler: handler}, maxConnections: 3}}
-		err := runHTTPServices(ctx, services, upgrade, func() { close(active) }, func() { close(retired) })
+		err := runHTTPServices(ctx, services, upgrade, func([]boundService) { close(active) }, func() { close(retired) })
 		flushErr := worker.FinishBackgroundJobs(ctx)
 		db.Close()
 		if err == nil {

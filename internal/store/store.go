@@ -86,26 +86,29 @@ type trafficVal struct {
 }
 
 type Site struct {
-	Revision     int64  `json:"-"`
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Domain       string `json:"domain"`
-	Upstream     string `json:"upstream"`
-	Enabled      bool   `json:"enabled"`
-	WAFMode      string `json:"waf_mode"`
-	AuthUser     string `json:"auth_user"`
-	AuthPass     string `json:"-"`
-	CCRate       int    `json:"cc_rate"`
-	CCBurst      int    `json:"cc_burst"`
-	Captcha      bool   `json:"captcha"`
-	RespDetect   bool   `json:"resp_detect"`
-	DynamicMode  string `json:"dynamic_mode"`
-	BotMode      string `json:"bot_mode"`
-	BotStrict    bool   `json:"bot_strict"`
-	CertPEM      string `json:"-"`
-	KeyPEM       string `json:"-"`
-	HTTPRedirect bool   `json:"http_redirect"`
-	CreatedAt    string `json:"created_at"`
+	Revision      int64     `json:"-"`
+	ID            int64     `json:"id"`
+	Name          string    `json:"name"`
+	Domain        string    `json:"domain"`
+	DomainAliases string    `json:"domain_aliases,omitempty"`
+	Upstream      string    `json:"upstream"`
+	PreserveHost  bool      `json:"preserve_host,omitempty"`
+	Enabled       bool      `json:"enabled"`
+	WAFMode       string    `json:"waf_mode"`
+	AuthUser      string    `json:"auth_user"`
+	AuthPass      string    `json:"-"`
+	CCRate        int       `json:"cc_rate"`
+	CCBurst       int       `json:"cc_burst"`
+	CCAutoBan     CCAutoBan `json:"cc_auto_ban,omitzero"`
+	Captcha       bool      `json:"captcha"`
+	RespDetect    bool      `json:"resp_detect"`
+	DynamicMode   string    `json:"dynamic_mode"`
+	BotMode       string    `json:"bot_mode"`
+	BotStrict     bool      `json:"bot_strict"`
+	CertPEM       string    `json:"-"`
+	KeyPEM        string    `json:"-"`
+	HTTPRedirect  bool      `json:"http_redirect"`
+	CreatedAt     string    `json:"created_at"`
 }
 
 type AttackLog struct {
@@ -148,6 +151,7 @@ type IPReputation struct {
 	Score         int    `json:"score"`
 	BanCount      int    `json:"ban_count"`
 	BannedUntil   string `json:"banned_until"`
+	BanStarted    string `json:"ban_started,omitempty"`
 	PardonedUntil string `json:"pardoned_until"`
 	Reason        string `json:"reason"`
 	Updated       string `json:"updated"`
@@ -463,6 +467,18 @@ func (s *Store) migrate() error {
 			http_redirect INTEGER DEFAULT 0,
 			created_at TEXT DEFAULT (datetime('now','localtime'))
 		)`,
+		siteCCBanSchema,
+		siteCCBanRevisionSchema,
+		siteCCBanReleaseSchema,
+		`CREATE INDEX IF NOT EXISTS idx_site_cc_ban_release_revision ON site_cc_ban_releases(revision)`,
+		`INSERT OR IGNORE INTO site_cc_ban_revision(slot,revision) VALUES(1,1)`,
+		`CREATE TRIGGER IF NOT EXISTS site_cc_ban_added AFTER INSERT ON site_cc_bans ` + bumpSiteCCBanRevision,
+		`CREATE TRIGGER IF NOT EXISTS site_cc_ban_changed AFTER UPDATE ON site_cc_bans
+			WHEN OLD.request_id IS NOT NEW.request_id OR OLD.expires_at IS NOT NEW.expires_at ` + bumpSiteCCBanRevision,
+		`CREATE TRIGGER IF NOT EXISTS site_cc_ban_removed AFTER DELETE ON site_cc_bans ` + bumpSiteCCBanRevision,
+		`CREATE INDEX IF NOT EXISTS idx_site_cc_bans_expiry ON site_cc_bans(expires_at)`,
+		`CREATE TRIGGER IF NOT EXISTS delete_site_cc_bans AFTER DELETE ON sites
+			BEGIN DELETE FROM site_cc_bans WHERE site_id=OLD.id; END`,
 		`CREATE TABLE IF NOT EXISTS site_api_policies (
 			site_id INTEGER PRIMARY KEY,
 			mode TEXT NOT NULL CHECK(mode IN ('off','observe','block')),
@@ -552,6 +568,7 @@ func (s *Store) migrate() error {
 			score INTEGER DEFAULT 0,
 			ban_count INTEGER DEFAULT 0,
 			banned_until TEXT DEFAULT '',
+			ban_started TEXT NOT NULL DEFAULT '',
 			pardoned_until TEXT DEFAULT '',
 			reason TEXT DEFAULT '',
 			updated TEXT DEFAULT (datetime('now','localtime'))
@@ -594,6 +611,21 @@ func (s *Store) migrate() error {
 	}
 	if _, err := s.DB.Exec(`ALTER TABLE runtime_versions ADD COLUMN program_version TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: program_version") {
 		return err
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE ip_reputation ADD COLUMN ban_started TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: ban_started") {
+		return err
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE sites ADD COLUMN domain_aliases TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: domain_aliases") {
+		return err
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE sites ADD COLUMN preserve_host INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column name: preserve_host") {
+		return fmt.Errorf("migrate site preserve_host: %w", err)
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE sites ADD COLUMN cc_auto_ban TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: cc_auto_ban") {
+		return fmt.Errorf("migrate site cc_auto_ban: %w", err)
+	}
+	if _, err := s.DB.Exec(`DROP TRIGGER IF EXISTS reset_site_cc_bans`); err != nil {
+		return fmt.Errorf("migrate site CC ban trigger: %w", err)
 	}
 	if _, err := s.DB.Exec(`ALTER TABLE sites ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(err.Error(), "duplicate column name: revision") {
 		return fmt.Errorf("migrate site revision: %w", err)
@@ -918,7 +950,7 @@ func (s *Store) setSettings(values map[string]string, entry *AuditLog, auditID i
 func (s *Store) ListSites() ([]Site, error) { return queryListSites(s.DB) }
 
 func queryListSites(db configQueryer) ([]Site, error) {
-	rows, err := db.Query(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites ORDER BY id`)
+	rows, err := db.Query(`SELECT id,name,domain,domain_aliases,upstream,preserve_host,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,cc_auto_ban,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -926,7 +958,7 @@ func queryListSites(db configQueryer) ([]Site, error) {
 	out := []Site{}
 	for rows.Next() {
 		var t Site
-		if err := rows.Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Domain, &t.DomainAliases, &t.Upstream, &t.PreserveHost, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.CCAutoBan, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -945,8 +977,8 @@ func (s *Store) GetSite(id int64) (*Site, error) {
 
 func (e *RuntimeEdit) GetSite(id int64) (*Site, error) {
 	var t Site
-	err := e.db.QueryRow(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites WHERE id=?`, id).
-		Scan(&t.ID, &t.Name, &t.Domain, &t.Upstream, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision)
+	err := e.db.QueryRow(`SELECT id,name,domain,domain_aliases,upstream,preserve_host,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,cc_auto_ban,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,revision FROM sites WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.Domain, &t.DomainAliases, &t.Upstream, &t.PreserveHost, &t.Enabled, &t.WAFMode, &t.AuthUser, &t.AuthPass, &t.CCRate, &t.CCBurst, &t.CCAutoBan, &t.Captcha, &t.RespDetect, &t.DynamicMode, &t.BotMode, &t.BotStrict, &t.CertPEM, &t.KeyPEM, &t.HTTPRedirect, &t.CreatedAt, &t.Revision)
 	if err != nil {
 		return nil, err
 	}
@@ -958,9 +990,14 @@ func (s *Store) CreateSite(t *Site) error {
 }
 
 func (e *RuntimeEdit) CreateSite(t *Site) error {
-	r, err := e.db.Exec(`INSERT INTO sites(name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		t.Name, t.Domain, t.Upstream, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst, t.Captcha, t.RespDetect, t.DynamicMode, t.BotMode, t.BotStrict, t.CertPEM, t.KeyPEM, t.HTTPRedirect)
+	aliases, err := NormalizeDomainAliases(t.Domain, t.DomainAliases)
+	if err != nil {
+		return err
+	}
+	t.DomainAliases = aliases
+	r, err := e.db.Exec(`INSERT INTO sites(name,domain,domain_aliases,upstream,preserve_host,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,cc_auto_ban,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.Name, t.Domain, t.DomainAliases, t.Upstream, t.PreserveHost, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst, t.CCAutoBan, t.Captcha, t.RespDetect, t.DynamicMode, t.BotMode, t.BotStrict, t.CertPEM, t.KeyPEM, t.HTTPRedirect)
 	if err != nil {
 		return err
 	}
@@ -991,17 +1028,21 @@ func (s *Store) UpdateSiteIfRevision(t *Site, replaceTLS, keepUpstream bool, pre
 }
 
 func (e *RuntimeEdit) UpdateSiteIfRevision(t *Site, replaceTLS, keepUpstream bool, previous *Site, expected int64) (tlsConfigured bool, err error) {
+	t.DomainAliases, err = NormalizeDomainAliases(t.Domain, t.DomainAliases)
+	if err != nil {
+		return false, err
+	}
 	var domain, cert, key string
 	if previous != nil {
 		domain, cert, key = previous.Domain, previous.CertPEM, previous.KeyPEM
 	}
-	err = e.db.QueryRow(`UPDATE sites SET name=?,domain=?,upstream=CASE WHEN ? THEN upstream ELSE ? END,enabled=?,waf_mode=?,auth_user=?,
-		auth_pass=COALESCE(NULLIF(?, ''), auth_pass),cc_rate=?,cc_burst=?,captcha=?,resp_detect=?,
+	err = e.db.QueryRow(`UPDATE sites SET name=?,domain=?,domain_aliases=?,upstream=CASE WHEN ? THEN upstream ELSE ? END,preserve_host=?,enabled=?,waf_mode=?,auth_user=?,
+		auth_pass=COALESCE(NULLIF(?, ''), auth_pass),cc_rate=?,cc_burst=?,cc_auto_ban=?,captcha=?,resp_detect=?,
 		dynamic_mode=?,bot_mode=?,bot_strict=?,cert_pem=CASE WHEN ? THEN ? ELSE cert_pem END,
 		key_pem=CASE WHEN ? THEN ? ELSE key_pem END,http_redirect=?,revision=revision+1 WHERE id=? AND (?=0 OR revision=?)
 		AND (? OR (domain=? AND cert_pem=? AND key_pem=?))
 		RETURNING cert_pem <> '' AND key_pem <> '', upstream, revision`,
-		t.Name, t.Domain, keepUpstream, t.Upstream, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst,
+		t.Name, t.Domain, t.DomainAliases, keepUpstream, t.Upstream, t.PreserveHost, t.Enabled, t.WAFMode, t.AuthUser, t.AuthPass, t.CCRate, t.CCBurst, t.CCAutoBan,
 		t.Captcha, t.RespDetect, t.DynamicMode, t.BotMode, t.BotStrict, replaceTLS, t.CertPEM, replaceTLS,
 		t.KeyPEM, t.HTTPRedirect, t.ID, expected, expected, previous == nil, domain, cert, key).Scan(&tlsConfigured, &t.Upstream, &t.Revision)
 	return tlsConfigured, err
@@ -1080,11 +1121,11 @@ func isFullHost(s string) bool {
 }
 
 func (s *Store) QueryLogs(ip, domain, action string, limit, offset int) ([]AttackLog, int, error) {
-	return s.queryLogs(ip, domain, action, limit, offset, false)
+	return s.QueryLogsInRange(ip, domain, action, "", "", limit, offset, false)
 }
 
 func (s *Store) QueryAttackLogs(ip, domain, action string, limit, offset int) ([]AttackLog, int, error) {
-	return s.queryLogs(ip, domain, action, limit, offset, true)
+	return s.QueryLogsInRange(ip, domain, action, "", "", limit, offset, true)
 }
 
 func (s *Store) RecentAttackLogs(limit int) ([]AttackLog, error) {
@@ -1104,13 +1145,13 @@ func (s *Store) RecentAttackLogs(limit int) ([]AttackLog, error) {
 	return list, err
 }
 
-func (s *Store) queryLogs(ip, domain, action string, limit, offset int, attackOnly bool) ([]AttackLog, int, error) {
-	where, args := logWhere(ip, domain, action)
+func (s *Store) QueryLogsInRange(ip, domain, action, from, to string, limit, offset int, attackOnly bool) ([]AttackLog, int, error) {
+	where, args := logWhereInRange(ip, domain, action, from, to)
 	if attackOnly {
 		where += " AND status<>200"
 	}
 	if s.files != nil {
-		return s.mixedAttackPage(where, args, ip, domain, action, attackOnly, limit, offset)
+		return s.mixedAttackPage(where, args, ip, domain, action, from, to, attackOnly, limit, offset)
 	}
 	var total int
 	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs`+where, args...).Scan(&total); err != nil {
@@ -1182,14 +1223,31 @@ func (s *Store) EachLogContext(ctx context.Context, ip, domain, action string, f
 
 // EachLogWithProgress reports scanned entries even when the file filter excludes them.
 func (s *Store) EachLogWithProgress(ctx context.Context, ip, domain, action string, progress func(), fn func(*AttackLog) error) error {
+	return s.EachLogInRange(ctx, ip, domain, action, "", "", progress, fn)
+}
+
+func logWhereInRange(ip, domain, action, from, to string) (string, []any) {
 	where, args := logWhere(ip, domain, action)
+	if from != "" {
+		where += " AND ts>=?"
+		args = append(args, from)
+	}
+	if to != "" {
+		where += " AND ts<=?"
+		args = append(args, to)
+	}
+	return where, args
+}
+
+func (s *Store) EachLogInRange(ctx context.Context, ip, domain, action, from, to string, progress func(), fn func(*AttackLog) error) error {
+	where, args := logWhereInRange(ip, domain, action, from, to)
 	if s.files != nil {
 		match := matchFileAttacks(ip, domain, action)
-		return s.walkMixedAttacks(ctx, where, args, "", true, func(entry *AttackLog) bool {
+		return s.walkMixedAttacks(ctx, where, args, from, true, func(entry *AttackLog) bool {
 			if progress != nil {
 				progress()
 			}
-			return match(entry)
+			return (from == "" || entry.Ts >= from) && (to == "" || entry.Ts <= to) && match(entry)
 		}, fn)
 	}
 	rows, err := s.DB.QueryContext(ctx, `SELECT id,ts,site_id,domain,client_ip,country,method,url,action,rule_id,msg,severity,status,req_id,query_redacted
@@ -1276,7 +1334,7 @@ func (s *Store) DeleteIP(id int64) error {
 	return err
 }
 
-// ScoreIPs 聚合滑动窗口内的攻击评分：仅统计已处置的真实攻击检测（waf/resp/cc/semantic），
+// ScoreIPs 聚合滑动窗口内的攻击评分：仅统计已处置的真实攻击检测（waf/resp/semantic），
 // 排除观察记录及 blacklist/geo/reputation 等处置动作，避免封禁后自我累积导致永不解封。
 // 权重 CRITICAL=3 / WARNING=2 / 其它=1。
 func (s *Store) ScoreIPs(windowStart string, threshold int) ([]IPScore, error) {
@@ -1288,7 +1346,7 @@ func (s *Store) ScoreIPs(windowStart string, threshold int) ([]IPScore, error) {
 		SUM(CASE severity WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 ELSE 1 END) score,
 		COUNT(*) cnt, MAX(ts) last_ts
 		FROM attack_logs
-		WHERE ts >= ? AND client_ip != '' AND status<>200 AND action IN ('waf','resp','cc','semantic')
+		WHERE ts >= ? AND client_ip != '' AND status<>200 AND action IN ('waf','resp','semantic')
 		GROUP BY client_ip HAVING score >= ?`, windowStart, legacyThreshold)
 	if err != nil {
 		return nil, err
@@ -1326,9 +1384,9 @@ func (s *Store) ScoreIPs(windowStart string, threshold int) ([]IPScore, error) {
 
 func (s *Store) GetReputation(ip string) *IPReputation {
 	var r IPReputation
-	err := s.DB.QueryRow(`SELECT ip,score,ban_count,banned_until,pardoned_until,reason,updated
+	err := s.DB.QueryRow(`SELECT ip,score,ban_count,banned_until,pardoned_until,reason,updated,ban_started
 		FROM ip_reputation WHERE ip=?`, ip).
-		Scan(&r.IP, &r.Score, &r.BanCount, &r.BannedUntil, &r.PardonedUntil, &r.Reason, &r.Updated)
+		Scan(&r.IP, &r.Score, &r.BanCount, &r.BannedUntil, &r.PardonedUntil, &r.Reason, &r.Updated, &r.BanStarted)
 	if err != nil {
 		return nil
 	}
@@ -1336,16 +1394,18 @@ func (s *Store) GetReputation(ip string) *IPReputation {
 }
 
 func (s *Store) UpsertReputation(ip string, score, banCount int, bannedUntil, reason string) error {
-	_, err := s.DB.Exec(`INSERT INTO ip_reputation(ip,score,ban_count,banned_until,reason,updated)
-		VALUES(?,?,?,?,?,datetime('now','localtime'))
+	_, err := s.DB.Exec(`INSERT INTO ip_reputation(ip,score,ban_count,banned_until,reason,updated,ban_started)
+		VALUES(?,?,?,?,?,datetime('now','localtime'),CASE WHEN ?<>'' THEN datetime('now','localtime') ELSE '' END)
 		ON CONFLICT(ip) DO UPDATE SET score=excluded.score, ban_count=excluded.ban_count,
-		banned_until=excluded.banned_until, reason=excluded.reason, updated=excluded.updated`,
-		ip, score, banCount, bannedUntil, reason)
+		banned_until=excluded.banned_until, reason=excluded.reason, updated=excluded.updated,
+		ban_started=CASE WHEN excluded.banned_until<>ip_reputation.banned_until
+			THEN excluded.ban_started ELSE ip_reputation.ban_started END`,
+		ip, score, banCount, bannedUntil, reason, bannedUntil)
 	return err
 }
 
 func (s *Store) ListReputation(limit int) ([]IPReputation, error) {
-	rows, err := s.DB.Query(`SELECT ip,score,ban_count,banned_until,pardoned_until,reason,updated
+	rows, err := s.DB.Query(`SELECT ip,score,ban_count,banned_until,pardoned_until,reason,updated,ban_started
 		FROM ip_reputation ORDER BY banned_until DESC, score DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -1354,7 +1414,7 @@ func (s *Store) ListReputation(limit int) ([]IPReputation, error) {
 	out := []IPReputation{}
 	for rows.Next() {
 		var r IPReputation
-		if err := rows.Scan(&r.IP, &r.Score, &r.BanCount, &r.BannedUntil, &r.PardonedUntil, &r.Reason, &r.Updated); err != nil {
+		if err := rows.Scan(&r.IP, &r.Score, &r.BanCount, &r.BannedUntil, &r.PardonedUntil, &r.Reason, &r.Updated, &r.BanStarted); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1397,7 +1457,7 @@ func (s *Store) PruneReputation(before string) {
 
 func (s *Store) IPAttackCount(ip string) int {
 	var n int
-	s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs WHERE client_ip=? AND status<>200 AND action IN ('waf','resp','cc','semantic')`, ip).Scan(&n)
+	s.DB.QueryRow(`SELECT COUNT(*) FROM attack_logs WHERE client_ip=? AND status<>200 AND action IN ('waf','resp','semantic')`, ip).Scan(&n)
 	if s.files != nil {
 		err := s.files.eachSummary("", func(_ logSegment, summary *attackSummary) error {
 			n += summary.scores[ip].Count

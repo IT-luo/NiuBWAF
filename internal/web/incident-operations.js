@@ -98,7 +98,7 @@ function wireIncidentSimulation(section, sample) {
         query_redacted:sample.query_redacted && uri.value.trim() === sample.uri,
       }}});
       if (!section.isConnected || version !== changed) return;
-      result.textContent = {match:'条件命中', no_match:'条件未命中', unknown:'缺少请求头或查询参数，无法确认'}[run.result] || '无法评估';
+      result.textContent = {match:'条件命中', no_match:'条件未命中', unknown:'历史记录缺少规则所需字段，无法确认'}[run.result] || '无法评估';
       result.dataset.tone = run.result === 'match' ? 'good' : '';
     } catch (error) {
       if (section.isConnected && version === changed) result.textContent = error.message;
@@ -119,8 +119,90 @@ function resetIncidentGroups() {
 
 function incidentLogTools(event, ref) {
   const canDraft = canOpen('rules') && incidentRuleDraft(event);
+  const canUnban = event.action === 'cc_ban' && event.status === 429 && event.req_id && currentAccount.role !== 'viewer';
   return `${event.req_id ? `<button class="btn ghost sm" onclick="openRequestDiagnostic(${ref}.req_id)">诊断</button>` : ''}
-    ${canDraft ? `<button class="btn ghost ops-action sm" onclick="openIncidentDraft(${ref},this)">创建规则</button>` : ''}`;
+    ${canDraft ? `<button class="btn ghost ops-action sm" onclick="openIncidentDraft(${ref},this)">创建规则</button>` : ''}
+    ${canUnban ? `<button class="btn ghost sm" onclick="unbanSiteCC(${ref},this)">立即解封</button>` : ''}`;
+}
+
+async function unbanSiteCC(event, button) {
+  if (!confirm(`解除 ${event.client_ip} 在 ${event.domain} 的 CC 临时封禁？`)) return false;
+  button.disabled = true;
+  try {
+    await api('/api/logs/cc-ban', {
+      method: 'DELETE',
+      body: {site_id: event.site_id, ip: event.client_ip, req_id: event.req_id},
+    });
+    button.textContent = '已解封';
+    toast('已解除本站 CC 临时封禁');
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    button.disabled = false;
+    return false;
+  }
+}
+
+async function openActiveCCBans() {
+  const modal = $('#modal-root');
+  const canRelease = currentAccount.role !== 'viewer';
+  modal.innerHTML = `<div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="cc-bans-title">
+      <h3 id="cc-bans-title">生效中的 CC 封禁</h3>
+      <form class="toolbar"><input name="ip" aria-label="客户端 IP" placeholder="按客户端 IP 查询" maxlength="64">
+        <button class="btn" type="submit">查询</button></form>
+      <div class="table-panel"><table>
+        <thead><tr><th>站点</th><th>客户端 IP</th><th>到期时间</th>${canRelease ? '<th>操作</th>' : ''}</tr></thead>
+        <tbody></tbody></table></div>
+      <p class="hint" role="status"></p>
+      <div class="pager"></div>
+      <div class="modal-actions"><button class="btn ghost" onclick="closeModal()">关闭</button></div>
+    </section></div>`;
+  const panel = modal.querySelector('section');
+  const form = panel.querySelector('form');
+  const body = panel.querySelector('tbody');
+  const status = panel.querySelector('[role="status"]');
+  const pager = panel.querySelector('.pager');
+  let searchIP = '';
+  let request = 0;
+  async function load(page) {
+    const version = ++request;
+    body.innerHTML = '';
+    pager.innerHTML = '';
+    status.textContent = '正在读取…';
+    const query = new URLSearchParams({page, ip:searchIP});
+    try {
+      const {list, has_next} = await api('/api/logs/cc-ban?' + query);
+      if (!panel.isConnected || version !== request) return;
+      if (!list.length && page > 1) return load(1);
+      status.textContent = list.length ? '' : '暂无符合条件的生效封禁。';
+      body.innerHTML = list.map((ban, index) => `<tr>
+        <td>${esc(ban.domain)}</td><td class="mono">${esc(ban.client_ip)}</td>
+        <td>${esc(inspectionTime(ban.expires_at))}</td>
+        ${canRelease ? `<td><button class="btn ghost sm" data-cc-release="${index}">立即解封</button></td>` : ''}</tr>`).join('');
+      for (const button of body.querySelectorAll('[data-cc-release]')) {
+        button.onclick = async () => {
+          const released = await unbanSiteCC(list[Number(button.dataset.ccRelease)], button);
+          if (released && panel.isConnected && version === request) await load(page);
+        };
+      }
+      if (page > 1 || has_next) {
+        pager.innerHTML = `<button class="btn ghost sm" ${page === 1 ? 'disabled' : ''}>上一页</button>
+          <span>第 ${page} 页</span><button class="btn ghost sm" ${has_next ? '' : 'disabled'}>下一页</button>`;
+        const [previous, next] = pager.querySelectorAll('button');
+        previous.onclick = () => load(page - 1);
+        next.onclick = () => load(page + 1);
+      }
+    } catch (error) {
+      if (panel.isConnected && version === request) status.textContent = error.message;
+    }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    searchIP = form.elements.ip.value.trim();
+    load(1);
+  };
+  await load(1);
 }
 
 function incidentGroupTable(result) {
@@ -140,7 +222,7 @@ function incidentGroupTable(result) {
     return `<tr class="ops-incident-row">
       <td colspan="3"><div class="ops-event-time"><time class="mono">${esc(row.ts)}</time><span>${esc(row.domain)}</span></div></td>
       <td colspan="4"><button class="ops-link mono" onclick="openIPPolicyLookup(incidentGroupRows[${index}].latest.client_ip,incidentGroupRows[${index}].latest.site_id)">${esc(row.client_ip)}</button>${row.external_intel ? ` <span class="tag orange" title="按当前名单匹配">${esc(row.external_intel.source)}</span>` : ''}</td>
-      <td>${actionTag(row.action)}</td><td>${attackDescriptionCell(row)}</td>
+      <td>${actionTag(row.action, row.rule_id)}</td><td>${attackDescriptionCell(row)}</td>
       <td><span class="ops-count mono" aria-label="${esc(group.count)} 次">×${esc(group.count)}</span></td>
       <td><button class="btn ghost sm" aria-expanded="false" aria-controls="incident-detail-${index}" onclick="toggleIncidentDetail(${index},this)">查看明细</button></td></tr>
       <tr class="ops-incident-detail" id="incident-detail-${index}" hidden><td colspan="11"><section class="ops-detail-content"></section></td></tr>`;

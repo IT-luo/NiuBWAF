@@ -20,7 +20,7 @@ func TestAdminUploadPolicyLifecycle(t *testing.T) {
 	if permitConsoleRequest(roleOperator, http.MethodPut, path) || permitConsoleRequest(roleViewer, http.MethodGet, path) {
 		t.Fatal("upload policies must be restricted to administrators")
 	}
-	policy := store.UploadPolicy{Method: http.MethodPost, Path: "/api/upload", MaxBodyMiB: 64, MaxConcurrent: 2}
+	policy := store.UploadPolicy{Method: http.MethodPost, Path: "/api/upload", MaxBodyMiB: 512, MaxConcurrent: 2}
 	set := func(policies []store.UploadPolicy, want int) {
 		t.Helper()
 		rec := request(http.MethodPut, path, map[string]any{"policies": policies})
@@ -35,7 +35,7 @@ func TestAdminUploadPolicyLifecycle(t *testing.T) {
 	bad.Path = "/api/*"
 	set([]store.UploadPolicy{bad}, http.StatusBadRequest)
 	bad = policy
-	bad.MaxBodyMiB = 65
+	bad.MaxBodyMiB = 513
 	set([]store.UploadPolicy{bad}, http.StatusBadRequest)
 	rec := request(http.MethodGet, path, nil)
 	var response struct{ Policies []store.UploadPolicy }

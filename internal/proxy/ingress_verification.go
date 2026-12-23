@@ -58,6 +58,7 @@ type IngressProbeResult struct {
 	Scheme       string    `json:"scheme"`
 	Port         int       `json:"port"`
 	Reason       string    `json:"reason"`
+	Error        string    `json:"error,omitempty"`
 }
 
 type StartedIngressVerification struct {
@@ -81,6 +82,8 @@ type ingressSession struct {
 	port       int
 	passToken  [sha256.Size]byte
 	blockToken [sha256.Size]byte
+	passDone   chan struct{}
+	blockDone  chan struct{}
 }
 
 type ingressProbe struct {
@@ -126,7 +129,11 @@ func ingressEntryURL(domain string, options *IngressVerificationOptions) (string
 
 func (p *Proxy) ingressSite(siteID int64, domain string) *cachedSite {
 	p.mu.RLock()
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
 	site := p.sites[domain]
+	if site == nil {
+		site = p.siteAliases[domain]
+	}
 	p.mu.RUnlock()
 	if site == nil || site.ID != siteID {
 		return nil
@@ -156,6 +163,10 @@ func (p *Proxy) StartIngressVerification(siteID int64, domain string, options In
 	session := &ingressSession{
 		status: status, domain: domain, upstream: site.Upstream, path: options.Path, scheme: options.Scheme, port: port,
 		passToken: sha256.Sum256([]byte(passToken)), blockToken: sha256.Sum256([]byte(blockToken)),
+	}
+	if options.Source == "local" {
+		session.passDone = make(chan struct{})
+		session.blockDone = make(chan struct{})
 	}
 	p.ingress.mu.Lock()
 	defer p.ingress.mu.Unlock()
@@ -286,8 +297,14 @@ func (probe *ingressProbe) finish(status int) {
 	current := &probe.session.status
 	if probe.block {
 		current.Block = &probe.result
+		if probe.session.blockDone != nil {
+			close(probe.session.blockDone)
+		}
 	} else {
 		current.Pass = &probe.result
+		if probe.session.passDone != nil {
+			close(probe.session.passDone)
+		}
 	}
 	current.Verified = current.Pass != nil && current.Pass.Matched && current.Block != nil && current.Block.Matched
 }

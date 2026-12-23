@@ -2,22 +2,22 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"niubwaf/internal/background"
-
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
+	"os"
 	"runtime"
 
 	"sort"
@@ -29,12 +29,14 @@ import (
 	"time"
 
 	"niubwaf/internal/apispec"
+	"niubwaf/internal/background"
 	"niubwaf/internal/engine"
 	"niubwaf/internal/metrics"
 	"niubwaf/internal/store"
 )
 
 type cachedSite struct {
+	ccBan         *ccBanPolicy
 	runtimeEngine *engine.Engine
 	trusted       []*net.IPNet
 	settings      map[string]string
@@ -131,6 +133,7 @@ type Proxy struct {
 	ingress           ingressVerifier
 	// HTTPSAddr 提供 HTTP→HTTPS 跳转使用的对外端口。
 	HTTPSAddr string
+	HTTPAddr  string
 
 	activeConfig *store.RuntimeConfig
 	activeEngine *engine.Engine
@@ -138,6 +141,7 @@ type Proxy struct {
 	reloadMu     sync.Mutex
 	mu           sync.RWMutex
 	sites        map[string]*cachedSite
+	siteAliases  map[string]*cachedSite
 	blackNet     []*net.IPNet
 	whiteNet     []*net.IPNet
 	trustedNet   []*net.IPNet // 可信代理网段：仅这些对端追加的 XFF 才被采信
@@ -216,9 +220,13 @@ func NewPausedWithTasks(st *store.Store, eng *engine.Engine, geo *GeoIP, idc *ID
 		})
 	}
 	start("proxy.reload", 30*time.Second, p.ApplyConfig)
+	start("proxy.cc-bans", ccBanSyncInterval, p.refreshSiteCCBans)
 	start("proxy.qps", time.Second, func() error { p.broadcastQPS(); return nil })
 	start("proxy.analytics", time.Minute, p.Ana.Persist)
-	start("proxy.limiter", 5*time.Minute, func() error { p.Limiter.gc(); return nil })
+	start("proxy.limiter", 5*time.Minute, func() error {
+		p.Limiter.gc()
+		return p.Store.PruneSiteCCBans(time.Now())
+	})
 	start("proxy.health", 5*time.Second, func() error { p.refreshHealth(ctx); return nil })
 	return p
 }
@@ -406,11 +414,12 @@ dispatch:
 	return ups
 }
 
-func probeUpstream(ctx context.Context, client *http.Client, target string) error {
+func probeUpstream(ctx context.Context, client *http.Client, target, host string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return err
 	}
+	req.Host = host
 	req.Header.Set("User-Agent", healthCheckUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -470,7 +479,7 @@ func (p *Proxy) TLSConfig() *tls.Config {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := strings.ToLower(hello.ServerName)
+			name := strings.TrimSuffix(strings.ToLower(hello.ServerName), ".")
 			p.mu.RLock()
 			cert := p.certs[name]
 			managed := p.managedCerts[name]
@@ -545,12 +554,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CONNECT is not supported", http.StatusMethodNotAllowed)
 		return
 	}
-	host := strings.ToLower(stripPort(r.Host))
+	host := strings.TrimSuffix(strings.ToLower(stripPort(r.Host)), ".")
 
 	p.mu.RLock()
 	trusted := p.trustedNet
 	ip := engine.ClientIP(r, trusted)
 	site := p.sites[host]
+	if site == nil {
+		site = p.siteAliases[host]
+	}
 	black := p.matchIP(ip, p.blackNet, p.blackIP)
 	white := p.matchIP(ip, p.whiteNet, p.whiteIP)
 	repBanned := p.dynBlack[ip] > time.Now().Unix()
@@ -638,6 +650,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metricBlocked = true
 		sw.diagnostic.setWAFDecision("blocked", DiagnosticRuleReason(action, status), action, ruleID)
 		sw.diagnostic.SetAttackDescription(action, ruleID, reason)
+		if status == http.StatusRequestEntityTooLarge && ruleID == 0 {
+			sw.diagnostic.Reason = reason
+		}
 		p.logAttack(site, ip, r, action, reason, ruleID, status, reqID)
 		if action == "waf" || action == "semantic" {
 			reason = AttackDescription(action, ruleID, reason)
@@ -670,6 +685,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ccKey := ccBanKey{policy: site.ccBan}
+	ccBanned := func(until time.Time) {
+		metricBlocked = true
+		sw.diagnostic.setWAFDecision("blocked", DiagnosticRuleReason("cc_ban", http.StatusTooManyRequests), "cc_ban", 0)
+		p.Store.AddTraffic(site.ID, true, 0)
+		metrics.Default.IncRateLimited("site")
+		writeCCBanResponse(w, until)
+	}
+	if p.Limiter != nil && (site.ccBan != nil || p.Limiter.ccActiveCount.Load() != 0) {
+		ccKey.ip, _ = netip.ParseAddr(ip)
+		if ccKey.ip.IsValid() {
+			if until := p.Limiter.ccBanUntil(site.ID, ccKey.ip, time.Now()); !until.IsZero() {
+				ccBanned(until)
+				return
+			}
+		}
+	}
+
 	geoMode := site.settings["geoip_mode"]
 	geoCountries := site.settings["geoip_countries"]
 	if !p.Geo.Check(ip, geoMode, geoCountries) {
@@ -682,6 +715,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		in := &engine.RuleInput{
 			ClientIP: ip, Method: r.Method, Path: r.URL.Path, EscapedPath: escapedPath, URL: r.URL.RequestURI(),
 			Header: r.Header, Query: r.URL.Query(), Country: p.Geo.Country(ip),
+			LookupCity: sync.OnceValue(func() string { return p.Geo.cityInfo(ip).City }),
 		}
 		// 全部影子规则独立评估完成后，才进入原有真实规则动作链。
 		evaluateShadowRules(site.shadowRules, in)
@@ -799,6 +833,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			scope, reason, ruleID = "rule", "接口访问频率超出限制："+rateRule.Name, customRuleIDBase+int(rateRule.ID)
 		}
 		if !p.Limiter.Allow(key, rate, burst) {
+			if rateRule == nil && site.ccBan != nil && ccKey.ip.IsValid() {
+				until, triggered := p.Limiter.noteCCRejection(ccKey, reqID, time.Now(), p.activateSiteCCBan)
+				if !until.IsZero() {
+					if triggered {
+						p.logAttack(site, ip, r, "cc_ban", ccBanReason(site.ccBan, until), 0, http.StatusTooManyRequests, reqID)
+					}
+					ccBanned(until)
+					return
+				}
+				if triggered {
+					// The request still takes its regular CC path; this event is a policy observation.
+					p.logAttack(site, ip, r, "cc_ban", ccBanReason(site.ccBan, until), 0, http.StatusOK, "")
+				}
+			}
 			metrics.Default.IncRateLimited(scope)
 			w.Header().Set("Retry-After", "1")
 			if site.Captcha && !p.Cap.ValidCookie(r, ip, site.ID, captchaRate) {
@@ -826,9 +874,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	limit := defaultLimit
 	route := uploadRoute{method: r.Method, path: escapedPath}
 	uploadPolicy, matchedUpload := site.uploadPolicies[route]
+	var boundary string
 	if matchedUpload {
 		limit = int64(uploadPolicy.MaxBodyMiB) << 20
 		sw.diagnostic.BodyLimitKind = "upload_policy"
+		if limit > bufferedUploadLimit {
+			boundary = uploadBoundary(r.Header.Get("Content-Type"))
+			if boundary == "" {
+				limit = bufferedUploadLimit
+				sw.diagnostic.BodyLimitKind = "non_multipart"
+			}
+		}
 	} else {
 		sw.diagnostic.BodyLimitKind = "inspection"
 	}
@@ -837,11 +893,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sw.diagnostic.BodyBytes = r.ContentLength
 		sw.diagnostic.BodyBytesKind = "declared"
 	}
+	rejectSize := func(maxBytes int64) {
+		reason := uploadLimitMessage(maxBytes)
+		if sw.diagnostic.BodyLimitKind == "non_multipart" {
+			reason += "，更大文件请使用 multipart/form-data"
+		}
+		block(http.StatusRequestEntityTooLarge, "waf", reason, 0)
+	}
 	if r.ContentLength > limit {
-		block(http.StatusRequestEntityTooLarge, "waf", "请求体超过完整检测上限", 0)
+		rejectSize(limit)
 		return
 	}
 	var body []byte
+	var upload *io.SectionReader
 	var inspected *inspectedBody
 	if r.Body != nil && r.Body != http.NoBody {
 		largeUpload := matchedUpload && (r.ContentLength < 0 || r.ContentLength > defaultLimit)
@@ -862,7 +926,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.Store.AddTraffic(site.ID, false, 0)
 				return
 			}
-			defer p.uploadBudget.release(key, reserve)
+			inspected = &inspectedBody{release: func() { p.uploadBudget.release(key, reserve) }}
 			// 已知长度时按实际长度限制读取，分块上传按策略上限预留。
 			limit = reserve
 		} else {
@@ -882,11 +946,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			inspected = &inspectedBody{release: func() { p.inspectionBytes.Add(-reserve) }}
-			defer inspected.finish()
 		}
+		defer inspected.finish()
 		boundedBody := http.MaxBytesReader(sw.ResponseWriter, r.Body, limit)
 		var err error
-		body, err = readRequestBody(boundedBody, r.ContentLength, largeUpload)
+		if largeUpload {
+			controller := http.NewResponseController(w)
+			if controller.SetReadDeadline(time.Now().Add(uploadReadTimeout)) == nil {
+				defer controller.SetReadDeadline(time.Time{})
+			}
+		}
+		if largeUpload && limit > bufferedUploadLimit {
+			err = inspected.spool(boundedBody, r.ContentLength)
+			if err == nil {
+				body = inspected.data
+				upload = io.NewSectionReader(inspected.file, 0, inspected.size)
+				if inspected.size > bufferedUploadLimit {
+					err = checkUploadParts(io.NewSectionReader(inspected.file, 0, inspected.size), boundary)
+				}
+			}
+		} else {
+			body, err = readRequestBody(boundedBody, r.ContentLength, largeUpload)
+			inspected.data, inspected.size = body, int64(len(body))
+			if err == nil && r.ContentLength > 0 && inspected.size != r.ContentLength {
+				err = io.ErrUnexpectedEOF
+			}
+		}
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -896,36 +981,43 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				sw.diagnostic.BodyLimitBytes = tooLarge.Limit
 				sw.diagnostic.BodyBytes = tooLarge.Limit + 1
 				sw.diagnostic.BodyBytesKind = "at_least"
-				block(http.StatusRequestEntityTooLarge, "waf", "请求体超过完整检测上限", 0)
+				rejectSize(tooLarge.Limit)
+			} else if errors.Is(err, multipart.ErrMessageTooLarge) {
+				sw.diagnostic.BodyBytes, sw.diagnostic.BodyBytesKind = inspected.size, "read"
+				sw.diagnostic.BodyLimitKind = "multipart_fields"
+				block(http.StatusRequestEntityTooLarge, "waf", "大文件表单最多 1000 个分段，普通字段与分段头部各合计最多 1 MiB", 0)
+			} else if uploadStorageError(err) {
+				metrics.Default.IncOverloadRejected("upload_capacity")
+				sw.diagnostic.setWAFDecision("rejected", "上传临时存储不可用", "upload_capacity", 0)
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "上传临时存储不可用，请稍后重试", http.StatusServiceUnavailable)
+				p.Store.AddTraffic(site.ID, false, 0)
+			} else if largeUpload && errors.Is(err, os.ErrDeadlineExceeded) {
+				block(http.StatusRequestTimeout, "waf", "上传请求体读取超时", 0)
 			} else {
 				block(http.StatusBadRequest, "waf", "请求体读取失败", 0)
 			}
 			return
 		}
-		sw.diagnostic.BodyBytes = int64(len(body))
+		sw.diagnostic.BodyBytes = inspected.size
 		sw.diagnostic.BodyBytesKind = "read"
 		r.Body.Close()
-		switch {
-		case len(body) == 0:
+		if inspected.size == 0 {
 			r.Body, r.GetBody = http.NoBody, nil
 			inspected.finish()
-		case inspected != nil:
-			inspected.data = body
+		} else {
 			r.Body, _ = inspected.open()
 			defer r.Body.Close()
 			r.GetBody = inspected.open
-		default:
-			r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-			r.Body, _ = r.GetBody()
 		}
-		r.ContentLength = int64(len(body))
+		r.ContentLength = inspected.size
 		r.TransferEncoding = nil
 		r.Trailer = nil
 		r.Header.Del("Transfer-Encoding")
 		r.Header.Del("Trailer")
 		// 请求体已接收；回源时避免上游再发一次 100 Continue。
 		r.Header.Del("Expect")
-		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+		r.Header.Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
 	}
 
 	// Go 将 Host 提升至 r.Host，需补回供 CRS 协议检查（920280 等）使用
@@ -934,7 +1026,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestInfo := &engine.RequestInfo{
 		ClientIP: ip, ServerIP: "127.0.0.1",
 		Method: r.Method, URL: r.URL.RequestURI(), Proto: r.Proto,
-		Headers: hdr, Body: body,
+		Headers: hdr, Body: body, Upload: upload,
 	}
 	detect := func(info *engine.RequestInfo) engine.Result {
 		if matchedUpload {
@@ -990,7 +1082,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 动态防护要求写操作携带由植入 JS 签发的动态令牌。
 	nextDynToken := ""
 	if site.DynamicMode != "" && site.DynamicMode != "off" && isStateChanging(r.Method) {
-		if !p.consumeDynToken(r, body, ip, site.ID) {
+		if !p.consumeRequestToken(r, body, upload, ip, site.ID) {
 			if site.DynamicMode == "block" {
 				block(http.StatusForbidden, "dynamic", "动态防护：缺少有效动态令牌，疑似自动化或重放请求", dynRuleID)
 				return
@@ -1001,7 +1093,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	requestInfo.Body = nil
+	requestInfo.Body, requestInfo.Upload = nil, nil
 	p.forwardWithDynToken(w, r, site, ip, reqID, true, nextDynToken, inspected)
 }
 
@@ -1265,8 +1357,12 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 		var respBlocked bool
 		var responseBlock engine.Result
 		var upstreamErr error
+		var targetTransport http.RoundTripper = transport
+		if t.static != nil {
+			targetTransport = staticSiteTransport{file: http.NewFileTransportFS(t.static)}
+		}
 		rp := &httputil.ReverseProxy{
-			Transport:  transport,
+			Transport:  targetTransport,
 			BufferPool: &responseBuffers,
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				if inspected != nil && pr.In.ContentLength > 0 {
@@ -1281,6 +1377,9 @@ func (p *Proxy) forwardWithDynToken(w http.ResponseWriter, r *http.Request, site
 					pr.Out.URL.Host = t.u.Host
 				}
 				pr.Out.Host = t.u.Host
+				if site.PreserveHost && t.static == nil {
+					pr.Out.Host = pr.In.Host
+				}
 				if needDyn && site.DynamicMode == "block" {
 					pr.Out.Header.Set("Accept-Encoding", "identity")
 				}
@@ -1618,6 +1717,9 @@ func (c *countWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (p *Proxy) logAttack(site *cachedSite, ip string, r *http.Request, action, msg string, ruleID, status int, reqID string) {
+	if probe, _ := r.Context().Value(ingressProbeKey{}).(*ingressProbe); probe != nil && probe.session.status.Source == "local" {
+		return
+	}
 	observation := status == http.StatusOK
 	if !observation {
 		metrics.Default.IncAttack(action)
@@ -1652,7 +1754,7 @@ func severityOf(action string) string {
 	switch action {
 	case "waf", "resp":
 		return "CRITICAL"
-	case "cc", "auto_shield", "semantic", "reputation", "custom", "dynamic", "bot":
+	case "cc", "cc_ban", "auto_shield", "semantic", "reputation", "custom", "dynamic", "bot":
 		return "WARNING"
 	default:
 		return "NOTICE"

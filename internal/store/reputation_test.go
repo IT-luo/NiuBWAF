@@ -32,9 +32,10 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		insertLog(s, "10.0.0.1", "waf", "CRITICAL", now)
 	}
-	// B: 5 WARNING cc(=10) + 5 NOTICE blacklist(排除) → 10
+	// B: site CC rejections and ban actions never affect global reputation.
 	for i := 0; i < 5; i++ {
 		insertLog(s, "10.0.0.2", "cc", "WARNING", now)
+		insertLog(s, "10.0.0.2", "cc_ban", "WARNING", now)
 		insertLog(s, "10.0.0.2", "blacklist", "NOTICE", now)
 	}
 	// C: 处置动作 reputation 不计分
@@ -61,8 +62,8 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 	if a := got["10.0.0.1"]; a.Score != 30 || a.Count != 10 {
 		t.Errorf("A 期望 score=30 count=10, got %+v", a)
 	}
-	if b := got["10.0.0.2"]; b.Score != 10 || b.Count != 5 {
-		t.Errorf("B 期望 score=10 count=5（blacklist 排除）, got %+v", b)
+	if b, ok := got["10.0.0.2"]; ok {
+		t.Errorf("CC and blacklist events contributed to global reputation: %+v", b)
 	}
 	if _, ok := got["10.0.0.3"]; ok {
 		t.Error("C reputation 处置动作不应计分")

@@ -132,7 +132,7 @@ func checkListenPorts(proxyAddr, tlsAddr, adminAddr string) error {
 	return errors.Join(failures...)
 }
 
-func runHTTPServices(ctx context.Context, services []httpService, upgrade serviceUpgrade, onActive, onRetire func()) error {
+func runHTTPServices(ctx context.Context, services []httpService, upgrade serviceUpgrade, onActive func([]boundService), onRetire func()) error {
 	var bound []boundService
 	closeListeners := func() {
 		for _, service := range bound {
@@ -194,7 +194,7 @@ func runHTTPServices(ctx context.Context, services []httpService, upgrade servic
 	if upgrade != nil {
 		retire = upgrade.Retire()
 	}
-	remaining, retired, runErr := waitForServiceChange(ctx, upgrade, ready, retire, results, len(bound), onActive)
+	remaining, retired, runErr := waitForServiceChange(ctx, upgrade, ready, retire, results, len(bound), func() { onActive(bound) })
 	if retired {
 		// Preserve accepted business connections. Management listeners stop
 		// serving old requests and streams so clients reconnect to the new worker.

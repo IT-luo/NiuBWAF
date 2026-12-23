@@ -40,3 +40,67 @@ test('group details show the logged rejection reason on each event row', async (
   assert.match(content.innerHTML, /<li>[^]*?请求体解析失败[^]*?<\/li>/);
   assert.match(content.innerHTML, /<li>[^]*?请求体无法送检[^]*?<\/li>/);
 });
+
+test('site CC bans can be released from the matching log by an operator', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    canOpen: () => false,
+    currentAccount: {role:'operator'},
+    confirm: () => true,
+    toast: () => {},
+    api: async (...args) => { calls.push(args); },
+  });
+  vm.runInContext(source, context);
+  const event = {site_id:7, domain:'app.test', client_ip:'192.0.2.10', req_id:'012345abcdef', action:'cc_ban', status:429};
+  const tools = vm.runInContext('incidentLogTools', context);
+  assert.match(tools(event, 'entry'), /unbanSiteCC\(entry,this\)/);
+  assert.doesNotMatch(tools({...event, status:200}, 'entry'), /unbanSiteCC/);
+  context.currentAccount.role = 'viewer';
+  assert.doesNotMatch(tools(event, 'entry'), /unbanSiteCC/);
+  context.currentAccount.role = 'operator';
+  const button = {};
+  await vm.runInContext('unbanSiteCC', context)(event, button);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['/api/logs/cc-ban', {
+    method:'DELETE', body:{site_id:7, ip:'192.0.2.10', req_id:'012345abcdef'},
+  }]]);
+  assert.equal(button.textContent, '已解封');
+});
+
+test('active CC ban dialog reads durable records and refreshes after release', async () => {
+  const calls = [];
+  let released = false;
+  const ban = {site_id:7, domain:'app.test', client_ip:'192.0.2.10', req_id:'012345abcdef', expires_at:'2026-12-18T20:00:00Z'};
+  const release = {dataset:{ccRelease:'0'}};
+  const form = {elements:{ip:{value:''}}};
+  const body = {querySelectorAll: () => [release]};
+  const status = {};
+  const pager = {};
+  const elements = {form, tbody:body, '[role="status"]':status, '.pager':pager};
+  const panel = {isConnected:true, querySelector: selector => elements[selector]};
+  const modal = {querySelector: () => panel};
+  const context = vm.createContext({
+    $: () => modal,
+    URLSearchParams,
+    currentAccount: {role:'operator'},
+    confirm: () => true,
+    toast: () => {},
+    esc: value => String(value),
+    inspectionTime: value => value,
+    api: async (url, options) => {
+      calls.push({url, options});
+      if (options?.method === 'DELETE') released = true;
+      return {list:released ? [] : [ban], has_next:false};
+    },
+  });
+  vm.runInContext(source, context);
+  await vm.runInContext('openActiveCCBans()', context);
+  assert.match(body.innerHTML, /app\.test.*192\.0\.2\.10/s);
+  assert.match(body.innerHTML, /立即解封/);
+  await release.onclick();
+  assert.equal(calls[0].url, '/api/logs/cc-ban?page=1&ip=');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), {url:'/api/logs/cc-ban', options:{
+    method:'DELETE', body:{site_id:7, ip:'192.0.2.10', req_id:'012345abcdef'},
+  }});
+  assert.equal(calls[2].url, calls[0].url);
+  assert.match(status.textContent, /暂无符合条件/);
+});

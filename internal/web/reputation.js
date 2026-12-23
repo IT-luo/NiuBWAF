@@ -24,7 +24,7 @@ async function reputation() {
       <label class="toolbar-field"><span class="hint">封禁上限（分钟）</span><input id="rep-maxttl" type="number" min="1"></label>
       <button class="btn" onclick="saveRepConfig()">保存</button>
     </div>
-    <p class="hint">评分权重：CRITICAL×3 / WARNING×2 / 其它×1，仅统计真实攻击检测（WAF/响应/CC/语义），不含处置动作。达到阈值自动封禁，重复封禁时长按 2 倍递增直至上限；白名单 IP 永不自动封禁；人工解封后赦免一个窗口期。修改即时生效。</p>
+    <p class="hint">评分权重：CRITICAL×3 / WARNING×2 / 其它×1，仅统计真实攻击检测（WAF/响应/语义），不含处置动作。达到阈值自动封禁，重复封禁时长按 2 倍递增直至上限；白名单 IP 永不自动封禁；人工解封后赦免一个窗口期。修改即时生效。</p>
   </div>
   <details class="panel"><summary>IP 情报源 <span id="intel-threat" class="hint"></span></summary>
     <div class="toolbar">
@@ -118,6 +118,18 @@ async function intelRefresh() {
     setTimeout(loadIntel, 4000);
   } catch (e) { toast(e.message, true); }
 }
+function reputationLogsHref(record, windowHours) {
+  const query = new URLSearchParams({ip: record.ip});
+  const stamp = record.ban_started || '';
+  const end = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(stamp)
+    ? Date.parse(stamp.replace(' ', 'T') + 'Z') : NaN;
+  const hours = Math.max(1, Math.min(168, Number(windowHours) || 24));
+  if (Number.isFinite(end)) {
+    query.set('from', new Date(end - hours * 3600000).toISOString().slice(0, 19).replace('T', ' '));
+    query.set('to', stamp);
+  }
+  return '#/logs?' + query.toString();
+}
 async function loadRep() {
   const tb = $('#rep-body');
   if (!tb) return;
@@ -136,6 +148,7 @@ async function loadRep() {
         <td class="mono">${esc(r.banned_until || '-')}</td>
         <td class="url-cell" title="${esc(r.reason)}">${esc(r.reason || '-')}</td>
         <td style="white-space:nowrap">
+          ${canOpen('logs') ? `<a class="btn ghost sm" href="${esc(reputationLogsHref(r, $('#rep-window')?.value))}">查看相关日志</a>` : ''}
           ${banned ? `<button class="btn ghost sm" onclick="repUnban('${esc(r.ip)}')">解封</button>` : ''}
           <button class="btn ghost sm" title="${banned ? '请先解封，再加入白名单' : '加入 IP 白名单'}" ${banned ? 'disabled' : ''} onclick="repWhitelist('${esc(r.ip)}')">加白</button>
         </td></tr>`;

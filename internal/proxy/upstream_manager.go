@@ -25,7 +25,9 @@ type upstreamManager struct {
 
 type upstreamTarget struct {
 	u            *url.URL
+	static       *staticSiteFS
 	dialAddress  string
+	probeHost    string
 	pool         *upstreamPool
 	probeResult  atomic.Pointer[healthResult]
 	downUntil    int64
@@ -75,7 +77,12 @@ func (t *upstreamTarget) healthStatus() TargetStatus {
 }
 
 func (t *upstreamTarget) probe(ctx context.Context, client *http.Client) bool {
-	up := probeUpstream(ctx, client, t.u.String()) == nil
+	var up bool
+	if t.static == nil {
+		up = probeUpstream(ctx, client, t.u.String(), t.probeHost) == nil
+	} else if file, err := t.static.Open("index.html"); err == nil {
+		up = file.Close() == nil
+	}
 	if ctx.Err() == nil {
 		t.probeResult.Store(&healthResult{up: up, checkedAt: time.Now()})
 		var until int64
@@ -88,8 +95,9 @@ func (t *upstreamTarget) probe(ctx context.Context, client *http.Client) bool {
 }
 
 type targetKey struct {
-	siteID int64
-	url    string
+	siteID    int64
+	url       string
+	probeHost string
 }
 
 type upstreamPool struct{ slots chan struct{} }
@@ -99,9 +107,10 @@ type upstreamPool struct{ slots chan struct{} }
 type upstreamPools map[string]weak.Pointer[upstreamPool]
 
 type upstreamBuilder struct {
-	previous map[targetKey]*upstreamTarget
-	pools    upstreamPools
-	limit    int
+	staticBase string
+	previous   map[targetKey]*upstreamTarget
+	pools      upstreamPools
+	limit      int
 }
 
 func newUpstreamBuilder(sites map[string]*cachedSite, limit int, pools upstreamPools) *upstreamBuilder {
@@ -113,7 +122,7 @@ func newUpstreamBuilder(sites map[string]*cachedSite, limit int, pools upstreamP
 	b := &upstreamBuilder{previous: make(map[targetKey]*upstreamTarget), pools: pools, limit: limit}
 	for _, site := range sites {
 		for _, t := range site.targets {
-			b.previous[targetKey{site.ID, t.u.String()}] = t
+			b.previous[targetKey{site.ID, t.u.String(), t.probeHost}] = t
 		}
 	}
 	return b
@@ -121,6 +130,15 @@ func newUpstreamBuilder(sites map[string]*cachedSite, limit int, pools upstreamP
 
 func (b *upstreamBuilder) build(s store.Site) (upstreamManager, error) {
 	var m upstreamManager
+	if folder, ok := store.StaticSiteFolder(s.Upstream); ok {
+		u := &url.URL{Scheme: "static", Host: folder}
+		m.targets = []*upstreamTarget{{u: u, static: &staticSiteFS{base: b.staticBase, folder: folder}}}
+		return m, nil
+	}
+	var probeHost string
+	if s.PreserveHost {
+		probeHost = s.Domain
+	}
 	for _, raw := range strings.Split(s.Upstream, ",") {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -130,7 +148,7 @@ func (b *upstreamBuilder) build(s store.Site) (upstreamManager, error) {
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return upstreamManager{}, fmt.Errorf("站点 %s 存在无效上游地址", s.Domain)
 		}
-		t := b.previous[targetKey{s.ID, u.String()}]
+		t := b.previous[targetKey{s.ID, u.String(), probeHost}]
 		if t == nil {
 			origin := upstreamOrigin(u)
 			pool := b.pools[origin].Value()
@@ -138,7 +156,7 @@ func (b *upstreamBuilder) build(s store.Site) (upstreamManager, error) {
 				pool = &upstreamPool{slots: make(chan struct{}, b.limit)}
 				b.pools[origin] = weak.Make(pool)
 			}
-			t = &upstreamTarget{u: u, dialAddress: upstreamAddress(u), pool: pool}
+			t = &upstreamTarget{u: u, dialAddress: upstreamAddress(u), probeHost: probeHost, pool: pool}
 		}
 		m.targets = append(m.targets, t)
 	}

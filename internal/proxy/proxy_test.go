@@ -27,7 +27,7 @@ func TestProbeUpstreamUserAgent(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
-	if err := probeUpstream(t.Context(), upstream.Client(), upstream.URL); err != nil {
+	if err := probeUpstream(t.Context(), upstream.Client(), upstream.URL, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := <-ua; got != healthCheckUserAgent {

@@ -74,6 +74,8 @@ func DiagnosticRuleReason(module string, status int) string {
 		switch status {
 		case http.StatusRequestEntityTooLarge:
 			return "请求体超过完整检测上限"
+		case http.StatusRequestTimeout:
+			return "上传请求体读取超时"
 		case http.StatusUnsupportedMediaType:
 			return "请求体编码不受支持"
 		case http.StatusBadRequest:
@@ -93,6 +95,8 @@ func DiagnosticRuleReason(module string, status int) string {
 		return "命中自定义规则"
 	case "bot":
 		return "命中 Bot 防护规则"
+	case "cc_ban":
+		return "客户端 IP 命中本站 CC 临时封禁"
 	case "cc":
 		return "超过站点或接口的访问频率限制"
 	case "auto_shield":

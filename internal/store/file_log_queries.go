@@ -176,11 +176,11 @@ func logLike(pattern string) *regexp.Regexp {
 	return re
 }
 
-func (s *Store) mixedAttackPage(where string, args []any, ip, domain, action string, attackOnly bool, limit, offset int) ([]AttackLog, int, error) {
+func (s *Store) mixedAttackPage(where string, args []any, ip, domain, action, from, to string, attackOnly bool, limit, offset int) ([]AttackLog, int, error) {
 	list := []AttackLog{}
 	match := matchFileAttacks(ip, domain, action)
 	total := 0
-	unfiltered := ip == "" && domain == "" && action == ""
+	unfiltered := ip == "" && domain == "" && action == "" && from == "" && to == ""
 	if unfiltered {
 		if err := s.files.eachSummary("", func(_ logSegment, summary *attackSummary) error {
 			if attackOnly {
@@ -202,8 +202,8 @@ func (s *Store) mixedAttackPage(where string, args []any, ip, domain, action str
 		}
 	}
 	seen := 0
-	err := s.walkMixedAttacks(context.Background(), where, args, "", true, func(item *AttackLog) bool {
-		return (!attackOnly || item.Status != 200) && match(item)
+	err := s.walkMixedAttacks(context.Background(), where, args, from, true, func(item *AttackLog) bool {
+		return (from == "" || item.Ts >= from) && (to == "" || item.Ts <= to) && (!attackOnly || item.Status != 200) && match(item)
 	}, func(item *AttackLog) error {
 		if seen >= offset && (limit < 0 || len(list) < limit) {
 			list = append(list, *item)

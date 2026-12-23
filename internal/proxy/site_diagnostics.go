@@ -60,6 +60,8 @@ func (p *Proxy) DiagnoseSite(ctx context.Context, config *store.Site, checkOrigi
 		origin := OriginDiagnostic{URL: store.DisplayUpstreamURL(target.u), TCP: "not_run", TLS: "not_run", HTTP: "not_run"}
 		if origin.URL == "" {
 			origin.Reason = "invalid_configuration"
+		} else if target.static != nil {
+			origin.TCP, origin.TLS = "not_applicable", "not_applicable"
 		} else if target.u.Scheme != "https" {
 			origin.TLS = "not_applicable"
 		}
@@ -102,6 +104,22 @@ func (result *OriginDiagnostic) check(ctx context.Context, target *upstreamTarge
 		result.CheckedAt = &checkedAt
 		result.DurationMS = time.Since(started).Milliseconds()
 	}()
+
+	if target.static != nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, result.URL+"/", nil)
+		if err != nil {
+			result.Reason = "invalid_configuration"
+			return
+		}
+		resp, err := http.NewFileTransportFS(target.static).RoundTrip(req)
+		if err != nil {
+			result.HTTP, result.Reason = "failed", "no_http_response"
+			return
+		}
+		resp.Body.Close()
+		result.HTTP, result.HTTPStatus = "responded", resp.StatusCode
+		return
+	}
 
 	// Follow the same scheme, address and Host selection as live proxy traffic.
 	// Use a fixed root GET without query, credentials, redirects or response body.

@@ -3,11 +3,15 @@ package apispec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -124,6 +128,27 @@ func (p *Policy) Check(r *http.Request, body []byte) string {
 		params[key] = decoded
 	}
 	req := r.Clone(r.Context())
+	// kin-openapi buffers both the body and the decoded file strings. For
+	// large forms keep all fields and part headers, but elide bytes only for
+	// binary properties whose schema cannot depend on their contents.
+	if req.ContentLength > int64(len(body)) && req.GetBody != nil {
+		src, err := req.GetBody()
+		if err != nil {
+			return "无法读取接口请求体"
+		}
+		defer src.Close()
+		if req.ContentLength > 64<<20 {
+			body, err = contractForm(req, src, body, route.Operation.RequestBody)
+			if err != nil {
+				return "大文件表单不符合接口契约，文件字段须声明为无内容约束的 binary 类型"
+			}
+		} else {
+			body, err = io.ReadAll(src)
+			if err != nil {
+				return "无法读取接口请求体"
+			}
+		}
+	}
 	if len(body) == 0 {
 		req.Body = http.NoBody
 		req.GetBody = nil
@@ -136,4 +161,97 @@ func (p *Policy) Check(r *http.Request, body []byte) string {
 		return "请求参数或请求体不符合接口契约"
 	}
 	return ""
+}
+
+var errUploadContract = errors.New("unsupported large multipart contract")
+
+// Keep the original request headers (including Content-Length) for parameter
+// validation. Only the cloned body passed to the validator is compacted.
+func contractForm(req *http.Request, src io.Reader, prefix []byte, spec *openapi3.RequestBodyRef) ([]byte, error) {
+	if spec == nil || spec.Value == nil || len(spec.Value.Content) == 0 {
+		// The validator checks that a body is permitted and present.
+		return prefix, nil
+	}
+	ct := req.Header.Get("Content-Type")
+	media := spec.Value.Content.Get(ct)
+	if media == nil || media.Schema == nil {
+		// ValidateRequest still checks the original Content-Type.
+		return prefix, nil
+	}
+	kind, params, err := mime.ParseMediaType(ct)
+	if err != nil || kind != "multipart/form-data" || params["boundary"] == "" {
+		return nil, errUploadContract
+	}
+	schema := media.Schema.Value
+	if schema == nil || !schema.Type.Is("object") || !onlySchemaKeys(schema, "properties", "additionalProperties", "required", "minProperties", "maxProperties") {
+		return nil, errUploadContract
+	}
+	input := multipart.NewReader(src, params["boundary"])
+	var buf bytes.Buffer
+	out := multipart.NewWriter(&buf)
+	if err := out.SetBoundary(params["boundary"]); err != nil {
+		return nil, err
+	}
+	for {
+		part, err := input.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		dst, err := out.CreatePart(part.Header)
+		if err != nil {
+			return nil, err
+		}
+		if part.FileName() != "" {
+			name := part.FormName()
+			prop := schema.Properties[name]
+			if prop == nil || prop.Value == nil {
+				return nil, errUploadContract
+			}
+			if prop.Value.Type.Is("array") && onlySchemaKeys(prop.Value, "items", "minItems", "maxItems") {
+				prop = prop.Value.Items
+			}
+			if prop == nil || prop.Value == nil || !prop.Value.Type.Is("string") || prop.Value.Format != "binary" || !onlySchemaKeys(prop.Value, "format") {
+				return nil, errUploadContract
+			}
+			if enc := media.Encoding[name]; enc != nil && enc.ContentType != "" {
+				partType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+				if partType == "" {
+					partType = "text/plain"
+				}
+				if !enc.AllowsContentType(partType) {
+					return nil, errUploadContract
+				}
+			}
+			// NextPart drains the skipped file without materializing its bytes.
+		} else if _, err := io.Copy(dst, part); err != nil {
+			return nil, err
+		}
+	}
+	if err := out.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// An allow-list also rejects future schema keywords that may inspect file
+// content, e.g. through a conditional on the parent object.
+func onlySchemaKeys(schema *openapi3.Schema, allowed ...string) bool {
+	fields, err := schema.MarshalYAML()
+	keys, ok := fields.(map[string]any)
+	if err != nil || !ok {
+		return false
+	}
+	for key := range keys {
+		switch key {
+		case "type", "title", "description", "example", "examples", "default", "readOnly", "writeOnly", "deprecated", "nullable":
+			continue
+		}
+		if !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
 }

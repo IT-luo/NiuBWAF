@@ -156,6 +156,10 @@ func (source releaseSource) fetch(ctx context.Context, address *url.URL, limit i
 }
 
 func (source releaseSource) latest(public ed25519.PublicKey) (releaseManifest, error) {
+	return source.latestArtifact(public, manifestName, "")
+}
+
+func (source releaseSource) latestArtifact(public ed25519.PublicKey, metadata, platform string) (releaseManifest, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
 	defer cancel()
 	latest := source.base.JoinPath("latest", "download")
@@ -168,17 +172,20 @@ func (source releaseSource) latest(public ed25519.PublicKey) (releaseManifest, e
 		}
 		latest = source.base.JoinPath("download", tag)
 	}
-	body, err := source.fetch(ctx, latest.JoinPath(manifestName), 16<<10)
+	body, err := source.fetch(ctx, latest.JoinPath(metadata), 16<<10)
 	if err != nil {
 		return releaseManifest{}, err
 	}
-	sig, err := source.fetch(ctx, latest.JoinPath(manifestName+".sig"), 256)
+	sig, err := source.fetch(ctx, latest.JoinPath(metadata+".sig"), 256)
 	if err != nil {
 		return releaseManifest{}, err
 	}
 	manifest, err := verifyManifest(body, string(sig), public)
 	if err != nil {
 		return releaseManifest{}, fmt.Errorf("%w: %w", ErrReleaseUnverified, err)
+	}
+	if manifest.Platform != platform {
+		return releaseManifest{}, fmt.Errorf("%w: unexpected manifest platform", ErrReleaseUnverified)
 	}
 	if tag != "" && manifest.Version != tag {
 		return releaseManifest{}, fmt.Errorf("%w: signed version does not match Gitee release tag", ErrReleaseUnverified)
@@ -225,9 +232,13 @@ func latestRelease(sources []releaseSource, public ed25519.PublicKey) (releaseMa
 }
 
 func downloadRelease(sources []releaseSource, manifest releaseManifest) ([]byte, error) {
+	return downloadArtifact(sources, manifest, archiveName(manifest.Version))
+}
+
+func downloadArtifact(sources []releaseSource, manifest releaseManifest, name string) ([]byte, error) {
 	var failures error
 	for _, source := range sources {
-		address := source.base.JoinPath("download", manifest.Version, archiveName(manifest.Version))
+		address := source.base.JoinPath("download", manifest.Version, name)
 		ctx, cancel := context.WithTimeout(context.Background(), downloadTimeout)
 		data, err := source.fetch(ctx, address, maxArchive)
 		cancel()

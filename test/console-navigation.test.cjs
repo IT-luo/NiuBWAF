@@ -6,6 +6,38 @@ const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
 
+test('navigation works in browsers without Object.hasOwn', () => {
+  const opened = [];
+  const context = vm.createContext({
+    currentAccount: {role: 'admin'},
+    $: () => ({classList: {contains: () => false}}),
+    disposeCharts() {}, closeLive() {}, stopReputation() {}, dashTimer: null,
+    location: {hash: '#/sites'}, consoleNav: {querySelectorAll: () => []},
+    canOpen: view => view !== 'accounts',
+  });
+  const route = source.slice(source.indexOf('function route()'), source.indexOf("window.addEventListener('hashchange', route)"));
+  const viewNames = route.match(/const views = \{([^}]+)\}/)[1].split(',');
+  for (const entry of viewNames) {
+    const name = entry.trim().split(':').pop();
+    context[name] = () => opened.push(name);
+  }
+  vm.runInContext('delete Object.hasOwn;\n' + route, context);
+  for (const hash of ['#/sites', '#/toString', '#/accounts']) {
+    context.location.hash = hash;
+    context.route();
+  }
+  assert.deepEqual(opened, ['sites', 'dashboard', 'dashboard']);
+});
+
+test('attack logs distinguish site CC rejections from interface rate limits', () => {
+  const ctx = vm.createContext({esc: String});
+  const definition = source.slice(source.indexOf('const actionTag ='), source.indexOf('function attackDescriptionCell('));
+  const tag = vm.runInContext(definition + '\nactionTag', ctx);
+  assert.match(tag('cc', 0), /开启或观察时计入本站 CC 自动封禁.*站点 CC 限频/);
+  assert.match(tag('cc', 200001), /不计入本站 CC 自动封禁.*接口限流/);
+  assert.match(tag('auto_shield', 200001), /自动加盾/);
+});
+
 test('request diagnostic modal escapes paths and omits missing paths', async () => {
   const result = {isConnected: true};
   const form = {elements: {requestID: {value: '0123456789ab'}}, querySelector: () => ({})};
@@ -30,12 +62,17 @@ function consolePages() {
   const toasts = [];
   const charts = [];
   const main = {
-    addEventListener() {},
+    listeners: [],
+    addEventListener(type, handler) { if (type === 'click') this.listeners.push(handler); },
+    querySelectorAll() { return this.buttons; },
     set innerHTML(html) {
       for (const node of nodes.values()) node.isConnected = false;
       nodes.clear();
-      for (const [, id] of html.matchAll(/id="([^"]+)"/g)) {
-        nodes.set('#' + id, { isConnected: true, value: '', innerHTML: '', querySelectorAll: () => [],
+      this.buttons = Array.from(html.matchAll(/data-rank="([^"]+)"/g), ([, rank]) => ({
+        dataset: {rank}, addEventListener(type, handler) { this[type] = handler; }
+      }));
+      for (const [, id, value] of html.matchAll(/id="([^"]+)"(?:[^>]*? value="([^"]*)")?/g)) {
+        nodes.set('#' + id, { isConnected: true, value: value || '', innerHTML: '', querySelectorAll: () => [],
           addEventListener(type, listener) { this[type] = listener; } });
       }
     },
@@ -43,26 +80,40 @@ function consolePages() {
   const context = vm.createContext({
     $: id => id === '#main' ? main : nodes.get(id) || null,
     currentAccount: {role: 'admin'}, pageHead: (_, __, actions) => actions || '', ico: () => '',
-    confirm: () => true, URLSearchParams,
+    confirm: () => true, URLSearchParams, location: {hash: '#/logs'},
     toast: message => toasts.push(message), esc: String, emptyHTML: (_, message) => message,
     api: url => new Promise(resolve => { urls.push(url); pending.push(resolve); }),
-    spanSeg: id => `<div id="${id}"></div>`, rankPanel: (_, id) => `<div id="${id}"></div>`,
-    rankList: () => '', card: (_, amount) => String(amount), fmtN: String,
-    tipStyle: {}, axisStyle: {}, areaGrad: () => ({}), DONUT_COLORS: [],
+    card: (_, amount) => String(amount),
+    tipStyle: {}, axisStyle: {}, areaGrad: () => ({}),
     secretField: () => '',
     window: {addEventListener() {}},
-    donutOpt: () => ({}), barOpt: () => ({}), setInterval: () => 1, dashTimer: null,
-    mkChart() { const chart = {setOption() {}}; charts.push(chart); return chart; },
+    barOpt: () => ({}), setInterval: () => 1, dashTimer: null,
+    mkChart(node, options) {
+      const chart = {node, options, setOption(next) { this.options = next; }};
+      charts.push(chart);
+      return chart;
+    },
     setChartOption(chart, options, notMerge) { chart.setOption(options, notMerge); },
   });
   vm.runInContext(source.slice(source.indexOf('let logPage ='), source.indexOf('function openRequestDiagnostic(')), context);
   vm.runInContext(source.slice(source.indexOf('async function clearAttackLogs()'), source.indexOf('/* ---------------- 规则调优')), context);
   vm.runInContext(readFileSync(path.join(__dirname, '../internal/web/incident-operations.js'), 'utf8'), context);
   vm.runInContext(source.slice(source.indexOf('async function audit()'), source.indexOf("window.addEventListener('resize'")), context);
-  vm.runInContext(source.slice(source.indexOf('async function traffic()'), source.indexOf('async function sites()')), context);
+  vm.runInContext(source.slice(source.indexOf('const countryDisplayNames ='), source.indexOf('function liveRow(')), context);
+  vm.runInContext(source.slice(source.indexOf('const fmtN ='), source.indexOf('async function sites()')), context);
   vm.runInContext(source.slice(source.indexOf('async function settings()'), source.indexOf('async function saveBotPolicy()')), context);
-  return { run: code => vm.runInContext(code, context), pending, urls, toasts, nodes, charts };
+  return { run: code => vm.runInContext(code, context), pending, urls, toasts, nodes, charts, main };
 }
+
+test('reputation link opens individual logs with the requested IP and time range', () => {
+  const {run, urls} = consolePages();
+  run(`location.hash = '#/logs?ip=2001%3Adb8%3A%3A12&from=2026-12-10+21%3A00%3A00&to=2026-12-11+03%3A00%3A00'; logGrouped = true; logs()`);
+  const url = new URL(urls[0], 'https://console.invalid');
+  assert.equal(url.pathname, '/api/logs');
+  assert.equal(url.searchParams.get('ip'), '2001:db8::12');
+  assert.equal(url.searchParams.get('from'), '2026-12-10 21:00:00');
+  assert.equal(url.searchParams.get('to'), '2026-12-11 03:00:00');
+});
 
 test('clearing grouped attack logs refreshes the snapshot and keeps applied filters', async () => {
   const {run, pending, urls, nodes} = consolePages();
@@ -139,6 +190,107 @@ for (const [page, prefix, chartCount] of [['traffic', 't', 2], ['posture', 'p', 
     assert.deepEqual(toasts, []);
   });
 }
+
+test('traffic ranks regions by the selected metric before limiting the list', async () => {
+  const {run, pending, nodes} = consolePages();
+  const page = run('traffic()');
+  const countries = Array.from({length: 10}, (_, i) => ({name: 'visit-' + i, count: 200 - i, blocked: 0}));
+  countries.push({name: 'less', count: 100, blocked: 2}, {name: 'most', key: 'cn', count: 90, blocked: 90});
+  pending[0]({countries});
+  await page;
+  const list = nodes.get('#t-geo');
+  const select = v => nodes.get('#t-geo-metric').click({target: {closest: () => ({dataset: {v}})}});
+  assert.doesNotMatch(list.innerHTML, /most|less/);
+  select('block');
+  assert.match(list.innerHTML, /most \(CN\).*90.*less/);
+  assert.doesNotMatch(list.innerHTML, /visit-/);
+  select('visit');
+  assert.match(list.innerHTML, /visit-0.*visit-9/);
+  assert.doesNotMatch(list.innerHTML, /most|less/);
+});
+
+test('traffic status slices include requests outside the first nine codes', async () => {
+  const {run, pending, nodes, charts} = consolePages();
+  const page = run('traffic()');
+  const status = Array.from({length: 11}, (_, i) => ({key: String(200 + i), count: 10}));
+  pending[0]({totals: {req: 110}, status});
+  await page;
+  const chart = charts.find(chart => chart.node === nodes.get('#t-status'));
+  const slices = chart.options.series[0].data;
+  assert.equal(slices.reduce((sum, row) => sum + row.value, 0), 110);
+  assert.equal(slices.find(row => row.name === '其他').value, 20);
+});
+
+test('traffic ranking buttons belong only to the current page and time range', async () => {
+  const {run, pending, nodes, main} = consolePages();
+  run('var opened = []; showRankModal = (_, rows) => opened.push(rows[0].key)');
+  const openRank = () => {
+    const button = main.buttons.find(b => b.dataset.rank === 'host');
+    if (button.disabled) return;
+    button.click?.();
+    for (const handler of main.listeners) handler({target: {closest: () => button}});
+  };
+  const first = run('traffic()');
+  pending[0]({host: [{key: 'old', count: 1}]});
+  await first;
+  const next = run('traffic()');
+  openRank();
+  assert.equal(run('opened.length'), 0);
+  pending[1]({host: [{key: 'current', count: 2}]});
+  await next;
+  openRank();
+  nodes.get('#t-span').click({target: {closest: () => ({dataset: {h: '72'}})}});
+  openRank();
+  pending[2]({host: [{key: 'three-days', count: 3}]});
+  await new Promise(setImmediate);
+  openRank();
+  assert.deepEqual(Array.from(run('opened')), ['current', 'three-days']);
+});
+
+test('traffic distinguishes unavailable intervals, idle hours and historic UV totals', async () => {
+  const {run, pending, nodes, charts} = consolePages();
+  run('card = label => label');
+  const page = run('traffic()');
+  pending[0]({totals: {uv: 3, uv_hourly_sum: true}, hours: [
+    {ts: 0, req: 2, uv: 2}, {ts: 3600, req: 0, unobserved: true},
+    {ts: 7200, req: 0, uv: 0}, {ts: 10800, req: 1, uv: 1}
+  ]});
+  await page;
+  const chart = charts.find(chart => chart.node === nodes.get('#t-trend'));
+  assert.deepEqual(Array.from(chart.options.series[0].data), [2, null, 0, 1]);
+  assert.deepEqual(Array.from(chart.options.series[2].data), [2, null, 0, 1]);
+  assert.match(nodes.get('#t-cards').innerHTML, /各小时独立 IP 之和/);
+});
+
+test('QPS live samples survive initial-load failures and work without Array.at', async () => {
+  const nodes = {'#q-cur': {}, '#q-peak': {}, '#q-blk': {}};
+  const pending = [];
+  const ctx = vm.createContext({
+    $: id => nodes[id],
+    api: () => new Promise((resolve, reject) => pending.push({resolve, reject}))
+  });
+  vm.runInContext('delete Array.prototype.at;\n' + source.slice(source.indexOf('const qpsState ='), source.indexOf('const fmtN =')), ctx);
+  const tick = ts => ctx.qpsTick('q', {ts, req: ts, qps: ts});
+  const series = () => Array.from(vm.runInContext('qpsState.q.series', ctx), row => row.ts);
+  const first = ctx.qpsInit('q');
+  pending[0].reject(Error('offline'));
+  await first;
+  for (let i = 1; i <= 65; i++) tick(i);
+  assert.equal(nodes['#q-cur'].textContent, 65);
+  assert.equal(series().length, 60);
+  const stale = ctx.qpsInit('q');
+  const current = ctx.qpsInit('q');
+  tick(72);
+  tick(73);
+  pending[2].resolve({ts: 72, qps: 72, series: [{ts: 71}, {ts: 72}]});
+  await current;
+  pending[1].resolve({ts: 70, qps: 70, series: [{ts: 70}]});
+  await stale;
+  tick(73);
+  tick(72);
+  assert.equal(nodes['#q-cur'].textContent, 73);
+  assert.deepEqual(series(), [71, 72, 73]);
+});
 
 test('security settings ignores data after navigation removes the form', async () => {
   const {run, pending, toasts} = consolePages();

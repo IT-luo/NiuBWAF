@@ -34,29 +34,11 @@ NiuB WAF 是一款以反向代理模式部署的**开源自托管 Web 应用防�
 - **接入验收与请求诊断**：从实际入口验证 WAF 拦截和正常回源，按请求 ID 查询响应来源、处置结果及有效的请求体上限。[操作步骤](DEPLOY.md#接入验收与请求诊断)
 - **工程特性**：纯 Go SQLite（CGO_ENABLED=0）、单一静态二进制、systemd / Docker 双部署、SQLite 自动备份、强制改密门禁、管理台 HTTPS-only
 
-## Linux 一键安装
-
-适用于 Linux x86_64 和 systemd。服务器有 `curl` 和 `sudo` 时，执行一行即可安装并启动：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/IT-luo/NiuBWAF/main/install.sh | sudo bash
-```
-
-国内也可使用 Gitee，版本信息、校验清单和安装包均从 Gitee 获取：
-
-```bash
-curl -fsSL https://gitee.com/dklwj/NiuBWAF/raw/main/install.sh | sudo bash -s -- --source gitee
-```
-
-安装使用所选平台的最新正式版，默认代理端口是 **80 / 443**，安装完成后可在浏览器打开 **`https://服务器IP:9443/`**。终端会直接显示登录地址、初始账号和初始密码。端口冲突、指定版本、镜像下载和 Windows 部署见 [部署指南](DEPLOY.md#linux-一键安装)。
-
-已有 v1.5.1 的 Linux amd64 systemd 用户可用官方安装器过渡到 v1.5.3。完成过渡后，可在 **运行维护 → 程序更新** 检查并安装后续支持热升级的版本。[Linux 程序更新与过渡步骤](DEPLOY.md#linux-systemd-程序更新)
-
 ## 快速开始
 
 第一次接入网站，可按部署文档完成站点添加、流量接入、防护验证和误拦截排查。[首次接入一个网站](DEPLOY.md#首次接入一个网站)
 
-Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 下载对应平台的发布包和同一版本的 `SHA256SUMS`。以下使用支持 `-check-ports` 的 Linux 发布包，将文件名中的版本替换成实际版本。
+Linux x86_64 和 Windows x64 用户可以从 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases) 或 [Gitee Releases](https://gitee.com/dklwj/NiuBWAF/releases) 下载对应平台的正式发布包和同一版本的 `SHA256SUMS`。以下使用支持 `-check-ports` 的 Linux 发布包，将文件名中的版本替换成实际版本。
 
 如果发布页还没有支持 `-check-ports` 的二进制，可以用包含该功能的源码构建。 [源码构建步骤](DEPLOY.md#32-从源码编译)
 
@@ -75,13 +57,13 @@ test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$
 
 Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从源码交叉编译。 [Windows 部署](DEPLOY.md#34-windows-x64-原生部署) · [Linux 与 Docker 部署](DEPLOY.md)
 
-> 国内省市和运营商优先使用 ip2region，海外归属地使用 DB-IP Lite。可按部署文档安装离线数据文件。 [离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
-
 ### 从已有版本升级
 
-`v1.5.1` 正式发行附件上线后，已启用热升级的 Linux amd64 systemd 用户可用官方安装器将 `v1.5.0` 一次性过渡到 `v1.5.1`，保留现有数据。后续受支持的版本可在「运行维护 → 程序更新」确认升级，新进程通过健康检查后控制台自动刷新。Windows 和 Docker 按各自的部署流程更新。[Linux 程序更新与过渡步骤](DEPLOY.md#linux-systemd-程序更新)
+`v1.5.1` 正式发行附件上线后，已启用热升级的 Linux amd64 systemd 用户可用官方安装器将 `v1.5.0` 一次性过渡到 `v1.5.1`，保留现有数据。后续受支持的版本可在「运行维护 → 程序更新」确认升级，新进程通过健康检查后控制台自动刷新。[Linux 程序更新与过渡步骤](DEPLOY.md#linux-systemd-程序更新)
 
-支持在「运行维护 → 运行巡检」从官方源检查和安装 DB-IP Lite 与 ip2region 更新。数据通过校验后热加载。[离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
+Windows x64 支持从管理台升级已验签的正式发行版。首次启用需安装支持网页升级的版本并注册原生 Windows 服务，升级时服务会短暂重启。[Windows 管理台升级](DEPLOY.md#windows-管理台升级)
+
+`v1.5.1` 支持在「运行维护 → IP 离线库」从官方源检查和安装 DB-IP Lite 与 ip2region 更新。数据通过校验后热加载。[离线 IP 归属库](DEPLOY.md#24-离线-ip-归属库)
 
 ## 界面预览
 
@@ -97,17 +79,13 @@ Windows x64 可解压运行原生 `niubwaf.exe`，Linux arm64 可从源码交叉
 
 欢迎正在试用 NiuB WAF 的朋友入群交流。无论是第一次接入站点，还是已经在用，都欢迎聊聊部署中卡住的步骤、界面用起来不顺手的地方，以及希望增加的功能。
 
-群邀请二维码有效期已过。试用反馈和功能建议可通过下方 GitHub Issues 提交。
+<img src="docs/screenshots/wechat-group-qr.png" alt="NiuB WAF 微信体验交流群二维码" width="280">
+
+微信扫码入群。本次邀请二维码在 **2026 年 12 月 4 日前**有效。二维码过期后，仍可通过下方 GitHub Issues 反馈。
 
 反馈问题时，带上 **NiuB WAF 版本、部署方式、复现步骤、预期结果和实际表现**。截图和日志请先隐去账号、令牌、域名等敏感信息。
 
 也欢迎通过 [GitHub Issues](https://github.com/IT-luo/NiuBWAF/issues) 提交问题或功能建议，方便后续跟踪。
-
-## 参与贡献
-
-- **试用和反馈**可通过 [GitHub Issues](https://github.com/IT-luo/NiuBWAF/issues/new/choose) 提交问题或功能建议。
-- **准备提交文档、测试或代码**请先看 [贡献指南](CONTRIBUTING.md)，或从 [新手任务](https://github.com/IT-luo/NiuBWAF/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) 开始。
-- **报告安全问题**请走 [私密报告流程](SECURITY.md)。
 
 ## 项目结构
 
@@ -136,9 +114,3 @@ go test ./...          # 单元与集成测试
 Apache-2.0。内嵌的 Coraza v3 与 OWASP CRS 规则集同为 Apache-2.0 许可。
 
 本项目为独立从零实现，不基于任何现有 WAF 产品代码。
-
-### 配置历史与在线情报
-
-运行维护支持恢复历史配置并保留审计记录。实时 IP 情报页显示命中 Spamhaus DROP 的访问。ip2region 默认使用可校验的加速快照。
-
-[配置发布与回滚](docs/runtime-config.md) · [部署指南](DEPLOY.md)

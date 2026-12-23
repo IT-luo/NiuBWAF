@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'test/program-update-recovery']
 
 permissions:
   contents: read
@@ -37,7 +37,12 @@ jobs:
       - name: Go tests
         run: go test -count=1 ./...
       - name: Frontend tests
+        shell: bash
         run: node --test test/*.test.cjs
       - name: Linux installer checks
         if: runner.os == 'Linux'
         run: bash test/install-linux.sh
+      - name: Signed one-click upgrade, failed activation and data recovery
+        env:
+          NIUBWAF_RUN_NATIVE_UPGRADE: '1'
+        run: go test -tags upgradeintegration -run '^TestNativeOneClickUpgrade$' -count=1 -timeout 15m -v .

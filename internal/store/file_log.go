@@ -39,7 +39,34 @@ type fileLog struct {
 }
 
 func openFileLog(dir string, quota int64) (fileLog, error) {
-	return fileLog{dir: dir, quota: quota}, os.MkdirAll(dir, 0700)
+	l := fileLog{dir: dir, quota: quota}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return l, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return l, err
+	}
+	var pending []string
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), ".segment-pending-")
+		if ok && entry.Type().IsRegular() && suffix != "" && strings.Trim(suffix, "0123456789") == "" {
+			pending = append(pending, entry.Name())
+		}
+	}
+	if len(pending) == 0 {
+		return l, nil
+	}
+	// Rotation holds the same lock through publication, including across workers.
+	err = l.locked(func() error {
+		for _, name := range pending {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
+	})
+	return l, err
 }
 
 func (l fileLog) segmentNames() ([]logSegment, error) {

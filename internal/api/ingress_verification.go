@@ -35,6 +35,20 @@ func (a *API) siteIngressVerification(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &input, loginBodyLimit) {
 			return
 		}
+		if input.Source == "local" {
+			result, err := a.Proxy.RunLocalIngressVerification(r.Context(), site.ID, site.Domain, input)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errors.Is(err, proxy.ErrIngressSiteUnavailable) {
+					code = http.StatusConflict
+				}
+				writeErr(w, code, err.Error())
+				return
+			}
+			a.audit(r, "执行站点内网验收", site.Domain)
+			writeJSON(w, map[string]any{"status": result})
+			return
+		}
 		result, err := a.Proxy.StartIngressVerification(site.ID, site.Domain, input)
 		if errors.Is(err, proxy.ErrIngressSiteUnavailable) {
 			writeErr(w, http.StatusConflict, err.Error())

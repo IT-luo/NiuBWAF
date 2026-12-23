@@ -1,3 +1,6 @@
 install.sh text eol=lf
+test/*.sh text eol=lf
+deploy/*.service text eol=lf
+deploy/*.timer text eol=lf
 docker-entrypoint.sh text eol=lf
 deploy/niubwaf-program-update text eol=lf

@@ -56,18 +56,10 @@ func TestProgramUpdateHealthDeadline(t *testing.T) {
 		{"canary recovered", "recovered", true},
 		{"canary failed", "failed", false},
 		{"old worker still present", "old-worker", false},
-		{"console setup failed", "setup-failed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(bash, "-c", `set -eu
-unit=test version=v1 worker=0 probe_http=0 probe_https=0 pending=unused state=unused binary=setup_binary
-setup_done=0
-setup_binary() {
-    [[ "$*" == 'program-update --setup-console' && "$NIUB_UPDATE_BINARY" == setup_binary ]] || exit 57
-    setup_done=1
-    [[ $MODE != setup-failed ]]
-}
-
+unit=test version=v1 worker=0 probe_http=0 probe_https=0 pending=unused state=unused
 canary_host=
 case "$MODE" in
     recovered|failed) canary_host=canary.example.test ;;
@@ -81,53 +73,201 @@ verify_forwarding_canary() {
     [[ -z $canary_host || ( $MODE == recovered && $SECONDS -ge 110 ) ]]
 }
 sleep() { SECONDS=$((SECONDS+5)); if (( SECONDS > 150 )); then exit 55; fi; }
-rm() { [[ $setup_done == 1 && $MODE != setup-failed ]] || exit 58; }
+rm() { :; }
 sync() { :; }
 worker_health_seconds=`+budget+"\n"+poll)
 			cmd.Env = append(os.Environ(), "MODE="+tc.mode)
 			output, err := cmd.CombinedOutput()
 			if tc.wantOK && (err != nil || !strings.Contains(string(output), "is active")) ||
-				!tc.wantOK && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 ||
-					(!strings.Contains(string(output), "did not pass") && !strings.Contains(string(output), "Console update setup failed"))) {
+				!tc.wantOK && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(output), "did not pass")) {
 				t.Fatalf("%v, %s", err, output)
 			}
 		})
 	}
 }
 
-func TestBootstrapSourceVersionGate(t *testing.T) {
+func TestLinuxUpdateRollbackRequiresHealthFromRestoredWorker(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("requires bash")
 	}
 	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
-	_, block, ok := strings.Cut(script, "fetch_binary=$binary\nif [[ \"$mode\" == --bootstrap ]]; then\n")
-	gate, _, end := strings.Cut(block, "    fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE")
-	if !ok || !end {
-		t.Fatal("missing bootstrap source gate")
+	_, restore, found := strings.Cut(script, "\nwait_for_restored_worker() {")
+	restore, _, end := strings.Cut(restore, "\nif [[ -f \"$pending\" ]]; then")
+	if !found || !end {
+		t.Fatal("missing rollback function")
 	}
-	for _, version := range []string{"v1.5.0", "v1.5.1", "v1.5.2", "v1.5.3", "development", "v1.5.2-rc.1"} {
-		t.Run(version, func(t *testing.T) {
-			cmd := exec.Command(bash, "-c", "set -eu\nNIUB_UPDATE_BOOTSTRAP_EXECUTABLE=/bin/true\nNIUB_UPDATE_EMBEDDED_PUBLIC_KEY=fixture\n"+gate)
-			cmd.Env = append(os.Environ(), "current="+version)
+	for _, mode := range []string{"foreign", "restored", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command(bash, "-c", `set -eu
+pending=unused backup=unused restore=unused binary=unused state=unused unit=unused restore_database_pending=unused
+worker_health_seconds=3
+cat() { if [[ $MODE == legacy ]]; then echo v1.5.0; else echo v1.5.4; fi; }
+cp() { :; }
+mv() { :; }
+sync() { :; }
+rm() { echo cleared; }
+sleep() { SECONDS=$((SECONDS+1)); }
+systemctl() { if [[ $1 == show ]]; then echo 42; fi; }
+console_get() { echo v1.5.4; }
+active_worker() { echo 111; }
+verify_worker() { [[ $MODE == restored && $1 == v1.5.4 && $2 == '' && $pid == 42 ]]; }
+wait_for_restored_worker() {`+restore+`
+legacy_database_requires_restore() { return 1; }
+restore_previous_database() { return 1; }
+restore_previous`)
+			cmd.Env = append(os.Environ(), "MODE="+mode)
+			out, err := cmd.CombinedOutput()
+			wantSuccess := mode == "restored"
+			if (err == nil) != wantSuccess || strings.Contains(string(out), "cleared") != wantSuccess {
+				t.Fatalf("rollback: %v, output %s", err, out)
+			}
+		})
+	}
+}
+
+func TestLinuxBootstrapPinsInstallerTargetAndDigest(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
+	_, block, found := strings.Cut(script, "\nfetch_binary=$binary\n")
+	block, _, end := strings.Cut(block, "\nrm -f -- \"$candidate\"")
+	if !found || !end {
+		t.Fatal("missing bootstrap gate")
+	}
+	for _, source := range []string{"v1.5.0", "v1.5.1", "v1.5.2", "v1.5.4", "dev"} {
+		t.Run(source, func(t *testing.T) {
+			cmd := exec.Command(bash, "-c", `set -eu
+current=$1 mode=--bootstrap binary=/usr/bin/true key_to_check=present state=unused
+NIUB_UPDATE_BOOTSTRAP_EXECUTABLE=$binary
+NIUB_UPDATE_BOOTSTRAP_VERSION=v1.5.5
+NIUB_UPDATE_BOOTSTRAP_DIGEST=$2
+NIUB_UPDATE_EMBEDDED_PUBLIC_KEY=key
+rm() { :; }
+`+block+`
+[[ "$expected" == "$NIUB_UPDATE_BOOTSTRAP_VERSION" && "$expected_digest" == "$NIUB_UPDATE_BOOTSTRAP_DIGEST" ]]`, "bootstrap", source, strings.Repeat("a", 64))
+			if out, err := cmd.CombinedOutput(); (err == nil) != (source != "dev") {
+				t.Fatalf("bootstrap %s: %v, %s", source, err, out)
+			}
+		})
+	}
+}
+
+func TestLinuxUpdateRetirementCheckRejectsHTTPError(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
+	_, capacity, found := strings.Cut(script, "\ncheck_retiring_capacity() {")
+	capacity, _, end := strings.Cut(capacity, "\n# Linux allows")
+	if !found || !end {
+		t.Fatal("missing retirement check")
+	}
+	cmd := exec.Command(bash, "-c", `set -eu
+console=https://127.0.0.1
+curl() { [[ $1 != *f* ]]; }
+check_retiring_capacity() {`+capacity+"\ncheck_retiring_capacity")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("accepted an HTTP error from the health endpoint: %s", out)
+	}
+}
+
+func TestLinuxLegacyRollbackDetectsNewConfiguration(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	pythonName := "python3"
+	if runtime.GOOS == "windows" {
+		pythonName = "python"
+	}
+	python, err := exec.LookPath(pythonName)
+	if err != nil {
+		t.Skip("requires Python with SQLite")
+	}
+	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
+	_, check, found := strings.Cut(script, "\nlegacy_database_requires_restore() {")
+	check, _, end := strings.Cut(check, "\nrestore_previous_database() {")
+	if !found || !end {
+		t.Fatal("missing legacy compatibility check")
+	}
+	for _, tc := range []struct {
+		name, sql    string
+		incompatible bool
+	}{
+		{"ordinary origin", `CREATE TABLE sites(upstream); INSERT INTO sites VALUES('http://127.0.0.1');`, false},
+		{"static origin", `CREATE TABLE sites(upstream); INSERT INTO sites VALUES('static://docs');`, true},
+		{"city matching", `CREATE TABLE custom_rules(conditions); INSERT INTO custom_rules VALUES('[{"field":"city"}]');`, true},
+		{"extended upload", `CREATE TABLE site_upload_policies(policies); INSERT INTO site_upload_policies VALUES('[{"max_body_mib":512}]');`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "waf.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := db.Exec(tc.sql)
+			closeErr := db.Close()
+			if execErr != nil || closeErr != nil {
+				t.Fatalf("initialize fixture: %v, %v", execErr, closeErr)
+			}
+			cmd := exec.Command(bash, "-c", `set -eu
+db=$1
+python3() { "$NIUB_TEST_PYTHON" "$@"; }
+legacy_database_requires_restore() {`+check+`
+legacy_database_requires_restore v1.5.4`, "legacy-check", path)
+			cmd.Env = append(os.Environ(), "NIUB_TEST_PYTHON="+filepath.ToSlash(python))
+			if out, err := cmd.CombinedOutput(); (err == nil) != tc.incompatible || len(out) != 0 {
+				t.Fatalf("legacy compatibility: %v, %s", err, out)
+			}
+		})
+	}
+}
+
+func TestLinuxUpdateRefreshesUnitsBeforeCommitting(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	script := strings.ReplaceAll(programUpdateScript, "\r\n", "\n")
+	_, poll, found := strings.Cut(script, "\nsystemctl reload \"$unit\"\n")
+	if !found {
+		t.Fatal("missing activation checks")
+	}
+	for _, outcome := range []string{"success", "failed"} {
+		t.Run(outcome, func(t *testing.T) {
+			cmd := exec.Command(bash, "-c", `set -eu
+unit=niubwaf.service binary=refresh version=v1.5.5 worker=old
+probe_http=0 probe_https=0 canary_host='' pending=unused state=unused worker_health_seconds=120
+systemctl() { :; }
+verify_worker() { :; }
+verify_forwarding_canary() { :; }
+refresh() { [[ $* == 'program-update --setup-console' ]] || exit 3; echo refreshed; [[ $1 && $OUTCOME == success ]]; }
+rm() { echo cleared; }
+sync() { :; }
+`+poll)
+			cmd.Env = append(os.Environ(), "OUTCOME="+outcome)
 			output, err := cmd.CombinedOutput()
-			wantOK := version != "development" && version != "v1.5.2-rc.1"
-			if (err == nil) != wantOK {
-				t.Fatalf("bootstrap source %s: %v, %s", version, err, output)
+			wantOK := outcome == "success"
+			if (err == nil) != wantOK || !strings.Contains(string(output), "refreshed") || strings.Contains(string(output), "cleared") != wantOK {
+				t.Fatalf("setup %s: %v, %s", outcome, err, output)
 			}
 		})
 	}
 }
 
 func TestProgramUpdateForwardingCanary(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("the systemd updater and its GNU timeout probe are Linux-only")
-	}
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("requires bash")
 	}
 	python, err := exec.LookPath("python3")
+	if runtime.GOOS == "windows" {
+		python, err = exec.LookPath("python")
+	}
 	if err != nil {
 		t.Skip("requires Python with sqlite3 and ssl")
 	}

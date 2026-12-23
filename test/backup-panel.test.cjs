@@ -43,3 +43,36 @@ test('backup controls refresh an empty list and show the newly created snapshot'
   assert.deepEqual(notices, ['备份已生成：<snapshot']);
   assert.equal(list.innerHTML, '<div>&lt;snapshot · 1.5 KB · 2026-12-08</div>');
 });
+
+test('backup coalesces double clicks and ignores late list responses and errors', async () => {
+  const list = {}, button = {}, pending = [], notices = [];
+  const source = readFileSync(path.join(__dirname, '../internal/web/backup-panel.js'), 'utf8');
+  const panel = vm.runInNewContext(source + '\nbackupPanel', {
+    $: selector => ({'#backup-list': list, '#backup-create': button})[selector],
+    api: (url, options) => new Promise((resolve, reject) => pending.push({url, options, resolve, reject})),
+    esc: text => text,
+    toast: message => notices.push(message),
+  });
+  const empty = panel.refresh();
+  const staleError = panel.refresh();
+  const first = panel.create();
+  const second = panel.create();
+  assert.equal(pending.filter(req => req.options?.method === 'POST').length, 1);
+  assert.equal(button.disabled, true);
+  pending[2].resolve({name:'new.db'});
+  await new Promise(setImmediate);
+  pending[3].resolve([{name:'new.db', size:1024, mtime:'today'}]);
+  await Promise.all([first, second]);
+  assert.equal(button.disabled, false);
+  pending[0].resolve([]);
+  pending[1].reject(new Error('offline'));
+  await Promise.all([empty, staleError]);
+  assert.match(list.innerHTML, /new\.db/);
+  assert.equal(list.textContent, undefined);
+  assert.deepEqual(notices, ['备份已生成：new.db']);
+  const retry = panel.create();
+  pending[4].reject(new Error('busy'));
+  await retry;
+  assert.equal(button.disabled, false);
+  assert.equal(notices.at(-1), 'busy');
+});

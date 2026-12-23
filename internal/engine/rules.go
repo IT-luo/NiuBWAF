@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"niubwaf/internal/placenames"
+
 	"encoding/json"
 	"fmt"
 	"net"
@@ -71,9 +73,10 @@ type RuleInput struct {
 	Header        http.Header
 	Query         url.Values
 	Country       string
+	LookupCity    func() string
 }
 
-var ruleFields = map[string]bool{"ip": true, "path": true, "url": true, "method": true, "header": true, "param": true, "country": true}
+var ruleFields = map[string]bool{"ip": true, "path": true, "url": true, "method": true, "header": true, "param": true, "country": true, "city": true}
 var ruleOps = map[string]bool{"eq": true, "ne": true, "contains": true, "prefix": true, "suffix": true, "regex": true, "cidr": true, "in": true}
 
 const maxCondValueScan = 16384
@@ -151,7 +154,15 @@ func compileCond(c RuleCondition) (compiledCond, error) {
 		return cc, fmt.Errorf("%s 字段需要指定名称", c.Field)
 	}
 	// method/country 大小写不敏感，统一大写比较
-	if c.Field == "method" || c.Field == "country" {
+	if c.Field == "city" {
+		if c.Op != "eq" && c.Op != "ne" {
+			return cc, fmt.Errorf("来源城市仅支持等于和不等于")
+		}
+		cc.value = normalizeRuleCity(c.Value)
+		if cc.value == "" {
+			return cc, fmt.Errorf("来源城市不能为空")
+		}
+	} else if c.Field == "method" || c.Field == "country" {
 		cc.value = strings.ToUpper(strings.TrimSpace(c.Value))
 	} else {
 		cc.value = c.Value
@@ -214,6 +225,14 @@ func compileCond(c RuleCondition) (compiledCond, error) {
 	return cc, nil
 }
 
+func normalizeRuleCity(city string) string {
+	city = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(city)), "市")
+	if name := placenames.ChineseCity(strings.TrimSuffix(city, " city")); name != "" {
+		return strings.TrimSuffix(name, "市")
+	}
+	return city
+}
+
 func (c *compiledCond) match(in *RuleInput) bool {
 	var val string
 	switch c.field {
@@ -233,6 +252,10 @@ func (c *compiledCond) match(in *RuleInput) bool {
 		}
 	case "country":
 		val = strings.ToUpper(in.Country)
+	case "city":
+		if in.LookupCity != nil {
+			val = normalizeRuleCity(in.LookupCity())
+		}
 	case "header":
 		val = in.Header.Get(c.name)
 	case "param":
@@ -349,7 +372,8 @@ func (cr *CompiledRule) MatchReplay(in *RuleInput) MatchState {
 }
 
 func (c *compiledCond) availableForReplay(in *RuleInput) bool {
-	return c.field != "header" && !(in.QueryRedacted && (c.field == "url" || c.field == "param"))
+	return c.field != "header" && (c.field != "city" || in.LookupCity != nil) &&
+		!(in.QueryRedacted && (c.field == "url" || c.field == "param"))
 }
 
 // MatchRule 返回按优先级排序后首个命中的规则

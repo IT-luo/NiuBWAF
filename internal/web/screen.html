@@ -583,7 +583,7 @@ refresh();
 setInterval(refresh, 10000);
 j('/api/screen/qps').then(d => { if (historyStatus === 401 || historyStatus === 403) return; $('#m-qps').textContent = d.qps; $('#m-qp').textContent = d.peak; }).catch(() => {});
 
-const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',auto_shield:'<span class="tag orange">自动加盾</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
+const tag = a => ({waf:'<span class="tag red">WAF拦截</span>',resp:'<span class="tag red">响应拦截</span>',cc:'<span class="tag orange">CC限频</span>',cc_ban:'<span class="tag orange">CC 临时封禁</span>',auto_shield:'<span class="tag orange">自动加盾</span>',blacklist:'<span class="tag red">黑名单</span>',geo:'<span class="tag blue">地区限制</span>',semantic:'<span class="tag blue">语义检测</span>',reputation:'<span class="tag orange">信誉封禁</span>',custom:'<span class="tag violet">自定义</span>',dynamic:'<span class="tag cyan">动态防护</span>',bot:'<span class="tag violet">Bot防护</span>',api_schema:'<span class="tag violet">API 契约</span>'}[a] || esc(a));
 
 function renderFeed() {
   const feed = $('#feed');

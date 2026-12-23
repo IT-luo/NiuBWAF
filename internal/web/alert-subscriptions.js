@@ -18,7 +18,7 @@ function alertDeliveryTimeline(records, siteNames) {
     const scope = sites.map(id => siteNames.get(id) || `站点 #${id}`).join('、') || '全局';
     const date = new Date(record.time);
     const time = Number.isNaN(date.getTime()) ? '时间未知' : date.toLocaleString('zh-CN', {hour12: false});
-    const reason = Object.hasOwn(alertReasonLabels, record.reason) ? alertReasonLabels[record.reason] : '';
+    const reason = Object.prototype.hasOwnProperty.call(alertReasonLabels, record.reason) ? alertReasonLabels[record.reason] : '';
     return `<li class="alert-delivery-row">
       <time datetime="${esc(record.time)}">${esc(time)}</time>
       <div><strong>${esc(alertEventLabels[record.event] || '告警')}</strong><span class="hint">${esc(scope)} · ${esc(alertChannelLabels[record.channel] || '通知渠道')}</span></div>

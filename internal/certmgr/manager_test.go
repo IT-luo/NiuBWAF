@@ -126,6 +126,19 @@ func TestManagedCertificateRenewalUpdatesBoundSNI(t *testing.T) {
 	}
 	var bound []store.Site
 	for _, s := range sites {
+		if s.Domain == "www.example.com" {
+			s.DomainAliases = "outside.test"
+			if _, err := st.UpdateSite(&s, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Bind(s.ID, id); err == nil {
+				t.Fatal("certificate accepted despite uncovered alias")
+			}
+			s.DomainAliases = "alias.example.com"
+			if _, err := st.UpdateSite(&s, false); err != nil {
+				t.Fatal(err)
+			}
+		}
 		err := m.Bind(s.ID, id)
 		if s.Domain == "uncovered.test" {
 			if err == nil {

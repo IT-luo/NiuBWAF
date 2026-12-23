@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -52,7 +53,7 @@ const defaultScanLimit = 16 << 10
 const maxScanLimit = 1 << 20
 
 // MaxUploadBodyMiB 仅用于管理员明确配置的上传接口。
-const MaxUploadBodyMiB = 64
+const MaxUploadBodyMiB = 512
 
 // SetScanLimit 设置请求体送检上限（字节），非正值回落默认值
 func (e *Engine) SetScanLimit(n int) {
@@ -420,6 +421,9 @@ type RequestInfo struct {
 	Proto    string
 	Headers  http.Header
 	Body     []byte
+	// For spooled multipart requests Body holds the semantic review prefix.
+	// Each inspection reads the complete file independently.
+	Upload *io.SectionReader
 }
 
 func (e *Engine) Detect(mode string, excl []Exclusion, r *RequestInfo) Result {
@@ -432,7 +436,7 @@ func (e *Engine) DetectUpload(mode string, excl []Exclusion, r *RequestInfo, lim
 
 func (e *Engine) detect(mode string, excl []Exclusion, r *RequestInfo, limit int, upload bool) Result {
 	body := r.Body
-	if len(body) > limit {
+	if len(body) > limit || (r.Upload != nil && r.Upload.Size() > int64(limit)) {
 		return Result{Blocked: true, Status: http.StatusRequestEntityTooLarge, Msg: "请求体超过完整检测上限"}
 	}
 	var w coraza.WAF
@@ -472,10 +476,21 @@ func (e *Engine) detect(mode string, excl []Exclusion, r *RequestInfo, limit int
 	if it := tx.ProcessRequestHeaders(); it != nil {
 		return finish(it, e.takeMatched(txID))
 	}
-	if len(body) > 0 {
-		if it, _, err := tx.WriteRequestBody(body); it != nil {
+	if len(body) > 0 || r.Upload != nil {
+		var it *types.Interruption
+		var n int
+		var err error
+		expected := len(body)
+		if r.Upload != nil {
+			expected = int(r.Upload.Size())
+			it, n, err = tx.ReadRequestBodyFrom(io.NewSectionReader(r.Upload, 0, r.Upload.Size()))
+		} else {
+			it, n, err = tx.WriteRequestBody(body)
+		}
+		if it != nil {
 			return finish(it, e.takeMatched(txID))
-		} else if err != nil {
+		}
+		if err != nil || n != expected {
 			e.takeMatched(txID)
 			return Result{Blocked: true, Status: http.StatusBadRequest, Msg: "请求体无法送检"}
 		}

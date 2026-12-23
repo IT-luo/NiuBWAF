@@ -4,12 +4,44 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"niubwaf/internal/programupdate"
 )
+
+func TestWindowsProgramUpdateRequiresNativeServiceForInstall(t *testing.T) {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		t.Skip("Windows x64 update capabilities")
+	}
+	a := fullTestAPI(t)
+	const publicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	handler := a.ProgramUpdateHandler("v1.5.4", false, publicKey, nil)
+	for _, asService := range []bool{false, true} {
+		if asService {
+			a.StartWindowsUpdate = func(_, _, _, _ string) error { return nil }
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
+		var result struct {
+			CanCheck        bool   `json:"can_check"`
+			CanInstall      bool   `json:"can_install"`
+			RestartRequired bool   `json:"restart_required"`
+			Reason          string `json:"reason"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != 200 || !result.CanCheck || result.CanInstall != asService || !result.RestartRequired {
+			t.Fatalf("native service=%v: status %d, response %s", asService, rec.Code, rec.Body)
+		}
+		if !asService && !strings.Contains(result.Reason, "service install") {
+			t.Fatalf("missing native service setup hint: %s", rec.Body)
+		}
+	}
+}
 
 func TestProgramUpdateReinstallInstance(t *testing.T) {
 	template, err := os.ReadFile("../../deploy/niubwaf-program-update@.service")
@@ -119,29 +151,81 @@ func TestProgramUpdatePersistsVerifiedFloorAndAuditsJob(t *testing.T) {
 func TestProgramUpdateStatusKeepsSuccessfulResult(t *testing.T) {
 	a := fullTestAPI(t)
 	const version = "v1.6.0"
-	job := programUpdateJob{Version: version, State: "succeeded", Account: "release-admin"}
-	if err := a.saveProgramUpdateJob(job, "程序升级结果"); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, current := range []string{version, "v1.5.0"} {
+	for _, tc := range []struct {
+		current, state string
+		age            time.Duration
+	}{
+		{version, "succeeded", 0},
+		{"v1.5.0", "verifying", 0},
+		{"v1.5.0", "version_mismatch", programUpdateObservationLimit + time.Minute},
+	} {
+		job := programUpdateJob{Source: "gitee", Version: version, State: "succeeded", Account: "release-admin", QueuedAt: time.Now().Add(-tc.age)}
+		if err := a.saveProgramUpdateJob(job, "程序升级结果"); err != nil {
+			t.Fatal(err)
+		}
+		handler := a.ProgramUpdateHandler(tc.current, false, "", nil)
 		rec := httptest.NewRecorder()
-		a.ProgramUpdateHandler(current, false, "", nil).ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
 		var response struct {
+			Pending    *programUpdateResult `json:"pending"`
 			LastResult *programUpdateResult `json:"last_result"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
-		want := current == version
-		if (response.LastResult != nil) != want {
-			t.Fatalf("current = %s, last result = %+v", current, response.LastResult)
+		result := response.LastResult
+		if tc.state == "verifying" {
+			result = response.Pending
 		}
-		if want && (response.LastResult.Version != version || response.LastResult.State != "succeeded") {
-			t.Fatalf("unexpected last result: %+v", response.LastResult)
+		if result == nil || result.Version != version || result.State != tc.state || strings.Contains(rec.Body.String(), job.Account) {
+			t.Fatalf("unexpected %s overview: %s", tc.state, rec.Body)
 		}
-		if strings.Contains(rec.Body.String(), job.Account) {
-			t.Fatal("job account leaked through update status")
+		poll := httptest.NewRecorder()
+		handler.ServeHTTP(poll, httptest.NewRequest("GET", "/api/program-update?source=gitee&version="+version, nil))
+		var running map[string]string
+		if err := json.Unmarshal(poll.Body.Bytes(), &running); err != nil || running["state"] != tc.state || running["current"] != tc.current {
+			t.Fatalf("unexpected %s result: %s (%v)", tc.state, poll.Body, err)
 		}
+	}
+}
+
+func TestProgramUpdateReportsActiveJobAndObservationWindow(t *testing.T) {
+	a := fullTestAPI(t)
+	handler := a.ProgramUpdateHandler("v1.5.0", false, "", nil)
+	job := programUpdateJob{Source: "github", Version: "v1.6.0", Account: "release-admin",
+		State: "queued", QueuedAt: time.Now().Add(-18 * time.Minute)}
+	for _, state := range []string{"queued", "rolled_back", "failed", "rollback_failed"} {
+		job.State = state
+		if err := a.saveProgramUpdateJob(job, "程序升级结果"); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
+		var response struct {
+			ObservationSeconds int                  `json:"observation_seconds"`
+			Pending            *programUpdateResult `json:"pending"`
+			LastResult         *programUpdateResult `json:"last_result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.ObservationSeconds != int(programUpdateObservationLimit/time.Second) || strings.Contains(rec.Body.String(), job.Account) {
+			t.Fatalf("unexpected status: %s", rec.Body)
+		}
+		if state == "queued" {
+			if response.Pending == nil || response.Pending.Version != job.Version || response.Pending.Source != job.Source || response.LastResult != nil {
+				t.Fatalf("missing ongoing job: %s", rec.Body)
+			}
+		} else if response.Pending != nil || response.LastResult == nil || response.LastResult.State != state {
+			t.Fatalf("missing final result: %s", rec.Body)
+		}
+	}
+	if err := a.Store.SetSetting(programUpdateJobSetting, "{"); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/program-update", nil))
+	if rec.Code != 503 {
+		t.Fatalf("unreadable job reported as idle: %d %s", rec.Code, rec.Body)
 	}
 }

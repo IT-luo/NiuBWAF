@@ -36,7 +36,7 @@ async function openSiteDiagnostics(site) {
     check_budget: '本次检查已达到时间上限',
   };
   const badge = status => {
-    const [label, tone] = Object.hasOwn(labels, status) ? labels[status] : labels.pending;
+    const [label, tone] = Object.prototype.hasOwnProperty.call(labels, status) ? labels[status] : labels.pending;
     return `<span class="ops-status ${tone}">${label}</span>`;
   };
   const title = (label, status) => `<div class="site-diagnostics-heading"><h4>${label}</h4>${badge(status)}</div>`;
@@ -45,7 +45,7 @@ async function openSiteDiagnostics(site) {
     return `<dt>${label}</dt><dd>${badge(item.matched ? 'verified' : 'failed')}
       ${item.status > 0 ? `HTTP ${esc(item.status)}` : ''}${item.origin_status > 0 ? ` · 源站 HTTP ${esc(item.origin_status)}` : ''}
       <div class="hint">${esc(inspectionTime(item.observed_at))}${item.request_id ? ` · ${esc(item.request_id)}` : ''}</div>
-      ${Object.hasOwn(reasons, item.reason) ? `<div class="hint">${reasons[item.reason]}</div>` : ''}</dd>`;
+      ${Object.prototype.hasOwnProperty.call(reasons, item.reason) ? `<div class="hint">${reasons[item.reason]}</div>` : ''}</dd>`;
   };
   const ingressStage = (label, ingress, note) => {
     let status = 'pending';
@@ -64,7 +64,7 @@ async function openSiteDiagnostics(site) {
   const originStage = (origins, count) => {
     const rows = origins.map(origin => `<tr><td><span class="mono">${esc(origin.url || '无有效地址')}</span>
       ${origin.checked_at ? `<div class="hint">${esc(inspectionTime(origin.checked_at))} · ${esc(origin.duration_ms)} ms</div>` : ''}
-      ${Object.hasOwn(reasons, origin.reason) ? `<div class="hint">${reasons[origin.reason]}</div>` : ''}</td>
+      ${Object.prototype.hasOwnProperty.call(reasons, origin.reason) ? `<div class="hint">${reasons[origin.reason]}</div>` : ''}</td>
       <td>${badge(origin.tcp)}</td><td>${badge(origin.tls)}</td><td>${originStatus(origin)}</td></tr>`).join('');
     return `<section class="ops-panel site-diagnostics-stage"><h4>源站连通性</h4>
       <p class="hint">由当前 WAF 节点向配置中的源站请求根路径，记录 TCP、TLS 和 HTTP 响应。</p>

@@ -11,6 +11,30 @@ import (
 	"time"
 )
 
+func TestFileLogRestartCleansInterruptedRotation(t *testing.T) {
+	dir := t.TempDir()
+	pending, err := os.CreateTemp(dir, ".segment-pending-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, ".segment-pending-notes")
+	if err := os.WriteFile(keep, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFileLog(dir, 64<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pending.Name()); !os.IsNotExist(err) {
+		t.Fatalf("interrupted rotation left a pending segment: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAttackLogsUseLocalFilesAndSurviveRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "niubwaf.db")
 	s, err := OpenWithLogStorage(path, LogStorageFile)

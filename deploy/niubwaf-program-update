@@ -30,7 +30,28 @@ for path in list(reversed(binary.parents)) + [binary]:
         raise SystemExit("Unsafe update executable or parent: " + str(path))
 PY
     staging=$(mktemp -d)
-    trap 'rm -f -- "$staging/key" "$staging/unit" "$staging/reload"; rmdir -- "$staging"' EXIT
+    setup_paths=( /etc/niubwaf/program-update.pub /etc/systemd/system/niubwaf-program-update@.service
+        /etc/systemd/system/niubwaf.service.d/50-program-update.conf /etc/systemd/system/niubwaf-program-update-dispatch.service
+        /etc/systemd/system/niubwaf-program-update-dispatch.timer /etc/systemd/system/niubwaf-program-update-recover.service )
+    setup_modified=false
+    cleanup_console_setup() {
+        local result=$? i
+        trap - EXIT
+        if (( result != 0 )) && [[ "$setup_modified" == true ]]; then
+            for i in "${!setup_paths[@]}"; do
+                if [[ -e "$staging/previous-$i" || -L "$staging/previous-$i" ]]; then
+                    cp -aT -- "$staging/previous-$i" "${setup_paths[i]}" || result=1
+                else
+                    rm -f -- "${setup_paths[i]}" || result=1
+                fi
+            done
+            systemctl daemon-reload || result=1
+        fi
+        rm -f -- "$staging/"* || result=1
+        rmdir -- "$staging" || result=1
+        exit "$result"
+    }
+    trap cleanup_console_setup EXIT
     if [[ "$#" == 2 ]]; then
         cat -- "$2" >"$staging/key"
     else
@@ -46,6 +67,13 @@ ExecReload=
 ExecReload=/bin/kill -HUP $MAINPID
 EOF
     install -d -m 0755 /etc/niubwaf /etc/systemd/system/niubwaf.service.d
+    for i in "${!setup_paths[@]}"; do
+        if [[ -e "${setup_paths[i]}" || -L "${setup_paths[i]}" ]]; then
+            [[ -f "${setup_paths[i]}" && ! -L "${setup_paths[i]}" ]] || { echo 'Unsafe console update configuration path' >&2; exit 1; }
+            cp -p -- "${setup_paths[i]}" "$staging/previous-$i"
+        fi
+    done
+    setup_modified=true
     install -m 0644 "$staging/key" /etc/niubwaf/program-update.pub
     install -m 0644 "$staging/unit" /etc/systemd/system/niubwaf-program-update@.service
     install -m 0644 "$staging/reload" /etc/systemd/system/niubwaf.service.d/50-program-update.conf
@@ -57,8 +85,20 @@ Description=Dispatch an explicitly requested NiuB WAF update
 Type=oneshot
 EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
 EnvironmentFile=-/etc/niubwaf/program-update.conf
-ExecStart=/bin/sh -c 'exec "$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}" program-update-dispatch'
+ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%/*}/.program-update; if [ -f "$$state/pending" ] && [ -x "$$state/recovery-executable" ]; then exec /usr/bin/systemctl --no-block start niubwaf-program-update-recover.service; fi; exec "$$binary" program-update-dispatch'
 TimeoutStartSec=15s
+UMask=0077
+EOF
+    cat > /etc/systemd/system/niubwaf-program-update-recover.service <<'EOF'
+[Unit]
+Description=Recover an interrupted NiuB WAF update
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
+EnvironmentFile=-/etc/niubwaf/program-update.conf
+ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%/*}/.program-update; if [ -f "$$state/pending" ]; then exec "$$state/recovery-executable" program-update --recover; fi'
+TimeoutStartSec=22min
 UMask=0077
 EOF
     cat > /etc/systemd/system/niubwaf-program-update-dispatch.timer <<'EOF'
@@ -73,12 +113,12 @@ AccuracySec=1s
 [Install]
 WantedBy=timers.target
 EOF
-    chmod 0644 /etc/systemd/system/niubwaf-program-update-dispatch.{service,timer}
+    chmod 0644 /etc/systemd/system/niubwaf-program-update-dispatch.{service,timer} /etc/systemd/system/niubwaf-program-update-recover.service
     systemctl daemon-reload
     systemctl enable --now niubwaf-program-update-dispatch.timer
     exit
-elif [[ "$#" -gt 1 || ( "$#" -eq 1 && "$mode" != --check && "$mode" != --enable && "$mode" != --disable && "$mode" != --bootstrap ) ]]; then
-    echo 'Usage: niubwaf program-update [--check | --enable | --disable | --bootstrap]' >&2
+elif [[ "$#" -gt 1 || ( "$#" -eq 1 && "$mode" != --check && "$mode" != --enable && "$mode" != --disable && "$mode" != --bootstrap && "$mode" != --recover ) ]]; then
+    echo 'Usage: niubwaf program-update [--check | --enable | --disable | --bootstrap | --recover]' >&2
     exit 2
 fi
 
@@ -184,11 +224,12 @@ PY
 
 install -d -m 0700 -- "$state"
 exec 9>"$state/lock"
-flock -n 9 || { echo 'An update is already running'; exit 1; }
+flock -n 9 || { [[ "$mode" == --recover ]] && exit 0; echo 'An update is already running'; exit 1; }
 candidate="$state/candidate"
 backup="$state/previous-binary"
 pending="$state/pending"
 restore="$state/restore"
+restore_database_pending="$state/restore-database"
 
 console_get() { curl -kfSs --noproxy '*' --max-time 3 "$console$1"; }
 
@@ -316,7 +357,7 @@ verify_worker() {
 
 check_retiring_capacity() {
     local headers
-    headers=$(curl -kSs --noproxy '*' --max-time 3 -D - -o /dev/null "$console/_niubwaf/health") || return 1
+    headers=$(curl -kfSs --noproxy '*' --max-time 3 -D - -o /dev/null "$console/_niubwaf/health") || return 1
     if grep -qi $'^X-NiuBWAF-Retiring-Limit-Reached: true\r$' <<< "$headers"; then
         echo 'Hot upgrade deferred: wait for retiring worker connections to drain' >&2
         return 1
@@ -326,33 +367,110 @@ check_retiring_capacity() {
 # Linux allows 90s for Ready + Activate. Allow another 30s for health probes.
 worker_health_seconds=120
 
-restore_previous() {
-    local old_version
-    old_version=$(cat -- "$pending") || return 1
-    echo 'Restoring previous NiuB WAF binary' >&2
-    cp -p -- "$backup" "$restore" &&
-        mv -fT -- "$restore" "$binary" &&
-        sync -f "$binary" &&
-        systemctl restart "$unit" &&
-        systemctl is-active --quiet "$unit" || return 1
+wait_for_restored_worker() {
+    local old_version="$1" restored_worker
     local deadline=$((SECONDS + worker_health_seconds))
     while (( SECONDS < deadline )); do
-        if [[ "$(console_get /_niubwaf/health 2>/dev/null)" == "$old_version" ]]; then
-            rm -f -- "$pending" && sync -f "$state"
-            return $?
-        fi
-        local restored_worker
-        if [[ "$old_version" == v1.5.0 ]] &&
-           pid=$(systemctl show "$unit" -p MainPID --value) &&
-           restored_worker=$(active_worker) &&
-           [[ "/proc/$restored_worker/exe" -ef "$binary" ]] &&
-           console_get / >/dev/null; then
-            rm -f -- "$pending" && sync -f "$state"
-            return $?
+        if pid=$(systemctl show "$unit" -p MainPID --value) && [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+           { verify_worker "$old_version" "" ||
+             { [[ "$old_version" == v1.5.0 ]] && restored_worker=$(active_worker) &&
+               [[ "/proc/$restored_worker/exe" -ef "$binary" ]] && console_get / >/dev/null; }; }; then
+            return 0
         fi
         sleep 1
     done
     return 1
+}
+
+legacy_database_requires_restore() {
+    [[ "$1" =~ ^v1[.]5[.][0-4]$ ]] || return 1
+    python3 -I - "$db" <<'PY'
+import sqlite3
+import json
+import sys
+from contextlib import closing
+from pathlib import Path
+
+with closing(sqlite3.connect(Path(sys.argv[1]).resolve(strict=True).as_uri()+'?mode=ro', uri=True)) as db:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'sites' in tables and db.execute("SELECT 1 FROM sites WHERE upstream LIKE 'static://%' LIMIT 1").fetchone():
+        raise SystemExit(0)
+    for table, column, incompatible in (
+        ('custom_rules', 'conditions', lambda item: item.get('field') == 'city'),
+        ('site_upload_policies', 'policies', lambda item: item.get('max_body_mib', 0) > 64),
+    ):
+        if table in tables:
+            for (raw,) in db.execute(f'SELECT {column} FROM {table}'):
+                if any(isinstance(item, dict) and incompatible(item) for item in json.loads(raw or '[]')):
+                    raise SystemExit(0)
+    raise SystemExit(1)
+PY
+}
+
+restore_previous_database() {
+    local displaced
+    if [[ ! -f "$restore_database_pending" ]]; then
+        printf 'failed-%s-%s.db\n' "$(date +%s)" "$$" >"$restore_database_pending" && sync -f "$state" || return 1
+    fi
+    displaced=$(cat -- "$restore_database_pending") || return 1
+    [[ "$displaced" =~ ^failed-[0-9]+-[0-9]+[.]db$ ]] || return 1
+    systemctl stop "$unit" || return 1
+    echo "Restoring the pre-upgrade database; retaining displaced data as $state/$displaced" >&2
+    python3 -I - "$state/previous.db" "$db" "$state/$displaced" <<'PY' || return 1
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+snapshot, live, displaced = map(Path, sys.argv[1:])
+def readonly(path):
+    return sqlite3.connect(path.resolve(strict=True).as_uri()+'?mode=ro', uri=True, timeout=10)
+
+def check(connection):
+    if connection.execute('PRAGMA quick_check').fetchone() != ('ok',):
+        raise ValueError('Database integrity check failed')
+
+with closing(readonly(snapshot)) as source, closing(sqlite3.connect(live.resolve(strict=True).as_uri()+'?mode=rw', uri=True, timeout=10)) as dest:
+    check(source)
+    if not displaced.exists():
+        temporary = displaced.with_suffix('.next')
+        temporary.unlink(missing_ok=True)
+        with closing(sqlite3.connect(temporary)) as saved:
+            dest.backup(saved)
+            check(saved)
+        with temporary.open('rb') as data:
+            os.fsync(data.fileno())
+        temporary.replace(displaced)
+        directory = os.open(displaced.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    else:
+        with closing(readonly(displaced)) as saved:
+            check(saved)
+    dest.execute('PRAGMA synchronous=FULL')
+    source.backup(dest)
+    check(dest)
+PY
+    rm -f -- "$restore_database_pending" && sync -f "$state"
+}
+
+restore_previous() {
+    local old_version restored_data=false
+    old_version=$(cat -- "$pending") || return 1
+    echo 'Restoring previous NiuB WAF binary' >&2
+    cp -p -- "$backup" "$restore" && mv -fT -- "$restore" "$binary" && sync -f "$binary" || return 1
+    if [[ -f "$restore_database_pending" ]] || legacy_database_requires_restore "$old_version"; then
+        restore_previous_database || return 1
+        restored_data=true
+    fi
+    if ! { systemctl restart "$unit" && wait_for_restored_worker "$old_version"; }; then
+        [[ "$restored_data" == false ]] || return 1
+        restore_previous_database && systemctl start "$unit" && wait_for_restored_worker "$old_version" || return 1
+    fi
+    rm -f -- "$pending" && sync -f "$state"
 }
 
 if [[ -f "$pending" ]]; then
@@ -361,8 +479,11 @@ if [[ -f "$pending" ]]; then
         exit 1
     fi
     restore_previous || { echo 'Recovery failed; backup retained' >&2; exit 21; }
+    rm -f -- "$state/recovery-executable"
+    [[ "$mode" == --recover ]] && exit 0
     exit 20
 fi
+[[ "$mode" != --recover ]] || exit 0
 
 systemctl is-active --quiet "$unit"
 [[ "$(systemctl show "$unit" -p CanReload --value)" == yes ]]
@@ -405,7 +526,6 @@ if [[ -n "$canary_host" ]]; then
 fi
 fetch_binary=$binary
 if [[ "$mode" == --bootstrap ]]; then
-    # The signed target manifest authorizes source-version compatibility below.
     [[ "$current" =~ ^v(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})$ && -x "${NIUB_UPDATE_BOOTSTRAP_EXECUTABLE:-}" && -n "${NIUB_UPDATE_EMBEDDED_PUBLIC_KEY:-}" ]] ||
         { echo 'Bootstrap requires a running stable hot-upgrade worker and a signed target release' >&2; exit 1; }
     fetch_binary=$NIUB_UPDATE_BOOTSTRAP_EXECUTABLE
@@ -430,7 +550,7 @@ if [[ -z "$version" ]]; then
     [[ -z "$expected" ]]
     exit
 fi
-trap 'rm -f -- "$candidate" "$restore" "$state/database.next" "$state/binary.next" "$state/bootstrap.pub"' EXIT
+trap 'rm -f -- "$candidate" "$restore" "$state/database.next" "$state/binary.next" "$state/recovery.next" "$state/bootstrap.pub"' EXIT
 [[ "$("$candidate" -version)" == "NiuB WAF $version" ]]
 console_get / >/dev/null
 verify_forwarding_canary || { echo 'Current worker did not pass the forwarding canary' >&2; exit 1; }
@@ -451,6 +571,8 @@ with closing(sqlite3.connect(Path(source).resolve().as_uri()+'?mode=ro',uri=True
 PY
 mv -fT -- "$state/binary.next" "$backup"
 mv -fT -- "$state/database.next" "$state/previous.db"
+cp -p -- "$candidate" "$state/recovery.next"
+mv -fT -- "$state/recovery.next" "$state/recovery-executable"
 sync -f "$state"
 
 finish() {
@@ -465,6 +587,7 @@ finish() {
         fi
     fi
     rm -f -- "$candidate" "$restore" "$state/bootstrap.pub"
+    [[ -f "$pending" ]] || rm -f -- "$state/recovery-executable"
     exit "$result"
 }
 trap finish EXIT
@@ -490,12 +613,10 @@ while (( SECONDS < deadline )); do
     { [[ "$probe_https" == 0 ]] || proxy_probe "$proxy_https/"; } &&
     { [[ -z "$canary_host" ]] || [[ ! -e "/proc/$worker" ]]; } &&
     verify_forwarding_canary; then
-        # Refresh the privileged dispatcher and unit templates from the verified
-        # release before declaring success (including bootstrap and timer runs).
-        NIUB_UPDATE_BINARY="$binary" "$binary" program-update --setup-console || {
+        if [[ "$unit" == niubwaf.service ]] && ! NIUB_UPDATE_BINARY="$binary" "$binary" program-update --setup-console; then
             echo 'Console update setup failed; rolling back the program update' >&2
             exit 1
-        }
+        fi
         rm -f -- "$pending"
         sync -f "$state"
         printf 'NiuB WAF %s is active\n' "$version"

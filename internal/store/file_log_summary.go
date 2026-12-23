@@ -71,7 +71,7 @@ func addFileAttackScore(scores map[string]IPScore, item *AttackLog) {
 		return
 	}
 	switch item.Action {
-	case "waf", "resp", "cc", "semantic":
+	case "waf", "resp", "semantic":
 	default:
 		return
 	}

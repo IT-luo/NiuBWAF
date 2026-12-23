@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	"niubwaf/internal/service"
 	"niubwaf/internal/store"
@@ -56,7 +56,7 @@ func (a *API) listBackups(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "读取备份列表失败")
 		return
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	slices.Reverse(names)
 	out := []map[string]any{}
 	for _, n := range names {
 		info, err := os.Stat(filepath.Join(dir, n))

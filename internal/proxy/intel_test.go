@@ -29,7 +29,6 @@ func TestIDCTrieLongestMatch(t *testing.T) {
 		}
 	}
 }
-
 func TestIDCMatchFamilyIsolation(t *testing.T) {
 	entries := parseIDCLines("0.0.0.0/1|AWS\n2001:db8::/32|GCP\n")
 	root4, root6, _ := buildIDCTries(entries)

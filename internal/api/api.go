@@ -53,6 +53,7 @@ type API struct {
 	Inspector           Inspector
 	GeoDiscover         func(context.Context) error
 	ProgramUpdate       http.Handler
+	StartWindowsUpdate  func(source, target, digest, resultPath string) error
 	GeoInstall          func(context.Context, geodata.Selection) (geodata.Selection, error)
 	AdminTLS            bool   // 管理台是否运行于 TLS，决定会话 Cookie 的 Secure 标志
 	DataDir             string // 数据目录，用于数据库热备份
@@ -930,6 +931,10 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		res := a.Proxy.AlertTest()
 		a.audit(r, "测试告警通知", strings.Join(keysOf(res), ","))
 		writeJSON(w, res)
+	case path == "/api/logs/cc-ban" && r.Method == "GET":
+		a.activeSiteCCBans(w, r)
+	case path == "/api/logs/cc-ban" && r.Method == "DELETE":
+		a.unbanSiteCC(w, r)
 	case path == "/api/reputation" && r.Method == "GET":
 		list, err := a.Store.ListReputation(200)
 		if err != nil {
@@ -1103,12 +1108,15 @@ func siteForConsole(site store.Site, tlsConfigured bool) consoleSite {
 func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 	var input struct {
 		store.Site
-		AuthPass        string          `json:"auth_pass"`
-		CertPEM         string          `json:"cert_pem"`
-		KeyPEM          string          `json:"key_pem"`
-		ClearTLS        bool            `json:"clear_tls"`
-		ReplaceUpstream bool            `json:"replace_upstream"`
-		Revision        json.RawMessage `json:"revision"`
+		CCAutoBan       *store.CCAutoBan `json:"cc_auto_ban"`
+		DomainAliases   *string          `json:"domain_aliases"`
+		PreserveHost    *bool            `json:"preserve_host"`
+		AuthPass        string           `json:"auth_pass"`
+		CertPEM         string           `json:"cert_pem"`
+		KeyPEM          string           `json:"key_pem"`
+		ClearTLS        bool             `json:"clear_tls"`
+		ReplaceUpstream bool             `json:"replace_upstream"`
+		Revision        json.RawMessage  `json:"revision"`
 	}
 	if !decodeJSON(w, r, &input, jsonBodyLimit) {
 		return
@@ -1119,7 +1127,42 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 		writeErr(w, http.StatusBadRequest, "站点版本无效，请刷新站点列表后重新编辑")
 		return
 	}
-	s.Domain = strings.ToLower(strings.TrimSpace(s.Domain))
+	s.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s.Domain)), ".")
+	if strings.HasSuffix(s.Domain, ".") {
+		writeErr(w, http.StatusBadRequest, "站点域名无效")
+		return
+	}
+	var previous *store.Site
+	if id != 0 {
+		var readErr error
+		previous, readErr = a.Store.GetSite(id)
+		if errors.Is(readErr, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "站点不存在")
+			return
+		}
+		if readErr != nil {
+			writeErr(w, http.StatusInternalServerError, "读取站点失败")
+			return
+		}
+		s.DomainAliases = previous.DomainAliases
+		s.CCAutoBan = previous.CCAutoBan
+	}
+	if input.CCAutoBan != nil {
+		s.CCAutoBan = *input.CCAutoBan
+	}
+	if err := s.CCAutoBan.Validate(s.CCRate); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if input.DomainAliases != nil {
+		s.DomainAliases = *input.DomainAliases
+	}
+	domainAliases, aliasErr := store.NormalizeDomainAliases(s.Domain, s.DomainAliases)
+	if aliasErr != nil {
+		writeErr(w, http.StatusBadRequest, aliasErr.Error())
+		return
+	}
+	s.DomainAliases = domainAliases
 	s.AuthPass = input.AuthPass
 	s.CertPEM = strings.TrimSpace(input.CertPEM)
 	s.KeyPEM = strings.TrimSpace(input.KeyPEM)
@@ -1129,10 +1172,16 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	upstream, err := store.NormalizeUpstreams(s.Upstream)
 	if err != nil {
-		writeErr(w, 400, "上游地址须为 HTTP 或 HTTPS URL（多个用逗号分隔），不允许包含凭据、查询参数或片段")
+		writeErr(w, 400, "请输入不含凭据、查询参数或片段的 HTTP/HTTPS 上游地址，或选择有效的静态网站目录。")
 		return
 	}
 	s.Upstream = upstream
+	if input.PreserveHost != nil {
+		s.PreserveHost = *input.PreserveHost
+	}
+	if _, static := store.StaticSiteFolder(s.Upstream); static {
+		s.PreserveHost = false
+	}
 	if input.ClearTLS && (s.CertPEM != "" || s.KeyPEM != "") {
 		writeErr(w, 400, "不能同时上传和移除证书")
 		return
@@ -1142,7 +1191,7 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 		return
 	}
 	if s.CertPEM != "" {
-		if err := validateSiteCertificate(s.CertPEM, s.KeyPEM, s.Domain); err != nil {
+		if err := validateSiteCertificate(s.CertPEM, s.KeyPEM, s.Domains()...); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1172,15 +1221,6 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 		action = "修改站点"
 		replaceTLS := input.ClearTLS || tlsConfigured
 		const conflict = "站点已更改，本次修改未保存。请刷新站点列表，重新打开并核对修改后再保存。"
-		previous, readErr := a.Store.GetSite(id)
-		if errors.Is(readErr, sql.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "站点不存在")
-			return
-		}
-		if readErr != nil {
-			writeErr(w, http.StatusInternalServerError, "读取站点失败")
-			return
-		}
 		if expected != 0 && previous.Revision != expected {
 			writeErr(w, http.StatusConflict, conflict)
 			return
@@ -1188,8 +1228,8 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 		visible, redacted := store.DisplayUpstreams(previous.Upstream)
 		keepUpstream := !input.ReplaceUpstream && redacted && visible == s.Upstream
 		if !replaceTLS {
-			if !strings.EqualFold(strings.TrimSpace(previous.Domain), s.Domain) && previous.CertPEM != "" && previous.KeyPEM != "" {
-				if err := validateSiteCertificate(previous.CertPEM, previous.KeyPEM, s.Domain); err != nil {
+			if (!strings.EqualFold(strings.TrimSpace(previous.Domain), s.Domain) || previous.DomainAliases != s.DomainAliases) && previous.CertPEM != "" && previous.KeyPEM != "" {
+				if err := validateSiteCertificate(previous.CertPEM, previous.KeyPEM, s.Domains()...); err != nil {
 					writeErr(w, http.StatusBadRequest, "请替换或移除原站点证书: "+err.Error())
 					return
 				}
@@ -1199,6 +1239,15 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 		}
 		err = a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error {
 			var err error
+			if input.PreserveHost == nil {
+				if _, static := store.StaticSiteFolder(s.Upstream); !static {
+					current, err := edit.GetSite(id)
+					if err != nil {
+						return err
+					}
+					s.PreserveHost = current.PreserveHost
+				}
+			}
 			tlsConfigured, err = edit.UpdateSiteIfRevision(&s, replaceTLS, keepUpstream, previous, expected)
 			return err
 		})
@@ -1216,7 +1265,7 @@ func (a *API) saveSite(w http.ResponseWriter, r *http.Request, id int64) {
 	writeJSON(w, siteForConsole(s, tlsConfigured))
 }
 
-func validateSiteCertificate(cert, key, domain string) error {
+func validateSiteCertificate(cert, key string, domains ...string) error {
 	pair, err := tls.X509KeyPair([]byte(cert), []byte(key))
 	if err != nil {
 		return fmt.Errorf("证书或私钥无效: %w", err)
@@ -1228,8 +1277,10 @@ func validateSiteCertificate(cert, key, domain string) error {
 			return errors.New("无法解析站点证书")
 		}
 	}
-	if err := leaf.VerifyHostname(domain); err != nil {
-		return fmt.Errorf("证书未覆盖站点域名 %s", domain)
+	for _, domain := range domains {
+		if err := leaf.VerifyHostname(domain); err != nil {
+			return fmt.Errorf("证书未覆盖站点域名 %s", domain)
+		}
 	}
 	return nil
 }
@@ -1360,11 +1411,12 @@ func (a *API) logs(w http.ResponseWriter, r *http.Request) {
 	if size < 1 || size > 200 {
 		size = 20
 	}
-	query := a.Store.QueryLogs
-	if q.Get("attack_only") == "1" {
-		query = a.Store.QueryAttackLogs
+	from, to := q.Get("from"), q.Get("to")
+	if !validLogRange(from, to) {
+		writeErr(w, http.StatusBadRequest, "日志时间范围无效")
+		return
 	}
-	list, total, err := query(q.Get("ip"), q.Get("domain"), q.Get("action"), size, (page-1)*size)
+	list, total, err := a.Store.QueryLogsInRange(q.Get("ip"), q.Get("domain"), q.Get("action"), from, to, size, (page-1)*size, q.Get("attack_only") == "1")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1460,6 +1512,19 @@ func (a *API) clearLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 // exportCSV 流式导出：逐行写入响应，不把结果集全量载入内存
+func validLogRange(from, to string) bool {
+	for _, value := range []string{from, to} {
+		if value == "" {
+			continue
+		}
+		parsed, err := time.Parse(time.DateTime, value)
+		if err != nil || parsed.Format(time.DateTime) != value {
+			return false
+		}
+	}
+	return from == "" || to == "" || from <= to
+}
+
 func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 	const maxLogExports = 2
 	if a.logExports.Add(1) > maxLogExports {
@@ -1476,6 +1541,11 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 	nextProgress := time.Now().Add(time.Second)
 	q := r.URL.Query()
 	ip, domain, action := q.Get("ip"), q.Get("domain"), q.Get("action")
+	from, to := q.Get("from"), q.Get("to")
+	if !validLogRange(from, to) {
+		writeErr(w, http.StatusBadRequest, "日志时间范围无效")
+		return
+	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename=niubwaf-attack-logs.csv")
 	output := &csvExportWriter{writer: w, controller: http.NewResponseController(w)}
@@ -1495,7 +1565,7 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 			nextProgress = now.Add(time.Second)
 		}
 	}
-	err := a.Store.EachLogWithProgress(ctx, ip, domain, action, scanProgress, func(l *store.AttackLog) error {
+	err := a.Store.EachLogInRange(ctx, ip, domain, action, from, to, scanProgress, func(l *store.AttackLog) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

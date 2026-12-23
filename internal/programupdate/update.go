@@ -32,6 +32,7 @@ var stable = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type releaseManifest struct {
+	Platform       string    `json:"platform,omitempty"`
 	Version        string    `json:"version"`
 	SHA256         string    `json:"sha256"`
 	Sequence       uint64    `json:"sequence"`
@@ -174,8 +175,13 @@ func generateKeyFiles(prefix string) error {
 }
 
 func signRelease(version, archive, keyPath, from string, sequence uint64, validFor time.Duration) error {
-	if filepath.Base(archive) != archiveName(version) {
-		return errors.New("unexpected Linux archive name")
+	metadata, platform := manifestName, ""
+	switch filepath.Base(archive) {
+	case archiveName(version):
+	case windowsArchiveName(version):
+		metadata, platform = windowsManifestName, "windows-amd64"
+	default:
+		return errors.New("unexpected release archive name")
 	}
 	key, err := readBase64File(keyPath, ed25519.PrivateKeySize)
 	if err != nil {
@@ -195,7 +201,7 @@ func signRelease(version, archive, keyPath, from string, sequence uint64, validF
 		return errors.New("invalid Linux archive size")
 	}
 	issued := time.Now().UTC().Truncate(time.Second)
-	m := releaseManifest{Version: version, SHA256: hex.EncodeToString(hash.Sum(nil)), Sequence: sequence,
+	m := releaseManifest{Platform: platform, Version: version, SHA256: hex.EncodeToString(hash.Sum(nil)), Sequence: sequence,
 		IssuedAt: issued, ExpiresAt: issued.Add(validFor)}
 	if from != "" {
 		m.HotUpgradeFrom = strings.Split(from, ",")
@@ -207,7 +213,7 @@ func signRelease(version, archive, keyPath, from string, sequence uint64, validF
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(filepath.Dir(archive), manifestName)
+	target := filepath.Join(filepath.Dir(archive), metadata)
 	if err := os.WriteFile(target, body, 0644); err != nil {
 		return err
 	}
@@ -269,6 +275,9 @@ func ConsoleKey(path, embedded string) (ed25519.PublicKey, error) {
 	public, err := base64.StdEncoding.DecodeString(embedded)
 	if err != nil || len(public) != ed25519.PublicKeySize {
 		return nil, ErrBuildKey
+	}
+	if path == "" {
+		return public, nil
 	}
 	installed, err := readBase64File(path, ed25519.PublicKeySize)
 	if err != nil {

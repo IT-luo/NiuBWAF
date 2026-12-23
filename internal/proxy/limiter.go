@@ -3,6 +3,7 @@ package proxy
 import (
 	"container/list"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,12 +21,19 @@ type limiterShard struct {
 	shields       map[string]*list.Element
 	observing     list.List
 	activeShields list.List
+	ccBans        map[ccBanKey]*ccBanState
+	activeCCBans  map[ccBanAddress]ccActiveBan
+	ccBanTracking list.List
+	ccBanWriteMu  sync.Mutex // Orders durable mutations and their cache updates.
 }
 
 // Limiter 分片令牌桶限流器：key 按 FNV-1a 哈希散列到独立分片，各自持锁，
 // 避免单一全局互斥锁在高并发下成为串行化瓶颈。
 type Limiter struct {
-	shards [limiterShards]limiterShard
+	shards        [limiterShards]limiterShard
+	ccBansMu      sync.RWMutex // Serializes durable snapshots with activations and releases.
+	ccBanRevision atomic.Int64
+	ccActiveCount atomic.Int64
 }
 
 func NewLimiter() *Limiter {
@@ -87,6 +95,18 @@ func (l *Limiter) gc() {
 		for k, b := range sh.buckets {
 			if b.last.Before(cutoff) {
 				delete(sh.buckets, k)
+			}
+		}
+		for key, state := range sh.ccBans {
+			if key.policy.retired.Load() || (!state.until.IsZero() && !now.Before(state.until)) ||
+				(len(state.window) > 0 && state.window[len(state.window)-1].Before(cutoff)) {
+				sh.removeCCBan(key, state)
+			}
+		}
+		for key, ban := range sh.activeCCBans {
+			if !now.Before(ban.until) {
+				delete(sh.activeCCBans, key)
+				l.ccActiveCount.Add(-1)
 			}
 		}
 		for _, item := range sh.shields {

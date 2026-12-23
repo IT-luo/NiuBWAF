@@ -184,3 +184,23 @@ func TestGeoIPDataStatusLoadedSourcesAndTimes(t *testing.T) {
 		t.Fatalf("empty GeoIP DataStatus = %+v", got)
 	}
 }
+
+func TestGeoAllowListRejectsUnknownCountryWhenDatabaseIsLoaded(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dbip-country-lite.mmdb"), buildTestMMDB(0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := NewGeoIP(dir)
+	t.Cleanup(g.CloseMMDB)
+	if !g.Available() {
+		t.Fatal("test country database was not loaded")
+	}
+
+	const ip = "192.0.2.10" // The metadata-only test database has no country records.
+	if g.Check(ip, "allow", "CN") {
+		t.Fatal("allow mode must reject an IP whose country is unknown")
+	}
+	if !g.Check(ip, "block", "CN") {
+		t.Fatal("block mode should continue to allow an IP whose country is unknown")
+	}
+}

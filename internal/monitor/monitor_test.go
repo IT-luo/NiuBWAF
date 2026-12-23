@@ -240,6 +240,42 @@ func TestCertificateNotificationLifecycle(t *testing.T) {
 	}
 }
 
+func TestAlertStateRetriesAfterTransientWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	st := openMonitorStore(t, dir)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	cfg := baseMonitorConfig(st, dir, &now)
+	notifier := newFakeNotifier()
+	cfg.Notifier = notifier
+	if err := st.SetSetting("alert_enabled", "on"); err != nil {
+		t.Fatal(err)
+	}
+	m := newTestMonitor(t, cfg)
+	// Simulate a failed state write after the missing-backup alert was delivered.
+	if _, err := st.DB.Exec(`CREATE TRIGGER fail_alert_write BEFORE INSERT ON settings
+		WHEN NEW.key = 'inspect_alert_state'
+		BEGIN SELECT RAISE(ABORT, 'transient write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	m.Run(t.Context())
+	if got := m.Snapshot().Errors; len(got) != 1 || got[0].Source != "state" {
+		t.Fatalf("expected a state write error, got %v", got)
+	}
+	if _, err := st.DB.Exec("DROP TRIGGER fail_alert_write"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	m.Run(t.Context())
+	if got := m.Snapshot().Errors; len(got) != 0 {
+		t.Fatalf("unexpected error after recovery: %v", got)
+	}
+	restarted := newTestMonitor(t, cfg)
+	restarted.Run(t.Context())
+	if calls := notifier.Calls(); len(calls) != 1 || calls[0].event != "monitor.backup_stale" {
+		t.Fatalf("expected one delivery across recovery and restart, got %v", calls)
+	}
+}
+
 func TestAlertEnabledAndNoChannelDoNotSkipInspection(t *testing.T) {
 	t.Run("alert enabled only controls delivery", func(t *testing.T) {
 		dir := t.TempDir()

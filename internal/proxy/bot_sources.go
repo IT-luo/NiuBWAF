@@ -81,15 +81,19 @@ func (c *crawlerVerifier) fetchRanges(address string) ([]netip.Prefix, error) {
 var errCrawlerFeed = errors.New("无有效爬虫来源网段")
 
 func parseCrawlerRanges(r io.Reader) ([]netip.Prefix, error) {
+	const maxFeedBytes = 256 << 10
 	var data struct {
 		Prefixes []struct {
 			IPv4 string `json:"ipv4Prefix"`
 			IPv6 string `json:"ipv6Prefix"`
 		}
 	}
-	payload, err := io.ReadAll(io.LimitReader(r, 256<<10))
+	payload, err := io.ReadAll(io.LimitReader(r, maxFeedBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(payload) > maxFeedBytes {
+		return nil, errCrawlerFeed
 	}
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return nil, err

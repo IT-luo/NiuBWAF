@@ -7,9 +7,43 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestBackupRetentionAfterTimezoneChange(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	local := time.FixedZone("UTC+8", 8*60*60)
+	var names []string
+	for i := range 8 {
+		created := start.Add(time.Duration(i) * time.Minute)
+		label := created
+		if i < 6 {
+			label = created.In(local)
+		}
+		name := "niubwaf-" + label.Format("20060102-150405") + ".db"
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("snapshot"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, created, created); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if err := pruneBackups(dir, names[7]); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := BackupNames(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(kept, names[1:]) {
+		t.Fatalf("kept %v, want the seven most recent snapshots %v", kept, names[1:])
+	}
+}
 
 func TestBackupInterruptedWriter(t *testing.T) {
 	const childDir = "NIUBWAF_TEST_PENDING_BACKUP_DIR"

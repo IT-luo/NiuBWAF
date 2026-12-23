@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"niubwaf/internal/statefile"
 )
@@ -73,16 +77,7 @@ func (s *Store) backupLocked(dest string) error {
 }
 
 func verifyBackup(path string) error {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	uriPath := filepath.ToSlash(absolute)
-	if !strings.HasPrefix(uriPath, "/") {
-		uriPath = "/" + uriPath
-	}
-	uri := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := openSnapshotDatabase(path, "ro")
 	if err != nil {
 		return err
 	}
@@ -95,6 +90,99 @@ func verifyBackup(path string) error {
 		return fmt.Errorf("备份完整性检查失败: %s", result)
 	}
 	return nil
+}
+
+func openSnapshotDatabase(path, mode string) (*sql.DB, error) {
+	uri, err := snapshotDatabaseURI(path, mode)
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", uri)
+}
+
+func snapshotDatabaseURI(path, mode string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	uriPath := filepath.ToSlash(absolute)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	uri := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=" + mode + "&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)"}
+	return uri.String(), nil
+}
+
+// SnapshotDatabase captures a database without starting the store or migrating it.
+func SnapshotDatabase(source, dest string) error {
+	db, err := openSnapshotDatabase(source, "ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return (&Store{DB: db}).Backup(dest)
+}
+
+// RestoreDatabase restores a verified snapshot while the service is stopped.
+// Keep a verified copy of the displaced state. SQLite applies the restored
+// pages transactionally, including when the live database uses WAL.
+func RestoreDatabase(live, snapshot, preserved string) error {
+	for _, path := range []string{live, snapshot, preserved} {
+		if path == "" {
+			return errors.New("database and backup paths are required")
+		}
+	}
+	liveInfo, err := os.Stat(live)
+	if err != nil {
+		return err
+	}
+	snapshotInfo, err := os.Stat(snapshot)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(liveInfo, snapshotInfo) {
+		return errors.New("cannot restore the live database into itself")
+	}
+	if err := verifyBackup(snapshot); err != nil {
+		return err
+	}
+	if info, err := os.Stat(preserved); errors.Is(err, os.ErrNotExist) {
+		if err := SnapshotDatabase(live, preserved); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if os.SameFile(info, liveInfo) || os.SameFile(info, snapshotInfo) {
+		return errors.New("recovery copy must use a separate file")
+	} else if err := verifyBackup(preserved); err != nil {
+		return err
+	}
+	source, err := snapshotDatabaseURI(snapshot, "ro")
+	if err != nil {
+		return err
+	}
+	db, err := openSnapshotDatabase(live, "rw")
+	if err != nil {
+		return err
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return errors.Join(err, db.Close())
+	}
+	err = conn.Raw(func(driver any) error {
+		restore, err := driver.(interface {
+			NewRestore(string) (*sqlite.Backup, error)
+		}).NewRestore(source)
+		if err != nil {
+			return err
+		}
+		_, err = restore.Step(-1)
+		return errors.Join(err, restore.Finish())
+	})
+	if err := errors.Join(err, conn.Close(), db.Close()); err != nil {
+		return err
+	}
+	return verifyBackup(live)
 }
 
 // CreateBackup serializes publication and retention across workers.
@@ -141,7 +229,8 @@ func pruneBackups(dir, latest string) error {
 	return nil
 }
 
-// BackupNames lists published snapshots in filename order.
+// BackupNames lists published snapshots oldest first. The local time in a
+// filename can move backwards on a time zone change or daylight saving shift.
 func BackupNames(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -151,11 +240,25 @@ func BackupNames(dir string) ([]string, error) {
 		return nil, err
 	}
 	var names []string
+	modified := make(map[string]time.Time)
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.Type().IsRegular() && strings.HasPrefix(name, "niubwaf-") && strings.HasSuffix(name, ".db") {
-			names = append(names, name)
+		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "niubwaf-") || !strings.HasSuffix(name, ".db") {
+			continue
 		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Another worker pruned it while the console was listing backups.
+		}
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+		modified[name] = info.ModTime()
 	}
+	// Keep ReadDir's filename order as a tie-breaker on coarse filesystems.
+	slices.SortStableFunc(names, func(a, b string) int {
+		return modified[a].Compare(modified[b])
+	})
 	return names, nil
 }

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -255,19 +254,7 @@ func fullTestAPI(t *testing.T) *API {
 	if err != nil {
 		t.Fatalf("引擎初始化失败: %v", err)
 	}
-	// Fixtures use only embedded intelligence, without public network requests.
-	intelCtx, cancelIntel := context.WithCancel(context.Background())
-	cancelIntel()
-	idc := proxy.NewIDCMatcherContext(intelCtx, dir)
-	tor := proxy.NewTorListContext(intelCtx, dir)
-	t.Cleanup(idc.Close)
-	t.Cleanup(tor.Close)
-	p := proxy.New(st, eng, proxy.NewGeoIP(dir), idc, tor, "secret")
-	t.Cleanup(func() {
-		if err := p.FinishBackgroundJobs(t.Context()); err != nil {
-			t.Error(err)
-		}
-	})
+	p := proxy.New(st, eng, proxy.NewGeoIP(dir), proxy.NewIDCMatcher(dir), proxy.NewTorList(dir), "secret")
 	a := New(st, p)
 	a.DataDir = dir
 	a.Store.SetSetting("must_change_pass", "off")

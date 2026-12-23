@@ -79,7 +79,7 @@ func TestLinuxHotUpgradeRetiringLimit(t *testing.T) {
 }
 
 func TestLinuxHotUpgradeLegacySupervisorStatus(t *testing.T) {
-	if got := new(upgradeWorker).hotUpgradeStatus(context.Background()); got.State != "legacy_supervisor" {
+	if got := new(upgradeWorker).hotUpgradeStatus(context.Background()); got.State != "unavailable" {
 		t.Fatalf("legacy supervisor status = %+v", got)
 	}
 }
