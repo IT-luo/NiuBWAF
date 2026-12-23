@@ -490,7 +490,15 @@ systemctl is-active --quiet "$unit"
 [[ -f "$binary" && ! -L "$binary" && -f "$db" ]]
 pid=$(systemctl show "$unit" -p MainPID --value)
 [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-worker=$(active_worker) || { echo 'Could not identify the active NiuB WAF worker' >&2; exit 1; }
+worker=
+for attempt in 1 2 3 4 5; do
+    if candidate_worker=$(active_worker) && [[ "/proc/$candidate_worker/exe" -ef "$binary" ]]; then
+        worker=$candidate_worker
+        break
+    fi
+    if (( attempt < 5 )); then sleep 1; fi
+done
+[[ -n "$worker" ]] || { echo 'Could not identify a running worker matching the installed binary; reconcile before updating' >&2; exit 1; }
 listeners=$(python3 -I - "$worker" <<'PY'
 import sys
 from pathlib import Path
