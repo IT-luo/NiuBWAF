@@ -31,7 +31,7 @@ func TestTorMirrorFallbackAndRecovery(t *testing.T) {
 		if address == torOfficialURL {
 			return "", errors.New("unavailable")
 		}
-		return "<html>unavailable</html>", nil
+		return "192.0.2.2\n<html>incomplete export</html>\n", nil
 	})
 	if !reopened.Has("192.0.2.1") || reopened.Status()["source"] != "磁盘缓存 · "+torGitee {
 		t.Fatal("unavailable sources replaced the loaded cache")

@@ -1,0 +1,31 @@
+name: Sync Tor exit list to Gitee
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tor-gitee-mirror
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'IT-luo/NiuBWAF' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Validate and publish the Tor exit list
+        env:
+          GITEE_TOR_MIRROR_TOKEN: ${{ secrets.GITEE_TOR_MIRROR_TOKEN }}
+        run: go run ./cmd/tor-mirror

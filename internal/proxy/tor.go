@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -14,13 +13,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"niubwaf/internal/torfeed"
 )
 
 //go:embed data/tor_exits.txt
 var torBaseline string
 
 const (
-	torOfficialURL = "https://check.torproject.org/torbulkexitlist"
+	torOfficialURL = torfeed.OfficialURL
 	torMirrorURL   = "https://gitee.com/dklwj/NiuBWAF/raw/main/internal/proxy/data/tor_exits.txt"
 	torOfficial    = "Tor Project 官方源"
 	torGitee       = "国内镜像（Gitee 快照）"
@@ -108,11 +109,7 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 		if err != nil {
 			return nil, err
 		}
-		set := parseTorLines(body)
-		if len(set) == 0 {
-			return nil, errors.New("empty Tor list")
-		}
-		return set, nil
+		return torfeed.Parse(body)
 	}
 	source := torOfficial
 	set, err := load(torOfficialURL)
