@@ -46,6 +46,12 @@ func TestInspectionBudgetReleasedWhileOriginResponseStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	// RoundTrip can close the request body asynchronously after the response
+	// headers arrive. Keep the origin stream open while checking the release.
+	deadline := time.Now().Add(time.Second)
+	for p.inspectionBytes.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if resp.StatusCode != http.StatusOK || p.inspectionBytes.Load() != 0 {
 		t.Fatalf("stream status %d, request storage still reserved: %d", resp.StatusCode, p.inspectionBytes.Load())
 	}
