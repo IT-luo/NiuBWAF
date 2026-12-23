@@ -57,8 +57,8 @@ github.com/client9/misspell v0.3.4/go.mod h1:qj6jICC3Q7zFZvVWo7KLAzC3yx5G7kyvSDk
 github.com/cncf/udpa/go v0.0.0-20191209042840-269d4d468f6f/go.mod h1:M8M6+tZqaGXZJjfX53e64911xZQV5JYwmTeXPW+k8Sc=
 github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.8.1 h1:Cd5JFZKRA22dh5coq5cBK/0mMEBvAkYjSvaxy+nkXYA=
 github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.8.1/go.mod h1:NJ9zTdyOf9Cfmlerw1IGz4fiigwrrxuHMepWruwUKd0=
-github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.2 h1:St9mzibh5YL7f2c7FEhLO3hWhR/CYp3Gn6v2isNPpv8=
-github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.2/go.mod h1:hdqigYRImlj18PqTMb3AL4LnbysV8GRuNg1KA8FOT4c=
+github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.3 h1:HsJ2mDV5VR4AS1UcACXswOQRHxqlzq++k08WYmmKfxA=
+github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.3/go.mod h1:hdqigYRImlj18PqTMb3AL4LnbysV8GRuNg1KA8FOT4c=
 github.com/corazawaf/libinjection-go v0.3.3 h1:NhbXKRfRpqKzBMzv8zpCcnjyEw7BCVhBOv9IPuBl7Fc=
 github.com/corazawaf/libinjection-go v0.3.3/go.mod h1:Ik/+w3UmTWH9yn366RgS9D95K3y7Atb5m/H/gXzzPCk=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=

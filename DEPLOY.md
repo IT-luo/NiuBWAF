@@ -2,7 +2,7 @@
 
 > 当前正式版：**v1.5.4**。 Linux AMD64 和 Windows x64 安装包及校验文件见 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.5.4) 或 [Gitee Releases](https://gitee.com/dklwj/NiuBWAF/releases/tag/v1.5.4)。Docker Hub 提供 `linux/amd64` 镜像 [v1.5.4](https://hub.docker.com/r/niubwaf/niubwaf/tags?name=v1.5.4)，也保留了 `v1.5.1`、`v1.5.2` 和 `v1.5.3`。
 
-本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS。当前源码使用 Go 1.26.12 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
+本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.3 LTS。当前源码使用 Go 1.26.12 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
 
 | 部署方式 | 交付范围 |
 |---|---|

@@ -58,6 +58,7 @@ func TestDetect(t *testing.T) {
 		h.Set("Accept", "text/html")
 		if c.body != "" {
 			h.Set("Content-Type", "application/x-www-form-urlencoded")
+			h.Set("Content-Length", strconv.Itoa(len(c.body)))
 		}
 		res := e.Detect("balanced", nil, &RequestInfo{
 			ClientIP: "1.2.3.4", ServerIP: "127.0.0.1",
@@ -68,6 +69,9 @@ func TestDetect(t *testing.T) {
 			t.Errorf("%s: blocked=%v want=%v (rule=%d msg=%s)", c.name, res.Blocked, c.blocked, res.RuleID, res.Msg)
 		} else {
 			t.Logf("%s: blocked=%v rule=%d msg=%s", c.name, res.Blocked, res.RuleID, res.Msg)
+		}
+		if c.name == "post-sqli" && res.RuleID/1000 != 942 {
+			t.Errorf("POST regression should exercise SQL detection, got rule %d", res.RuleID)
 		}
 	}
 }
@@ -90,6 +94,43 @@ func TestParanoiaLevels(t *testing.T) {
 	}
 	if res := e.Detect("strict", nil, info); !res.Blocked {
 		t.Errorf("PL2 载荷在严格模式应拦截（942110+942120）")
+	}
+}
+
+func TestCRSAllowsNormalBusinessRequests(t *testing.T) {
+	e, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, method, path, contentType, body string
+	}{
+		{name: "中文搜索与标点", method: http.MethodGet, path: "/search?q=" + url.QueryEscape("北京 茶具 / 春季")},
+		{name: "联系人表单", method: http.MethodPost, path: "/account/contact", contentType: "application/x-www-form-urlencoded",
+			body: url.Values{"name": {"O'Connor"}, "department": {"Research & Development"}}.Encode()},
+		{name: "JSON 订单", method: http.MethodPost, path: "/api/orders", contentType: "application/json",
+			body: `{"product":"Mug","quantity":2,"note":"Gift wrap please"}`},
+		{name: "XML 属性", method: http.MethodPost, path: "/api/catalog", contentType: "application/xml",
+			body: `<item id="42" color="blue"><name>Ceramic cup</name></item>`},
+		{name: "表单文件上传", method: http.MethodPost, path: "/api/receipts", contentType: "multipart/form-data; boundary=TestReceipt",
+			body: "--TestReceipt\r\nContent-Disposition: form-data; name=\"receipt\"; filename=\"order-100.txt\"\r\nContent-Type: text/plain\r\n\r\nReceipt for order 100\r\n--TestReceipt--\r\n"},
+	} {
+		for _, mode := range []string{"balanced", "strict"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				headers := http.Header{"Host": {"test.local"}, "User-Agent": {"Mozilla/5.0"}, "Accept": {"*/*"}}
+				if tc.contentType != "" {
+					headers.Set("Content-Type", tc.contentType)
+					headers.Set("Content-Length", strconv.Itoa(len(tc.body)))
+				}
+				res := e.Detect(mode, nil, &RequestInfo{
+					ClientIP: "192.0.2.10", ServerIP: "127.0.0.1", Method: tc.method, Proto: "HTTP/1.1",
+					URL: tc.path, Headers: headers, Body: []byte(tc.body),
+				})
+				if res.Blocked {
+					t.Errorf("normal request blocked by rule %d: %s", res.RuleID, res.Msg)
+				}
+			})
+		}
 	}
 }
 

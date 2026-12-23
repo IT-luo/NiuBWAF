@@ -6,7 +6,7 @@ replace github.com/corazawaf/coraza/v3 v3.8.1 => ./third_party/coraza
 
 require (
 	github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.8.1
-	github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.2
+	github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.3
 	github.com/corazawaf/coraza/v3 v3.8.1
 	github.com/getkin/kin-openapi v0.152.0
 	github.com/go-acme/lego/v4 v4.35.2
