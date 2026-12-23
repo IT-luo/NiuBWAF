@@ -24,9 +24,16 @@ func (root embeddedRuleFS) Glob(pattern string) ([]string, error) {
 
 // Coraza also enables a literal-equality fast path with prefiltering.
 // Limit prefiltering to reviewed rule files that do not use that fast path.
+// The application-attack files here account for much of the regex work on
+// ordinary JSON fields. Coraza still evaluates the full regex on candidates.
 // If a bundled file changes, it keeps the default regular expression behavior.
 // Recheck the selected rules when upgrading the Coraza operator implementation.
 var crsPrefilterChecksums = map[string]string{
+	"@owasp_crs_lts/REQUEST-932-APPLICATION-ATTACK-RCE.conf":              "b485d53810f656c17b267b020756201a479f56d86d37b9dd61f295cef6d0a8f7",
+	"@owasp_crs_lts/REQUEST-933-APPLICATION-ATTACK-PHP.conf":              "7f4067ccbf8820f7e35cb9fd9dfc6e623644cc5e9c74483fcdc5b03fe3f4e591",
+	"@owasp_crs_lts/REQUEST-941-APPLICATION-ATTACK-XSS.conf":              "b40c5483ac06a23eb4414d88e9324a07030c470a72ae6e0feaafe7dd13e680c6",
+	"@owasp_crs_lts/REQUEST-942-APPLICATION-ATTACK-SQLI.conf":             "96d6c6329670a959fed8d6e4f0d0b586cab08c956d70e019f5e47297ef3bb157",
+	"@owasp_crs_lts/REQUEST-944-APPLICATION-ATTACK-JAVA.conf":             "9d514918e3051ad903cb26d472f8fb0eaa87eb3d374479728455e69e46efd750",
 	"@owasp_crs_lts/REQUEST-921-PROTOCOL-ATTACK.conf":                     "74c18e8cc4ac7415e026ee2967831e4745b51ebcadb2a23d12dd39e77afb600a",
 	"@owasp_crs_lts/REQUEST-930-APPLICATION-ATTACK-LFI.conf":              "19fdab363f4305d2909ae5df544ac0ccaf4887fbd0374da14674c40bd8a48ba8",
 	"@owasp_crs_lts/REQUEST-931-APPLICATION-ATTACK-RFI.conf":              "42b4c3d6da224404310529df782c38a0d7dc2b700d521f36bc4d412d60f08b86",

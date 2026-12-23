@@ -133,6 +133,8 @@ func TestCRSAllowsNormalBusinessRequests(t *testing.T) {
 			body: url.Values{"name": {"O'Connor"}, "department": {"Research & Development"}}.Encode()},
 		{name: "JSON 订单", method: http.MethodPost, path: "/api/orders", contentType: "application/json",
 			body: `{"product":"Mug","quantity":2,"note":"Gift wrap please"}`},
+		{name: "多语言目录 JSON", method: http.MethodPost, path: "/api/catalog", contentType: "application/json",
+			body: `{"items":[{"name":"北京茶具","description":"手工陶瓷杯，容量 250 mL"},{"name":"Café de São Paulo","description":"Garden catalog\nSeasonal products"}]}`},
 		{name: "XML 属性", method: http.MethodPost, path: "/api/catalog", contentType: "application/xml",
 			body: `<item id="42" color="blue"><name>Ceramic cup</name></item>`},
 		{name: "表单文件上传", method: http.MethodPost, path: "/api/receipts", contentType: "multipart/form-data; boundary=TestReceipt",
