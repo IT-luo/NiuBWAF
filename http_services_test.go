@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -64,18 +65,46 @@ func TestHTTPManagementConnectionClosesOnRetirement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	ready, done := make(chan struct{}), make(chan error, 1)
+	finishRetirement := make(chan struct{})
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/idle" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		fmt.Fprintln(w, "ready")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	})}
 	go func() {
-		done <- runHTTPServices(ctx, []httpService{{name: "admin", server: server, maxConnections: 2, shutdownOnRetire: true}}, upgrade, func([]boundService) { close(ready) }, func() {})
+		done <- runHTTPServices(ctx, []httpService{{name: "admin", server: server, maxConnections: 2, shutdownOnRetire: true}}, upgrade, func([]boundService) { close(ready) }, func() {
+			select {
+			case <-finishRetirement:
+			case <-ctx.Done():
+			}
+		})
 	}()
 	select {
 	case <-ready:
 	case <-ctx.Done():
 		t.Fatal("management server did not start")
+	}
+	idle, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	idle.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(idle, "GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	idleReader := bufio.NewReader(idle)
+	idleResponse, err := http.ReadResponse(idleReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idleResponse.Body.Close()
+	if idleResponse.StatusCode != http.StatusNoContent || idleResponse.Close {
+		t.Fatalf("expected an idle management keep-alive, got %d (close=%t)", idleResponse.StatusCode, idleResponse.Close)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String(), nil)
 	if err != nil {
@@ -87,6 +116,12 @@ func TestHTTPManagementConnectionClosesOnRetirement(t *testing.T) {
 	}
 	defer response.Body.Close()
 	close(upgrade.retire)
+	idle.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = idleReader.ReadByte()
+	close(finishRetirement)
+	if err != io.EOF {
+		t.Fatalf("retirement did not close the idle management connection before cleanup: %v", err)
+	}
 	select {
 	case err := <-done:
 		if err != nil {

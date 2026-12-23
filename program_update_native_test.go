@@ -334,30 +334,30 @@ func waitNativeVersion(t *testing.T, client *http.Client, base, v string, timeou
 func waitNativeResult(t *testing.T, client *http.Client, base, v, want string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	var last string
+	var last struct{ State, Current string }
 	for time.Now().Before(deadline) {
 		response, err := client.Get(base + "/api/program-update?source=github&version=" + v)
 		if err == nil {
-			var reply struct{ State string }
+			var reply struct{ State, Current string }
 			_ = json.NewDecoder(response.Body).Decode(&reply)
 			response.Body.Close()
 			if response.StatusCode == 401 {
 				nativeLogin(t, client, base)
 			}
 			if reply.State != "" {
-				last = reply.State
+				last = reply
 			}
-			if last == want {
+			if last.State == want {
 				return
 			}
-			switch last {
+			switch last.State {
 			case "succeeded", "rolled_back", "rollback_failed", "failed", "version_mismatch":
-				t.Fatalf("upgrade %s finished as %q, want %q", v, last, want)
+				t.Fatalf("upgrade %s finished as %q (current %q), want %q", v, last.State, last.Current, want)
 			}
 		}
 		time.Sleep(2 * time.Second)
 	}
-	t.Fatalf("upgrade %s state = %q, want %q", v, last, want)
+	t.Fatalf("upgrade %s state = %q (current %q), want %q", v, last.State, last.Current, want)
 }
 
 func checkNativeForward(t *testing.T, client *http.Client, addr string) {

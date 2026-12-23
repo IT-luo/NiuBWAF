@@ -198,6 +198,11 @@ func runHTTPServices(ctx context.Context, services []httpService, upgrade servic
 	if retired {
 		// Preserve accepted business connections. Management listeners stop
 		// serving old requests and streams so clients reconnect to the new worker.
+		for _, service := range bound {
+			if service.shutdownOnRetire {
+				service.server.SetKeepAlivesEnabled(false)
+			}
+		}
 		closeListeners()
 		onRetire()
 		retireCtx, cancelRetire := context.WithTimeout(ctx, httpShutdownTimeout)
