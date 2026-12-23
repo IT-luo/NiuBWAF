@@ -36,3 +36,13 @@ func TestCompressWhitespaceMatchesCoraza(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceCommentsMatchesCoraza(t *testing.T) {
+	for _, value := range []string{"", "a/b", "a*b", "a/*b*/c", "a/*b", "a/**/b/c", "a/*b*/陶器"} {
+		want, wantChanged, wantErr := originalReplaceComments(value)
+		got, changed, err := replaceComments(value)
+		if got != want || changed != wantChanged || err != wantErr {
+			t.Errorf("%q: got %q, %v, %v, want %q, %v, %v", value, got, changed, err, want, wantChanged, wantErr)
+		}
+	}
+}

@@ -16,11 +16,15 @@ import (
 	"github.com/corazawaf/coraza/v3/niubadapter"
 )
 
-var originalCompressWhitespace = niubadapter.CompressWhitespace()
+var (
+	originalCompressWhitespace = niubadapter.Transformation("compressWhitespace")
+	originalReplaceComments    = niubadapter.Transformation("replaceComments")
+)
 
 func init() {
 	plugins.RegisterOperator("niubwafrx", guardedRegex)
 	plugins.RegisterTransformation("compressWhitespace", compressWhitespace)
+	plugins.RegisterTransformation("replaceComments", replaceComments)
 }
 
 func compressWhitespace(value string) (string, bool, error) {
@@ -31,6 +35,13 @@ func compressWhitespace(value string) (string, bool, error) {
 		}
 	}
 	return value, false, nil
+}
+
+func replaceComments(value string) (string, bool, error) {
+	if !strings.Contains(value, "/*") {
+		return value, false, nil
+	}
+	return originalReplaceComments(value)
 }
 
 var explicitRegex = regexp.MustCompile(`(?m)^([\t ]*SecRule[\t ]+[^\t \r\n]+[\t ]+"!?)@rx `)
@@ -76,11 +87,24 @@ func guardedRegex(opts plugintypes.OperatorOptions) (plugintypes.Operator, error
 	if err != nil || !opts.RxPreFilterEnabled || strings.Contains(opts.Arguments, "%{") {
 		return base, err
 	}
-	pattern, err := syntax.Parse(opts.Arguments, syntax.Perl)
+	getSet := func() (any, error) {
+		pattern, err := syntax.Parse(opts.Arguments, syntax.Perl)
+		if err != nil {
+			return "", nil
+		}
+		return requiredPunctuation(pattern).String(), nil
+	}
+	var checked any
+	if opts.Memoizer == nil {
+		checked, err = getSet()
+	} else {
+		key := fmt.Sprintf("niubwaf:punctuation:%x", sha256.Sum256([]byte(opts.Arguments)))
+		checked, err = opts.Memoizer.Do(key, getSet)
+	}
+	set, _ := checked.(string)
 	if err != nil {
 		return base, nil
 	}
-	set := requiredPunctuation(pattern).String()
 	if set == "" {
 		return base, nil
 	}

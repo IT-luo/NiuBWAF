@@ -12,8 +12,8 @@ func Regex(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 	return operators.Get("rx", options)
 }
 
-func CompressWhitespace() plugintypes.Transformation {
-	fn, err := transformations.GetTransformation("compressWhitespace")
+func Transformation(name string) plugintypes.Transformation {
+	fn, err := transformations.GetTransformation(name)
 	if err != nil {
 		panic(err)
 	}
