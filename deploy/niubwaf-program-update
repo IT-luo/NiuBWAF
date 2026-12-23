@@ -85,7 +85,7 @@ Description=Dispatch an explicitly requested NiuB WAF update
 Type=oneshot
 EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
 EnvironmentFile=-/etc/niubwaf/program-update.conf
-ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%/*}/.program-update; if [ -f "$$state/pending" ] && [ -x "$$state/recovery-executable" ]; then exec /usr/bin/systemctl --no-block start niubwaf-program-update-recover.service; fi; exec "$$binary" program-update-dispatch'
+ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%%/*}/.program-update; if [ -f "$$state/pending" ] && [ -x "$$state/recovery-executable" ]; then exec /usr/bin/systemctl --no-block start niubwaf-program-update-recover.service; fi; exec "$$binary" program-update-dispatch'
 TimeoutStartSec=15s
 UMask=0077
 EOF
@@ -97,7 +97,7 @@ Description=Recover an interrupted NiuB WAF update
 Type=oneshot
 EnvironmentFile=-/etc/niubwaf/program-update-ports.conf
 EnvironmentFile=-/etc/niubwaf/program-update.conf
-ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%/*}/.program-update; if [ -f "$$state/pending" ]; then exec "$$state/recovery-executable" program-update --recover; fi'
+ExecStart=/bin/sh -c 'binary=$${NIUB_UPDATE_BINARY:-/opt/niubwaf/niubwaf}; state=$${binary%%/*}/.program-update; if [ -f "$$state/pending" ]; then exec "$$state/recovery-executable" program-update --recover; fi'
 TimeoutStartSec=22min
 UMask=0077
 EOF

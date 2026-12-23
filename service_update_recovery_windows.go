@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 
@@ -187,7 +190,8 @@ func windowsUpdateTaskCommand(args ...string) error {
 }
 
 func writeWindowsTaskXML(file *os.File, helper string, args []string) error {
-	_, err := fmt.Fprintf(file, `<?xml version="1.0" encoding="UTF-8"?>
+	var document strings.Builder
+	fmt.Fprintf(&document, `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>%s</StartBoundary><Enabled>true</Enabled></TimeTrigger>
@@ -195,19 +199,21 @@ func writeWindowsTaskXML(file *os.File, helper string, args []string) error {
   </Triggers>
   <Principals><Principal id="System"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT22M</ExecutionTimeLimit></Settings>
-  <Actions Context="System"><Exec><Command>`, time.Now().Add(time.Minute).Format(time.RFC3339))
-	if err != nil {
+    <Actions Context="System"><Exec><Command>`, time.Now().Add(time.Minute).Format(time.RFC3339))
+	if err := xml.EscapeText(&document, []byte(helper)); err != nil {
 		return err
 	}
-	if err := xml.EscapeText(file, []byte(helper)); err != nil {
+	document.WriteString("</Command><Arguments>")
+	if err := xml.EscapeText(&document, []byte(windows.ComposeCommandLine(args))); err != nil {
 		return err
 	}
-	if _, err := file.WriteString("</Command><Arguments>"); err != nil {
-		return err
+	document.WriteString("</Arguments></Exec></Actions></Task>\n")
+	// schtasks imports XML with MSXML, which requires an explicit UTF-16
+	// byte-order marker when reading a task from a file.
+	encoded := []byte{0xff, 0xfe}
+	for _, unit := range utf16.Encode([]rune(document.String())) {
+		encoded = binary.LittleEndian.AppendUint16(encoded, unit)
 	}
-	if err := xml.EscapeText(file, []byte(windows.ComposeCommandLine(args))); err != nil {
-		return err
-	}
-	_, err = file.WriteString("</Arguments></Exec></Actions></Task>\n")
+	_, err := file.Write(encoded)
 	return err
 }

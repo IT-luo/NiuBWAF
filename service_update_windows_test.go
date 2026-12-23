@@ -2,17 +2,47 @@ package main
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows/svc"
 
 	"niubwaf/internal/store"
 )
+
+func TestWindowsUpdateTaskXMLUsesUTF16(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "task.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writeWindowsTaskXML(file, `C:\测试 & QA\helper.exe`, []string{"-service-update", `C:\Program Files\NiuBWAF\niubwaf.exe`})
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) < 2 || len(body)%2 != 0 || binary.LittleEndian.Uint16(body) != 0xfeff {
+		t.Fatal("missing UTF-16 little-endian marker")
+	}
+	units := make([]uint16, 0, len(body)/2-1)
+	for i := 2; i < len(body); i += 2 {
+		units = append(units, binary.LittleEndian.Uint16(body[i:]))
+	}
+	doc := string(utf16.Decode(units))
+	if !strings.Contains(doc, `encoding="UTF-16"`) || !strings.Contains(doc, `C:\测试 &amp; QA\helper.exe`) ||
+		!strings.Contains(doc, `&#34;C:\Program Files\NiuBWAF\niubwaf.exe&#34;`) {
+		t.Fatal("XML encoding or command quoting was lost")
+	}
+}
 
 func newWindowsUpdateFixture(t *testing.T) (windowsUpdateTransaction, string) {
 	t.Helper()

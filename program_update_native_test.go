@@ -87,8 +87,8 @@ func TestNativeOneClickUpgrade(t *testing.T) {
 	}, http.StatusOK)
 	checkNativeForward(t, client, proxy)
 	requestNativeUpgrade(t, client, console, "v18.0.1")
-	waitNativeVersion(t, client, console, "v18.0.1", 3*time.Minute)
-	waitNativeResult(t, client, console, "v18.0.1", "succeeded", time.Minute)
+	waitNativeResult(t, client, console, "v18.0.1", "succeeded", 3*time.Minute)
+	waitNativeVersion(t, client, console, "v18.0.1", time.Minute)
 	checkNativeForward(t, client, proxy)
 	t.Log("Signed update activated and site traffic forwarded on the new version")
 
@@ -350,6 +350,10 @@ func waitNativeResult(t *testing.T, client *http.Client, base, v, want string, t
 			if last == want {
 				return
 			}
+			switch last {
+			case "succeeded", "rolled_back", "rollback_failed", "failed", "version_mismatch":
+				t.Fatalf("upgrade %s finished as %q, want %q", v, last, want)
+			}
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -440,8 +444,10 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 	}
 	t.Cleanup(func() {
 		if t.Failed() {
-			body, _ := exec.Command("sudo", "-n", "journalctl", "-u", "niubwaf.service", "-u", "niubwaf-program-update*", "--no-pager", "-n", "55").CombinedOutput()
+			body, _ := exec.Command("sudo", "-n", "journalctl", "-u", "niubwaf.service", "-u", "niubwaf-program-update@*", "-u", "niubwaf-program-update-recover.service", "--no-pager", "-n", "90").CombinedOutput()
 			t.Logf("systemd fixture logs:\n%s", body)
+			dispatch, _ := exec.Command("sudo", "-n", "journalctl", "-u", "niubwaf-program-update-dispatch.service", "--no-pager", "-n", "12").CombinedOutput()
+			t.Logf("systemd dispatcher logs:\n%s", dispatch)
 		}
 		_ = exec.Command("sudo", "-n", "systemctl", "stop", "niubwaf-program-update-dispatch.timer", "niubwaf.service").Run()
 	})
