@@ -58,8 +58,17 @@ func TestManagedCertificateRenewalUpdatesBoundSNI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := proxy.New(st, eng, proxy.NewGeoIP(dir), proxy.NewIDCMatcher(dir), proxy.NewTorList(dir), "test-only")
-	t.Cleanup(p.PauseBackgroundJobs)
+	offlineIntel, disableRefresh := context.WithCancel(t.Context())
+	disableRefresh()
+	idc, tor := proxy.NewIDCMatcherContext(offlineIntel, dir), proxy.NewTorListContext(offlineIntel, dir)
+	p := proxy.New(st, eng, proxy.NewGeoIP(dir), idc, tor, "test-only")
+	t.Cleanup(func() {
+		if err := p.FinishBackgroundJobs(t.Context()); err != nil {
+			t.Error(err)
+		}
+		idc.Close()
+		tor.Close()
+	})
 	m := New(st.DB, dir, p.Reload, nil)
 	for _, domain := range []string{"www.example.com", "api.example.com", "uncovered.test"} {
 		s := store.Site{Name: domain, Domain: domain, Upstream: "http://127.0.0.1:1", Enabled: true}

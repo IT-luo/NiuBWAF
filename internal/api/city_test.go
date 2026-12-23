@@ -131,7 +131,7 @@ func TestLogsAndTopIPsCarryCity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := proxy.New(st, eng, proxy.NewGeoIP(dir), proxy.NewIDCMatcher(dir), proxy.NewTorList(dir), "secret")
+	p := testProxyWithSeededIntel(t, st, eng, dir)
 	a := New(st, p)
 
 	if err := st.LogAttack(&store.AttackLog{

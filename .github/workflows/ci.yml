@@ -26,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@v6
+        id: setup_go
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@v6
@@ -43,6 +44,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash test/install-linux.sh
       - name: Signed one-click upgrade, failed activation and data recovery
+        if: ${{ !cancelled() && steps.setup_go.outcome == 'success' }}
         env:
           NIUBWAF_RUN_NATIVE_UPGRADE: '1'
         run: go test -tags upgradeintegration -run '^TestNativeOneClickUpgrade$' -count=1 -timeout 15m -v .
