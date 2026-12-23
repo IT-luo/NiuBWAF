@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -86,30 +87,29 @@ func syncMirror(ctx context.Context, client *http.Client, official, target, bran
 		return fmt.Sprintf("Validated %d official entries and %d mirrored entries; update available", len(incoming), len(previous)), nil
 	}
 	content := strings.Join(slices.Sorted(maps.Keys(incoming)), "\n") + "\n"
-	form := url.Values{
-		"access_token": {token},
-		"branch":       {branch},
-		"sha":          {current.SHA},
-		"message":      {"Sync Tor exit list from Tor Project"},
-		"content":      {base64.StdEncoding.EncodeToString([]byte(content))},
+	body, err := json.Marshal(map[string]string{
+		"access_token": token,
+		"branch":       branch,
+		"sha":          current.SHA,
+		"message":      "Sync Tor exit list from Tor Project",
+		"content":      base64.StdEncoding.EncodeToString([]byte(content)),
+	})
+	if err != nil {
+		return "", err
 	}
-	if _, err = request(ctx, client, http.MethodPut, target, form); err != nil {
+	if _, err = request(ctx, client, http.MethodPut, target, bytes.NewReader(body)); err != nil {
 		return "", fmt.Errorf("write Gitee mirror: %w", err)
 	}
 	return fmt.Sprintf("Updated Gitee mirror (%d entries)", len(incoming)), nil
 }
 
-func request(ctx context.Context, client *http.Client, method, address string, form url.Values) ([]byte, error) {
-	var body io.Reader
-	if form != nil {
-		body = strings.NewReader(form.Encode())
-	}
+func request(ctx context.Context, client *http.Client, method, address string, body io.Reader) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, address, body)
 	if err != nil {
 		return nil, err
 	}
-	if form != nil {
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	response, err := client.Do(req)
 	if err != nil {

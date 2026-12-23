@@ -55,8 +55,10 @@ func TestMirrorSyncPreservesLastGoodFile(t *testing.T) {
 					})
 				case r.URL.Path == "/mirror" && r.Method == http.MethodPut:
 					puts++
-					if err := r.ParseForm(); err != nil || r.URL.RawQuery != "" || r.Form.Get("sha") != sha ||
-						r.Form.Get("access_token") != "fixture" || r.Form.Get("branch") != "main" {
+					var body map[string]string
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+						r.Header.Get("Content-Type") != "application/json" || r.URL.RawQuery != "" || body["sha"] != sha ||
+						body["access_token"] != "fixture" || body["branch"] != "main" {
 						t.Error("invalid authenticated compare-and-swap request")
 						w.WriteHeader(400)
 						return
@@ -65,7 +67,7 @@ func TestMirrorSyncPreservesLastGoodFile(t *testing.T) {
 						w.WriteHeader(409)
 						return
 					}
-					decoded, err := base64.StdEncoding.DecodeString(r.Form.Get("content"))
+					decoded, err := base64.StdEncoding.DecodeString(body["content"])
 					if err != nil {
 						t.Error(err)
 						w.WriteHeader(400)
