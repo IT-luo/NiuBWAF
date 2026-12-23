@@ -235,11 +235,11 @@ func readRequestBody(reader io.Reader, size int64, largeUpload bool) ([]byte, er
 	if largeUpload {
 		return readUploadBody(reader, size)
 	}
-	if size < 1<<10 || size > 4<<10 {
+	if size < 1<<10 {
 		return io.ReadAll(reader)
 	}
-	// Small requests with a declared size can avoid repeated buffer growth.
-	// Wait for actual bytes and keep reading through the caller's limit to EOF.
+	// The caller has already reserved and bounded the declared size. Wait for
+	// actual bytes before growing the buffer, then read through the limit to EOF.
 	var prefix [bytes.MinRead]byte
 	n, err := reader.Read(prefix[:])
 	if err == io.EOF {

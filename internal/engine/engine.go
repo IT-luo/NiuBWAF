@@ -252,7 +252,7 @@ SecAction "id:900003,phase:1,nolog,pass,t:none,setvar:'tx.allowed_methods=GET HE
 %s%sSecRule ARGS|ARGS_NAMES|REQUEST_URI|REQUEST_BODY "(?:;|\||\x60|&&|\$\()\s*(?:cat|wget|curl|bash|sh|nc|netcat|python|perl|ruby|php|chmod|chown|rm|dd|mkfifo|telnet)(?:[\s/\\;|&]|$)" "id:100001,phase:2,block,t:none,t:urlDecodeUni,t:lowercase,setvar:tx.anomaly_score=+5,setvar:tx.inbound_anomaly_score_pl1=+5,setvar:tx.inbound_anomaly_score_pl2=+5,msg:'NiuB WAF: Unix 命令注入尝试',logdata:'Matched Data: %%{MATCHED_VAR} found within %%{MATCHED_VAR_NAME}',severity:'CRITICAL'"
 %s`, bodyLimit, maxScanLimit+1, pl, pl, contentTypeDirectives(extraCT), exclusionDirectives(append(defaultExclusions(extraCT), excl...)), includes)
 	return coraza.NewWAF(coraza.NewWAFConfig().
-		WithRootFS(ruleFiles).
+		WithRootFS(optimizedRuleFS{ruleFiles}).
 		WithErrorCallback(func(mr types.MatchedRule) {
 			id := mr.TransactionID()
 			v, _ := e.matched.LoadOrStore(id, &[]types.MatchedRule{})

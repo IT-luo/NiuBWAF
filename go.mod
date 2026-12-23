@@ -6,6 +6,7 @@ require (
 	github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.9.0
 	github.com/corazawaf/coraza-coreruleset/lts/v4 v4.25.3
 	github.com/corazawaf/coraza/v3 v3.9.0
+	github.com/corazawaf/coraza/v3/niubadapter v0.0.0
 	github.com/getkin/kin-openapi v0.152.0
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/jcchavezs/mergefs v0.1.1
@@ -18,6 +19,8 @@ require (
 )
 
 require github.com/magefile/mage v1.17.0 // indirect
+
+replace github.com/corazawaf/coraza/v3/niubadapter => ./third_party/coraza-adapter
 
 require (
 	github.com/alibabacloud-go/alibabacloud-gateway-spi v0.0.5 // indirect

@@ -108,6 +108,11 @@ func TestReadRequestBodyPreservesBytesAndErrors(t *testing.T) {
 	if _, err := readRequestBody(truncated, 2435, false); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected the truncated input error, got %v", err)
 	}
+	large := bytes.Repeat([]byte("catalog item"), 40000)
+	boundedLarge := http.MaxBytesReader(nil, io.NopCloser(bytes.NewReader(large)), int64(len(large)))
+	if got, err := readRequestBody(boundedLarge, int64(len(large)), false); err != nil || !bytes.Equal(got, large) {
+		t.Fatalf("known-size body changed: got %d bytes, err %v", len(got), err)
+	}
 }
 
 func TestLargeScanCapacityPreservesSmallRequestsAndRecovers(t *testing.T) {

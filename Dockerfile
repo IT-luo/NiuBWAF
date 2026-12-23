@@ -2,6 +2,7 @@
 FROM golang:1.26.12-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party/coraza-adapter ./third_party/coraza-adapter
 RUN go mod download
 COPY *.go ./
 COPY deploy/niubwaf-program-update deploy/niubwaf-program-update@.service deploy/niubwaf-program-update.service deploy/niubwaf-program-update.timer ./deploy/
