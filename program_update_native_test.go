@@ -90,6 +90,7 @@ func TestNativeOneClickUpgrade(t *testing.T) {
 	waitNativeVersion(t, client, console, "v18.0.1", 3*time.Minute)
 	waitNativeResult(t, client, console, "v18.0.1", "succeeded", time.Minute)
 	checkNativeForward(t, client, proxy)
+	t.Log("Signed update activated and site traffic forwarded on the new version")
 
 	failing := buildFailingNativeVersion(t, dir, filepath.Join(data, "niubwaf.db"))
 	nativeBundle(t, feedDir, key+".key", "v18.0.2", "v18.0.1", "2", failing)
@@ -99,7 +100,7 @@ func TestNativeOneClickUpgrade(t *testing.T) {
 	waitNativeVersion(t, client, console, "v18.0.1", time.Minute)
 	checkNativeForward(t, client, proxy)
 	if runtime.GOOS == "linux" {
-		data = "/opt/niubwaf/.program-update"
+		data = filepath.Join(nativeLinuxDir, ".program-update")
 	}
 	var preserved []string
 	if runtime.GOOS == "linux" {
@@ -128,6 +129,7 @@ func TestNativeOneClickUpgrade(t *testing.T) {
 	if value != "fixture-invalid-origin" {
 		t.Fatalf("failed candidate's database changes were not retained: %q", value)
 	}
+	t.Log("Failed activation rolled back the executable and restored the database; the failed database copy retained its writes")
 }
 
 func nativeRun(t *testing.T, name string, args ...string) string {
@@ -301,6 +303,7 @@ func nativeLogin(t *testing.T, client *http.Client, base string) {
 }
 
 const nativePassword = "upgrade-fixture-39"
+const nativeLinuxDir = "/var/lib/niubwaf-ci"
 
 func requestNativeUpgrade(t *testing.T, client *http.Client, base, v string) {
 	t.Helper()
@@ -378,6 +381,7 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 		t.Fatal(err)
 	}
 	database := filepath.Join(data, "niubwaf.db")
+	t.Setenv("NIUBWAF_ADMIN_PASSWORD", nativePassword)
 	st, err := store.Open(database)
 	if err != nil {
 		t.Fatal(err)
@@ -393,6 +397,14 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 		}
 		nativeRun(t, binary, "service", "install", "--", "-data", data, "-admin", admin, "-proxy", proxy, "-tls", tlsAddr)
 		t.Cleanup(func() {
+			if t.Failed() {
+				files, _ := filepath.Glob(filepath.Join(data, ".windows-update-*.exe.log"))
+				for _, file := range append(files, filepath.Join(data, "windows-service.log")) {
+					if body, err := os.ReadFile(file); err == nil {
+						t.Logf("%s\n%s", filepath.Base(file), body[max(0, len(body)-7000):])
+					}
+				}
+			}
 			_ = exec.Command("sc.exe", "stop", "NiuBWAF").Run()
 			_ = exec.Command("sc.exe", "delete", "NiuBWAF").Run()
 			_ = exec.Command("schtasks.exe", "/Delete", "/TN", "NiuBWAF-Program-Update", "/F").Run()
@@ -401,7 +413,7 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 		nativeRun(t, binary, "service", "start")
 		return data
 	}
-	for _, path := range []string{"/opt/niubwaf", "/etc/niubwaf", "/etc/systemd/system/niubwaf.service"} {
+	for _, path := range []string{nativeLinuxDir, "/etc/niubwaf", "/etc/systemd/system/niubwaf.service"} {
 		if exec.Command("sudo", "-n", "test", "!", "-e", path).Run() != nil {
 			t.Fatalf("fixture needs a clean runner: %s already exists", path)
 		}
@@ -409,13 +421,16 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 	if err := exec.Command("id", "-u", "niubwaf").Run(); err != nil {
 		nativeRun(t, "sudo", "-n", "useradd", "--system", "--no-create-home", "niubwaf")
 	}
-	nativeRun(t, "sudo", "-n", "install", "-d", "-m", "0755", "/opt/niubwaf", "/etc/niubwaf")
-	nativeRun(t, "sudo", "-n", "install", "-d", "-o", "niubwaf", "-g", "niubwaf", "-m", "0700", "/opt/niubwaf/data")
-	nativeRun(t, "sudo", "-n", "install", "-o", "niubwaf", "-g", "niubwaf", "-m", "0600", database, "/opt/niubwaf/data/niubwaf.db")
-	nativeRun(t, "sudo", "-n", "install", "-m", "0755", binary, "/opt/niubwaf/niubwaf")
+	installed := filepath.Join(nativeLinuxDir, "niubwaf")
+	data = filepath.Join(nativeLinuxDir, "data")
+	liveDB := filepath.Join(data, "niubwaf.db")
+	nativeRun(t, "sudo", "-n", "install", "-d", "-m", "0755", nativeLinuxDir, "/etc/niubwaf")
+	nativeRun(t, "sudo", "-n", "install", "-d", "-o", "niubwaf", "-g", "niubwaf", "-m", "0700", data)
+	nativeRun(t, "sudo", "-n", "install", "-o", "niubwaf", "-g", "niubwaf", "-m", "0600", database, liveDB)
+	nativeRun(t, "sudo", "-n", "install", "-m", "0755", binary, installed)
 	nativeRun(t, "sudo", "-n", "install", "-m", "0644", cert, "/etc/niubwaf/ci-ca.pem")
-	unit := fmt.Sprintf("[Service]\nUser=niubwaf\nWorkingDirectory=/opt/niubwaf\nEnvironment=SSL_CERT_FILE=/etc/niubwaf/ci-ca.pem\nEnvironment=NIUBWAF_TEST_RELEASE_FEED=%s\nExecStart=/opt/niubwaf/niubwaf -hot-upgrade -data /opt/niubwaf/data -admin %s -proxy %s -tls %s\nExecReload=/bin/kill -HUP $MAINPID\n", feed, admin, proxy, tlsAddr)
-	config := fmt.Sprintf("NIUBWAF_TEST_RELEASE_FEED=%s\nSSL_CERT_FILE=/etc/niubwaf/ci-ca.pem\nNIUB_UPDATE_CONSOLE=https://%s\nNIUB_UPDATE_PROXY_HTTP=http://%s\nNIUB_UPDATE_PROXY_HTTPS=https://%s\n", feed, admin, proxy, tlsAddr)
+	unit := fmt.Sprintf("[Service]\nUser=niubwaf\nWorkingDirectory=%s\nEnvironment=SSL_CERT_FILE=/etc/niubwaf/ci-ca.pem\nEnvironment=NIUBWAF_TEST_RELEASE_FEED=%s\nExecStart=%s -hot-upgrade -data %s -admin %s -proxy %s -tls %s\nExecReload=/bin/kill -HUP $MAINPID\n", nativeLinuxDir, feed, installed, data, admin, proxy, tlsAddr)
+	config := fmt.Sprintf("NIUBWAF_TEST_RELEASE_FEED=%s\nSSL_CERT_FILE=/etc/niubwaf/ci-ca.pem\nNIUB_UPDATE_BINARY=%s\nNIUB_UPDATE_DB=%s\nNIUB_UPDATE_CONSOLE=https://%s\nNIUB_UPDATE_PROXY_HTTP=http://%s\nNIUB_UPDATE_PROXY_HTTPS=https://%s\n", feed, installed, liveDB, admin, proxy, tlsAddr)
 	for destination, body := range map[string]string{"/etc/systemd/system/niubwaf.service": unit, "/etc/niubwaf/program-update.conf": config} {
 		local := filepath.Join(dir, filepath.Base(destination))
 		if err := os.WriteFile(local, []byte(body), 0600); err != nil {
@@ -424,10 +439,14 @@ func installNativeFixture(t *testing.T, dir, binary, feed, cert, admin, proxy, t
 		nativeRun(t, "sudo", "-n", "install", "-m", "0644", local, destination)
 	}
 	t.Cleanup(func() {
+		if t.Failed() {
+			body, _ := exec.Command("sudo", "-n", "journalctl", "-u", "niubwaf.service", "-u", "niubwaf-program-update*", "--no-pager", "-n", "55").CombinedOutput()
+			t.Logf("systemd fixture logs:\n%s", body)
+		}
 		_ = exec.Command("sudo", "-n", "systemctl", "stop", "niubwaf-program-update-dispatch.timer", "niubwaf.service").Run()
 	})
 	nativeRun(t, "sudo", "-n", "systemctl", "daemon-reload")
-	nativeRun(t, "sudo", "-n", "/opt/niubwaf/niubwaf", "program-update", "--setup-console")
+	nativeRun(t, "sudo", "-n", "env", "NIUB_UPDATE_BINARY="+installed, installed, "program-update", "--setup-console")
 	nativeRun(t, "sudo", "-n", "systemctl", "start", "niubwaf.service")
-	return "/opt/niubwaf/data"
+	return data
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/pem"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestBootstrapIsDocumented(t *testing.T) {
@@ -340,13 +342,21 @@ func TestProgramUpdateForwardingCanary(t *testing.T) {
 			port := strconv.Itoa(front.Listener.Addr().(*net.TCPAddr).Port)
 			ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: front.Certificate().Raw})
 			run := func(probeHost string) ([]byte, error) {
-				cmd := exec.Command(bash, "-c", `set -eu
-timeout() { command timeout "$1" "$NIUB_TEST_CANARY_PYTHON" "${@:3}"; }
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				// Allow for Python's cold startup on hosted Windows runners. The
+				// production watchdog and the probe's socket timeout are unchanged.
+				cmd := exec.CommandContext(ctx, bash, "-c", `set -eu
+timeout() { command timeout 25s "$NIUB_TEST_CANARY_PYTHON" "${@:3}"; }
 db=$1 canary_host=$2 canary_port=$3 canary_upstream_port=$4 canary_token=$5 canary_ca=$6
 verify_forwarding_canary() {`+probe+"\nverify_forwarding_canary", "canary-test", dbPath, probeHost, port,
 					originURL.Port(), token, base64.StdEncoding.EncodeToString(ca))
 				cmd.Env = append(os.Environ(), "NIUB_TEST_CANARY_PYTHON="+filepath.ToSlash(python), "MSYS2_ARG_CONV_EXCL=*")
-				return cmd.CombinedOutput()
+				out, err := cmd.CombinedOutput()
+				if ctx.Err() != nil || (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 124) {
+					t.Fatalf("canary fixture timed out: %v\n%s", err, out)
+				}
+				return out, err
 			}
 			out, err := run(host)
 			if (err == nil) != tc.ok {
