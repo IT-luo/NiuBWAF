@@ -1,0 +1,48 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+)
+
+func TestTorMirrorFallbackAndRecovery(t *testing.T) {
+	list := &TorList{dataDir: t.TempDir()}
+	var calls []string
+	list.refreshFrom(torMirrorURL, torGitee, func(_ context.Context, address string) (string, error) {
+		calls = append(calls, address)
+		if address == torOfficialURL {
+			return "", context.DeadlineExceeded
+		}
+		return "192.0.2.1\n", nil
+	})
+	if status := list.Status(); !slices.Equal(calls, []string{torOfficialURL, torMirrorURL}) ||
+		status["source"] != torGitee || status["updated"] == "" || !list.Has("192.0.2.1") {
+		t.Fatalf("calls=%v status=%v", calls, status)
+	}
+	reopened := &TorList{dataDir: list.dataDir}
+	reopened.loadCache()
+	if status := reopened.Status(); status["source"] != "磁盘缓存 · "+torGitee ||
+		status["updated"] != list.Status()["updated"] || !reopened.Has("192.0.2.1") {
+		t.Fatal(status)
+	}
+	reopened.refreshFrom(torMirrorURL, torGitee, func(_ context.Context, address string) (string, error) {
+		if address == torOfficialURL {
+			return "", errors.New("unavailable")
+		}
+		return "<html>unavailable</html>", nil
+	})
+	if !reopened.Has("192.0.2.1") || reopened.Status()["source"] != "磁盘缓存 · "+torGitee {
+		t.Fatal("unavailable sources replaced the loaded cache")
+	}
+	reopened.refreshFrom(torMirrorURL, torGitee, func(_ context.Context, address string) (string, error) {
+		if address != torOfficialURL {
+			t.Fatal("mirror requested while the official source works")
+		}
+		return "192.0.2.2\n", nil
+	})
+	if reopened.Status()["source"] != torOfficial || !reopened.Has("192.0.2.2") || reopened.Has("192.0.2.1") {
+		t.Fatal(reopened.Status())
+	}
+}

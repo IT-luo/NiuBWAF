@@ -15,6 +15,7 @@ type Status struct {
 	Active      bool      `json:"active"`
 	Running     bool      `json:"running"`
 	Completed   bool      `json:"completed,omitempty"`
+	Waiting     bool      `json:"waiting_for_work,omitempty"`
 	LastRun     time.Time `json:"last_run"`
 	LastSuccess time.Time `json:"last_success"`
 	LastError   time.Time `json:"last_error"`
@@ -85,7 +86,18 @@ func (t Task) Begin() {
 	}
 	t.r.mu.Lock()
 	t.s.Running, t.s.LastRun = true, time.Now().UTC()
+	t.s.Waiting = false
 	t.r.mu.Unlock()
+}
+
+// WaitForWork records an empty queue without changing execution history.
+func (t Task) WaitForWork() {
+	if t.r == nil {
+		return
+	}
+	t.r.mu.Lock()
+	defer t.r.mu.Unlock()
+	t.s.Waiting = true
 }
 
 func (t Task) End(ctx context.Context, err error) {

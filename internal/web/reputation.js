@@ -82,7 +82,7 @@ async function loadIntel() {
     const dot = ok => ok ? '<span class="tag green">已加载</span>' : '<span class="tag">未加载</span>';
     g.innerHTML = `地理 ${dot(s.geo_country)} 城市 ${dot(s.geo_city)} ASN ${dot(s.geo_asn)} ip2region ${dot(s.geo_xdb)}`;
     idc.innerHTML = `IDC CIDR <b>${s.idc.count}</b> 条 · ${esc(s.idc.source)} · ${esc(s.idc.updated)}`;
-    tor.innerHTML = `Tor 出口 <b>${s.tor.count}</b> 个 · ${esc(s.tor.source)} · ${esc(s.tor.updated)}`;
+    tor.innerHTML = `Tor 出口 <b>${s.tor.count}</b> 个 · 来源 ${esc(s.tor.source)} · 最近刷新 ${esc(s.tor.updated)}`;
     const th = $('#intel-threat');
     if (th && s.threat) th.innerHTML = s.threat.enabled
       ? `<span class="tag green">付费情报已启用</span> 缓存 ${s.threat.cache_size} 条`

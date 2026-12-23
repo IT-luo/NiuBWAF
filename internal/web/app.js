@@ -2914,9 +2914,11 @@ function renderInspectionSnapshot(snapshot) {
   const taskRows = tasks.map(task => {
     const failed = validTime(task.last_error) &&
       (!validTime(task.last_success) || Date.parse(task.last_error) >= Date.parse(task.last_success));
-    const state = task.running ? 2 : failed ? 4 : task.completed ? 3 :
+    const waitingForUpdate = task.name === 'program.update-audit' && task.active && task.waiting_for_work;
+    const state = task.running ? 2 : waitingForUpdate ? 0 : failed ? 4 : task.completed ? 3 :
       task.active ? (validTime(task.last_run) ? 0 : 1) : 5;
-    return {task, state, name: names[task.name] || inspectionLabel(task.name)};
+    return {task, state, label: waitingForUpdate && state === 0 ? '等待升级任务' : taskStates[state][0],
+      name: names[task.name] || inspectionLabel(task.name)};
   });
   const taskCounts = taskStates.map(() => 0);
   for (const row of taskRows) taskCounts[row.state]++;
@@ -2962,8 +2964,8 @@ function renderInspectionSnapshot(snapshot) {
         <summary>任务详情</summary>
         <div class="table-scroll"><table class="inspection-task-table" aria-labelledby="inspection-tasks-title">
         <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">执行时机</th><th scope="col">最近开始</th><th scope="col">最近成功</th><th scope="col">最近失败</th></tr></thead>
-        <tbody>${taskRows.map(({task: t, state, name}) => `<tr><th scope="row">${esc(name)}</th>
-          <td><span class="tag ${state === 4 ? 'red' : state === 3 ? 'green' : state === 2 ? 'blue' : ''}">${taskStates[state][0]}</span></td>
+        <tbody>${taskRows.map(({task: t, state, label, name}) => `<tr><th scope="row">${esc(name)}</th>
+          <td><span class="tag ${state === 4 ? 'red' : state === 3 ? 'green' : state === 2 ? 'blue' : ''}">${label}</span></td>
           <td>${esc(inspectionTaskTiming[t.name] || "—")}</td>
           <td>${esc(inspectionTime(t.last_run, '—'))}</td>
           <td>${esc(inspectionTime(t.last_success, '—'))}</td>

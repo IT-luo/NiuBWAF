@@ -81,3 +81,22 @@ func TestOneShotCompletionIsGenerationLocal(t *testing.T) {
 		t.Fatal("stopped generation inherited completion")
 	}
 }
+
+func TestWaitingForWorkPreservesFailureHistory(t *testing.T) {
+	var registry Registry
+	ctx := registry.Context(context.Background())
+	task := Open(ctx, "program.update-audit")
+	task.Begin()
+	task.End(ctx, context.DeadlineExceeded)
+	before := registry.Snapshot()[0]
+	task.WaitForWork()
+	idle := registry.Snapshot()[0]
+	if !idle.Waiting || idle.Running || idle.LastRun != before.LastRun || idle.LastError != before.LastError ||
+		idle.ErrorKind != "timeout" || !idle.LastSuccess.IsZero() {
+		t.Fatal(idle)
+	}
+	task.Begin()
+	if next := registry.Snapshot()[0]; next.Waiting || !next.Running {
+		t.Fatal(next)
+	}
+}

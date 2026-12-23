@@ -253,6 +253,7 @@ func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan 
 			case <-ticker.C:
 				job, err := a.programUpdateJob()
 				if err == nil && job.State != "queued" {
+					t.WaitForWork()
 					continue
 				}
 				t.Begin()

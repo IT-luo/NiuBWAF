@@ -5,6 +5,23 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
+
+test('idle update audit keeps its failure time without reporting an active failure', () => {
+  const box = {setAttribute() {}};
+  const ctx = vm.createContext({$: id => id === '#inspection-results' ? box : null,
+    updateInspectionStatus() {}, renderGeoDataUpdate() {}, inspectionLabel: value => value,
+    inspectionTime: (value, fallback) => value || fallback, esc: value => value});
+  vm.runInContext(source.slice(source.indexOf('const inspectionTaskTiming'), source.indexOf('async function loadInspections(')), ctx);
+  const lastError = '2026-12-11T06:56:16Z';
+  const task = {name:'program.update-audit', active:true, waiting_for_work:true, last_error:lastError};
+  ctx.renderInspectionSnapshot({tasks:[task]});
+  assert.match(box.innerHTML, /程序更新审计<\/th>\s*<td>[^<]*<span[^>]*>等待升级任务/);
+  assert.match(box.innerHTML, new RegExp(lastError));
+  assert.doesNotMatch(box.innerHTML, /class="inspection-task-errors"/);
+  ctx.renderInspectionSnapshot({tasks:[{...task, waiting_for_work:false}]});
+  assert.match(box.innerHTML, /异常任务<\/strong> 程序更新审计/);
+});
+
 function page() {
   const nodes = new Map(), requests = [], history = [];
   let backups = 0;
