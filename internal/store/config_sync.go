@@ -37,12 +37,13 @@ const (
 )
 
 var (
-	ErrConfigInvalid       = errors.New("配置包无效")
-	ErrConfigConflict      = errors.New("目标配置已在预览后变化")
-	ErrConfigDigest        = errors.New("配置应用摘要不匹配")
-	ErrConfigDeleteConfirm = errors.New("replace 删除确认数量不匹配")
-	configExclusionParamRe = regexp.MustCompile(`^[A-Za-z0-9_.\-\[\]]+$`)
-	configPortableSettings = map[string]string{
+	ErrConfigInvalid          = errors.New("配置包无效")
+	ErrConfigConflict         = errors.New("目标配置已在预览后变化")
+	ErrConfigDigest           = errors.New("配置应用摘要不匹配")
+	ErrConfigDeleteConfirm    = errors.New("replace 删除确认数量不匹配")
+	configExclusionParamRe    = regexp.MustCompile(`^[A-Za-z0-9_.\-\[\]]+$`)
+	jsonArrayExclusionParamRe = regexp.MustCompile(`^json(?:\.[A-Za-z0-9_-]+(?:\[\])?)+$`)
+	configPortableSettings    = map[string]string{
 		"block_page": "", "geoip_mode": "off", "geoip_countries": "",
 		"log_retention_days": "30", "semantic_mode": "observe",
 		"reputation_enabled": "on", "rep_window": "24", "rep_threshold": "30",
@@ -55,6 +56,19 @@ var (
 		"inspect_geoip_max_age_days": "35", "inspect_ip2region_max_age_days": "90", "inspect_geo_warn_days": "5", "inspect_cooldown_sec": "21600",
 	}
 )
+
+// ValidExclusionParam retains literal parameter names and restricts array
+// field selectors to an explicit site and a non-root URL scope.
+func ValidExclusionParam(param, prefix string, siteScoped bool) bool {
+	if param == "" {
+		return true
+	}
+	if !strings.HasPrefix(param, "json.") || !strings.Contains(param, "[]") {
+		return configExclusionParamRe.MatchString(param)
+	}
+	return siteScoped && len(strings.TrimRight(prefix, "/")) > 1 && strings.HasPrefix(prefix, "/") &&
+		len(param) <= 256 && jsonArrayExclusionParamRe.MatchString(param)
+}
 
 // ConfigPackage 是人工双节点迁移的完整性校验包。哈希不是加密或来源认证。
 type ConfigPackage struct {
@@ -410,7 +424,14 @@ func (s *Store) ApplyConfigImportWithRuntime(pkg *ConfigPackage, mode string, ex
 	if mode == "merge" && expected.ConfirmDeletes != 0 {
 		return nil, ErrConfigDeleteConfirm
 	}
+	_, usableAlertRoute, err := alertRoutes(tx)
+	if err != nil {
+		return nil, err
+	}
 	if err := applyConfigPlan(tx, plan); err != nil {
+		return nil, err
+	}
+	if err := checkAlertRoutes(tx, usableAlertRoute); err != nil {
 		return nil, err
 	}
 	// 在提交前读取最终设置；提交后仅交换内存 map，不出现成功提交但缓存重载失败的窗口。
@@ -864,7 +885,7 @@ func normalizeConfigExclusion(v ConfigExclusion) (ConfigExclusion, error) {
 	v.URLPrefix = strings.TrimSpace(v.URLPrefix)
 	v.Param = strings.TrimSpace(v.Param)
 	v.Note = strings.TrimSpace(v.Note)
-	if v.RuleID <= 0 || v.RuleID > 9999999 || len(v.URLPrefix) > 512 || len(v.Note) > 2048 || (v.Param != "" && !configExclusionParamRe.MatchString(v.Param)) {
+	if v.RuleID <= 0 || v.RuleID > 9999999 || len(v.URLPrefix) > 512 || len(v.Note) > 2048 || !ValidExclusionParam(v.Param, v.URLPrefix, v.SiteDomain != "") {
 		return v, configInvalid("豁免字段无效")
 	}
 	return v, nil

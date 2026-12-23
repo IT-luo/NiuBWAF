@@ -206,6 +206,53 @@ func TestExclusions(t *testing.T) {
 		}
 	}
 }
+func TestStrictJSONArrayFieldExclusions(t *testing.T) {
+	e, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    int
+		value string
+	}{
+		{932200, `"Children's books & games / office supplies"`},
+		{942134, `"Confirm the size is < 24 cm and the weight is > 320 g."`},
+		{941320, `"<p>Open Monday–Friday, 9 am to 5 pm.</p>"`},
+	} {
+		body := func(field string) []byte {
+			return []byte(`{"items":[{"` + field + `":` + tc.value + `},{"` + field + `":` + tc.value + `}]}`)
+		}
+		req := &RequestInfo{ClientIP: "192.0.2.1", ServerIP: "127.0.0.1", Method: "POST", URL: "/api/editor?locale=en", Proto: "HTTP/1.1",
+			Headers: http.Header{"Host": {"example.test"}, "Content-Type": {"application/json"}, "User-Agent": {"Mozilla/5.0"}, "Accept": {"application/json"}},
+			Body:    body("content")}
+		req.Headers.Set("Content-Length", strconv.Itoa(len(req.Body)))
+		if got := e.Detect("strict", nil, req); !got.Blocked || got.RuleID != tc.id {
+			t.Fatalf("fixture for rule %d did not reproduce the false positive: %+v", tc.id, got)
+		}
+		scope := []Exclusion{{RuleID: tc.id, URLPrefix: "/api/editor", Param: "json.items[].content"}}
+		if tc.id == 941320 {
+			// HTML markup in this field also triggers the SQL comparison heuristic.
+			scope = append(scope, Exclusion{RuleID: 942134, URLPrefix: "/api/editor", Param: "json.items[].content"})
+		}
+		if err := e.PrepareExclusions("strict", scope, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.Detect("strict", scope, req); got.Blocked {
+			t.Fatalf("scoped rule %d still blocks the fixture: %+v", tc.id, got)
+		}
+		req.Body = body("other")
+		req.Headers.Set("Content-Length", strconv.Itoa(len(req.Body)))
+		if got := e.Detect("strict", scope, req); !got.Blocked {
+			t.Fatalf("rule %d exemption affected a different field", tc.id)
+		}
+		req.URL, req.Body = "/api/editor-other", body("content")
+		req.Headers.Set("Content-Length", strconv.Itoa(len(req.Body)))
+		if got := e.Detect("strict", scope, req); !got.Blocked {
+			t.Fatalf("rule %d exemption affected a sibling route", tc.id)
+		}
+	}
+}
+
 func TestConfirmCodeInj(t *testing.T) {
 	e, err := New()
 	if err != nil {

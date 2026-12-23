@@ -80,13 +80,14 @@ func syncMirror(ctx context.Context, client *http.Client, official, target, bran
 	if len(incoming) < 100 || len(incoming)*2 < len(previous) {
 		return "", fmt.Errorf("refusing unusually small list: %d entries, current Gitee file has %d", len(incoming), len(previous))
 	}
-	if maps.Equal(incoming, previous) {
+	if maps.Equal(incoming, previous) && !torfeed.SnapshotTime(string(previousBody)).IsZero() {
 		return fmt.Sprintf("Gitee mirror is current (%d entries)", len(incoming)), nil
 	}
 	if check {
 		return fmt.Sprintf("Validated %d official entries and %d mirrored entries; update available", len(incoming), len(previous)), nil
 	}
-	content := strings.Join(slices.Sorted(maps.Keys(incoming)), "\n") + "\n"
+	content := torfeed.SnapshotHeader + time.Now().UTC().Format(time.RFC3339) + "\n" +
+		strings.Join(slices.Sorted(maps.Keys(incoming)), "\n") + "\n"
 	body, err := json.Marshal(map[string]string{
 		"access_token": token,
 		"branch":       branch,

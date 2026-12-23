@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1285,8 +1284,6 @@ func validateSiteCertificate(cert, key string, domains ...string) error {
 	return nil
 }
 
-var paramRe = regexp.MustCompile(`^[A-Za-z0-9_.\-\[\]]+$`)
-
 func (a *API) addExclusion(w http.ResponseWriter, r *http.Request) {
 	var e store.Exclusion
 	if !decodeJSON(w, r, &e, jsonBodyLimit) {
@@ -1307,8 +1304,8 @@ func (a *API) addExclusion(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "URL 前缀过长")
 		return
 	}
-	if e.Param != "" && !paramRe.MatchString(e.Param) {
-		writeErr(w, 400, "参数名仅允许字母、数字、_ . - [ ]")
+	if !store.ValidExclusionParam(e.Param, e.URLPrefix, e.SiteID > 0) {
+		writeErr(w, 400, "参数名格式无效。JSON 数组字段示例 json.items[].title，须指定站点和 URL 前缀")
 		return
 	}
 	if err := a.Proxy.EditRuntime(func(edit *store.RuntimeEdit) error { return edit.AddExclusion(&e) }); err != nil {
@@ -1817,6 +1814,10 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Finish the SQLite write before runtime publication acquires the engine build lock.
 	err := a.Store.SetSettingsWithAudit(updates, consoleUser(r).Username, "修改设置", strings.Join(keysOf(updates), ","))
 	if err != nil {
+		if errors.Is(err, store.ErrLastAlertRoute) {
+			writeAlertSubscriptionError(w, err)
+			return
+		}
 		log.Printf("应用或保存设置失败: %v", err)
 		writeErr(w, http.StatusInternalServerError, "应用或保存设置失败")
 		return
@@ -1831,6 +1832,10 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeRuntimeEditError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, store.ErrLastAlertRoute) {
+		writeAlertSubscriptionError(w, err)
+		return
+	}
 	if errors.Is(err, store.ErrRuntimeCandidate) {
 		log.Printf("代理候选配置未提交: %v", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

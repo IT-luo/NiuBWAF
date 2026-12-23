@@ -211,6 +211,15 @@ func (s *Store) ListAlertSubscriptions() ([]AlertSubscription, error) {
 }
 
 func (s *Store) SaveAlertSubscription(item *AlertSubscription) error {
+	candidate := *item
+	if err := s.editAlertRoutes(func(tx *sql.Tx) error { return saveAlertSubscription(tx, &candidate) }); err != nil {
+		return err
+	}
+	item.ID = candidate.ID
+	return nil
+}
+
+func saveAlertSubscription(db configWriter, item *AlertSubscription) error {
 	switch item.Event {
 	case AlertAttackSpike, AlertCertificateExpiry, AlertAutoShield:
 	default:
@@ -230,7 +239,7 @@ func (s *Store) SaveAlertSubscription(item *AlertSubscription) error {
 	channels := strings.Join(item.Channels, ",")
 	if item.SiteID != 0 {
 		var exists bool
-		if err := s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM sites WHERE id=?)`, item.SiteID).Scan(&exists); err != nil {
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sites WHERE id=?)`, item.SiteID).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {
@@ -238,7 +247,7 @@ func (s *Store) SaveAlertSubscription(item *AlertSubscription) error {
 		}
 	}
 	if item.ID == 0 {
-		res, err := s.DB.Exec(`INSERT INTO alert_subscriptions (site_id,event,channels,enabled)
+		res, err := db.Exec(`INSERT INTO alert_subscriptions (site_id,event,channels,enabled)
 			SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM alert_subscriptions)<300
 			AND (?=0 OR EXISTS(SELECT 1 FROM sites WHERE id=?)) ON CONFLICT(site_id,event) DO NOTHING`,
 			item.SiteID, item.Event, channels, item.Enabled, item.SiteID, item.SiteID)
@@ -249,21 +258,82 @@ func (s *Store) SaveAlertSubscription(item *AlertSubscription) error {
 		return err
 	}
 	var exists bool
-	if err := s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM alert_subscriptions WHERE id=?)`, item.ID).Scan(&exists); err != nil {
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM alert_subscriptions WHERE id=?)`, item.ID).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
 		return sql.ErrNoRows
 	}
-	res, err := s.DB.Exec(`UPDATE OR IGNORE alert_subscriptions SET site_id=?,event=?,channels=?,enabled=?
+	res, err := db.Exec(`UPDATE OR IGNORE alert_subscriptions SET site_id=?,event=?,channels=?,enabled=?
 		WHERE id=? AND (?=0 OR EXISTS(SELECT 1 FROM sites WHERE id=?))`,
 		item.SiteID, item.Event, channels, item.Enabled, item.ID, item.SiteID, item.SiteID)
 	return alertMutationResult(res, err, ErrAlertSubscriptionConflict)
 }
 
 func (s *Store) DeleteAlertSubscription(id int64) error {
-	res, err := s.DB.Exec(`DELETE FROM alert_subscriptions WHERE id=?`, id)
-	return alertMutationResult(res, err, sql.ErrNoRows)
+	return s.editAlertRoutes(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`DELETE FROM alert_subscriptions WHERE id=?`, id)
+		return alertMutationResult(res, err, sql.ErrNoRows)
+	})
+}
+
+var ErrLastAlertRoute = errors.New("订阅模式至少需要一条有效告警订阅。请先添加可用订阅或切回原有通知模式")
+
+// alertRoutes reports whether the persisted mode uses subscriptions and at
+// least one enabled subscription has a valid configured HTTPS destination.
+func alertRoutes(db configWriter) (active, usable bool, err error) {
+	var mode string
+	err = db.QueryRow(`SELECT COALESCE((SELECT value FROM settings WHERE key='alert_routing_mode'),'')`).Scan(&mode)
+	if err != nil || mode != AlertSubscriptionsMode {
+		return false, false, err
+	}
+	for _, channel := range AlertChannels() {
+		var endpoint string
+		var enabled bool
+		err := db.QueryRow(`SELECT COALESCE((SELECT value FROM settings WHERE key=?),''),
+			EXISTS(SELECT 1 FROM alert_subscriptions WHERE enabled=1 AND instr(',' || channels || ',', ?) > 0)`,
+			"alert_"+channel, ","+channel+",").Scan(&endpoint, &enabled)
+		if err != nil {
+			return true, false, err
+		}
+		if enabled && ValidAlertEndpoint(strings.TrimSpace(endpoint)) {
+			return true, true, nil
+		}
+	}
+	return true, false, nil
+}
+
+func checkAlertRoutes(db configWriter, requireUsable bool) error {
+	if !requireUsable {
+		return nil
+	}
+	active, usable, err := alertRoutes(db)
+	if err == nil && active && !usable {
+		return ErrLastAlertRoute
+	}
+	return err
+}
+
+func (s *Store) editAlertRoutes(edit func(*sql.Tx) error) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockRuntimeWriter(tx); err != nil {
+		return err
+	}
+	_, usable, err := alertRoutes(tx)
+	if err != nil {
+		return err
+	}
+	if err := edit(tx); err != nil {
+		return err
+	}
+	if err := checkAlertRoutes(tx, usable); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func alertMutationResult(res sql.Result, err, zero error) error {

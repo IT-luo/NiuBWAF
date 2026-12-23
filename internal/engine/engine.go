@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -242,6 +243,7 @@ SecRule REQUEST_HEADERS:Content-Type "@rx ^[^/;[:blank:]]+/[^;[:blank:]]+[+]xml[
 SecResponseBodyAccess On
 SecResponseBodyLimit %d
 SecResponseBodyMimeType text/plain text/html text/xml application/xml application/json
+SecRule RESPONSE_HEADERS:Content-Type "@rx ^application/[^/;[:space:]]+[+]json[[:space:]]*(?:;|$)" "id:100014,phase:3,t:none,t:lowercase,pass,nolog,ctl:forceResponseBodyVariable=On"
 SecAuditEngine Off
 Include @crs-setup-lts.conf.example
 SecAction "id:900000,phase:1,nolog,pass,t:none,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d"
@@ -301,10 +303,30 @@ func exclusionDirectives(excl []Exclusion) string {
 	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	for i, x := range excl {
 		ctl := fmt.Sprintf("ctl:ruleRemoveById=%d", x.RuleID)
+		arrayField := false
 		if x.Param != "" {
-			ctl = fmt.Sprintf("ctl:ruleRemoveTargetById=%d;ARGS:%s", x.RuleID, x.Param)
+			id, target := x.RuleID, x.Param
+			if strings.HasPrefix(target, "json.") {
+				// These CRS scoring rules consume TX state. Scope the removal
+				// to the JSON field on the producer, which sees the ARGS value.
+				switch id {
+				case 942133:
+					id = 942130
+				case 942134:
+					id = 942131
+				}
+				if x.URLPrefix != "" && strings.Contains(target, "[]") {
+					arrayField = true
+					quoted := strings.ReplaceAll(regexp.QuoteMeta(target), `\[\]`, `\.[0-9]+`)
+					target = "/^" + quoted + "$/"
+				}
+			}
+			ctl = fmt.Sprintf("ctl:ruleRemoveTargetById=%d;ARGS:%s", id, target)
 		}
-		if x.URLPrefix != "" {
+		if arrayField {
+			pattern := "^" + regexp.QuoteMeta(strings.TrimRight(x.URLPrefix, "/")) + `(?:[/?]|$)`
+			fmt.Fprintf(&b, "SecRule REQUEST_URI \"@rx %s\" \"id:%d,phase:1,pass,nolog,t:none,%s\"\n", esc.Replace(pattern), 100100+i, ctl)
+		} else if x.URLPrefix != "" {
 			fmt.Fprintf(&b, "SecRule REQUEST_URI \"@beginsWith %s\" \"id:%d,phase:1,pass,nolog,t:none,%s\"\n", esc.Replace(x.URLPrefix), 100100+i, ctl)
 		} else {
 			fmt.Fprintf(&b, "SecAction \"id:%d,phase:1,pass,nolog,%s\"\n", 100100+i, ctl)

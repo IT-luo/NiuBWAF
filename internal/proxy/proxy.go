@@ -127,6 +127,7 @@ type Proxy struct {
 	upstreamTransport *http.Transport
 	uploadBudget      uploadBudget
 	inspectionBytes   atomic.Int64
+	largeScanBytes    atomic.Int64
 	responseBytes     atomic.Int64
 	siteAuthInFlight  atomic.Int32
 	diagnostics       diagnosticCache
@@ -1028,6 +1029,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Method: r.Method, URL: r.URL.RequestURI(), Proto: r.Proto,
 		Headers: hdr, Body: body, Upload: upload,
 	}
+	// Raw-body buffering and rule evaluation have different costs. Admit large
+	// in-memory scans after reading the body, so slow clients cannot hold a scan
+	// reservation. Keep a separate budget so small requests can still proceed.
+	var finishScan func()
+	if len(body) >= largeScanThreshold && upload == nil {
+		weight := max(int64(len(body)), largeScanMinWeight)
+		if !p.reserveLargeScan(weight) {
+			metrics.Default.IncOverloadRejected("inspection_compute")
+			sw.diagnostic.setWAFDecision("rejected", "大请求体检测容量已满", "inspection_compute", 0)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "大请求体检测繁忙，请稍后重试", http.StatusServiceUnavailable)
+			p.Store.AddTraffic(site.ID, false, 0)
+			return
+		}
+		finishScan = sync.OnceFunc(func() { p.largeScanBytes.Add(-weight) })
+		defer finishScan()
+	}
 	detect := func(info *engine.RequestInfo) engine.Result {
 		if matchedUpload {
 			return p.engineFor(site).DetectUpload(site.WAFMode, site.excl, info, int(limit))
@@ -1077,6 +1095,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			logEvent("observed", "semantic", hit.Msg, hit.RuleID, http.StatusOK)
 		}
+	}
+
+	if finishScan != nil {
+		finishScan()
 	}
 
 	// 动态防护要求写操作携带由植入 JS 签发的动态令牌。
@@ -1187,6 +1209,24 @@ func newUpstreamTransport(limit int) *http.Transport {
 var upstreamTransport = newUpstreamTransport(DefaultUpstreamConnections)
 
 const inspectionBodyBudget int64 = 32 << 20
+
+const (
+	largeScanThreshold = 64 << 10
+	largeScanMinWeight = 256 << 10
+	largeScanBudget    = 2 << 20
+)
+
+func (p *Proxy) reserveLargeScan(weight int64) bool {
+	for {
+		used := p.largeScanBytes.Load()
+		if weight > largeScanBudget-used {
+			return false
+		}
+		if p.largeScanBytes.CompareAndSwap(used, used+weight) {
+			return true
+		}
+	}
+}
 
 // bodyInspectLimit 返回请求体缓冲上限，完整检查还受引擎送检上限约束。
 func (p *Proxy) bodyInspectLimit() int64 { return inspectLimit(p.Store.GetSetting("body_inspect_kb")) }

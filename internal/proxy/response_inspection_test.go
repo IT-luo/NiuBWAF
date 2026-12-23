@@ -85,6 +85,7 @@ func TestResponseInspectionPreservesPayloadAndReportsCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	large := strings.Repeat("a", 20<<10)
+	const problem = `{"title":"Inventory item unavailable"}`
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/gzip":
@@ -94,6 +95,9 @@ func TestResponseInspectionPreservesPayloadAndReportsCoverage(t *testing.T) {
 		case "/events":
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: test\n\n")
+		case "/problem":
+			w.Header().Set("Content-Type", "Application/Problem+JSON; charset=utf-8")
+			_, _ = io.WriteString(w, problem)
 		default:
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = io.WriteString(w, large)
@@ -111,6 +115,7 @@ func TestResponseInspectionPreservesPayloadAndReportsCoverage(t *testing.T) {
 	p := newBotTestProxy(t, st, origin.URL)
 	for _, tc := range []struct{ route, expected, coverage string }{
 		{"/gzip", compressed.String(), "complete"}, {"/events", "data: test\n\n", "stream"}, {"/large", large, "partial"},
+		{"/problem", problem, "complete"},
 	} {
 		before := metrics.Default.ResponseInspectionCounts()[tc.coverage]
 		req := httptest.NewRequest(http.MethodGet, "http://inspect.test"+tc.route, nil)

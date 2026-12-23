@@ -113,7 +113,9 @@ func responseBodyInspectionSkip(method string, resp *http.Response, mediaType, e
 	switch mediaType {
 	case "text/plain", "text/html", "text/xml", "application/xml", "application/json":
 	default:
-		return "media_type"
+		if !strings.HasPrefix(mediaType, "application/") || !strings.HasSuffix(mediaType, "+json") {
+			return "media_type"
+		}
 	}
 	if encoding != "" && encoding != "identity" && encoding != "gzip" {
 		return "encoding"

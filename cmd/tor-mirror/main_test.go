@@ -18,7 +18,7 @@ func TestMirrorSyncPreservesLastGoodFile(t *testing.T) {
 	for i := 1; i <= 200; i++ {
 		fmt.Fprintf(&b, "192.0.2.%d\n", i)
 	}
-	current := b.String()
+	current := torfeed.SnapshotHeader + "2025-01-01T00:00:00Z\n" + b.String()
 	changed := current + "198.51.100.1\n"
 	sha := strings.Repeat("a", 40)
 	for _, tc := range []struct {
@@ -86,7 +86,7 @@ func TestMirrorSyncPreservesLastGoodFile(t *testing.T) {
 			if tc.write == 200 {
 				want, _ := torfeed.Parse(tc.list)
 				got, err := torfeed.Parse(stored)
-				if err != nil || !maps.Equal(got, want) {
+				if err != nil || !maps.Equal(got, want) || torfeed.SnapshotTime(stored).IsZero() {
 					t.Fatalf("mirror content does not match the validated list: %v", err)
 				}
 			} else if stored != current {

@@ -32,11 +32,12 @@ const (
 // TorList 维护 Tor 出口节点集合，用于标记匿名出口流量
 type TorList struct {
 	intelRefresh
-	mu      sync.RWMutex
-	set     map[string]bool
-	updated string
-	source  string
-	dataDir string
+	mu         sync.RWMutex
+	set        map[string]bool
+	updated    string
+	snapshotAt string
+	source     string
+	dataDir    string
 }
 
 func NewTorList(dataDir string) *TorList {
@@ -78,7 +79,7 @@ func (t *TorList) Has(ip string) bool {
 func (t *TorList) Status() map[string]any {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return map[string]any{"count": len(t.set), "updated": t.updated, "source": t.source}
+	return map[string]any{"count": len(t.set), "updated": t.updated, "snapshot_at": t.snapshotAt, "source": t.source}
 }
 
 // Refresh 优先拉取 Tor 官方出口列表，失败后尝试镜像。
@@ -113,15 +114,20 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 	defer t.writer.Unlock()
 	t.task.Begin()
 	ctx := t.context()
-	load := func(address string) (map[string]bool, error) {
+	load := func(address string) (map[string]bool, string, error) {
 		body, err := fetch(ctx, address)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return torfeed.Parse(body)
+		set, err := torfeed.Parse(body)
+		var stamp string
+		if published := torfeed.SnapshotTime(body); !published.IsZero() {
+			stamp = published.Format(time.RFC3339)
+		}
+		return set, stamp, err
 	}
 	source := torOfficial
-	set, err := load(torOfficialURL)
+	set, snapshot, err := load(torOfficialURL)
 	if err != nil {
 		if ctx.Err() != nil {
 			t.task.End(ctx, err)
@@ -129,7 +135,7 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 		}
 		log.Printf("Tor 官方源刷新失败，尝试镜像: %s", torRefreshFailure(err))
 		source = mirrorSource
-		set, err = load(mirrorURL)
+		set, snapshot, err = load(mirrorURL)
 	}
 	defer func() { t.task.End(ctx, err) }()
 	if err != nil || ctx.Err() != nil {
@@ -141,9 +147,9 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 	now := time.Now().Format("2006-01-02 15:04:05")
 	t.mu.Lock()
 	t.set = set
-	t.updated, t.source = now, source
+	t.updated, t.source, t.snapshotAt = now, source, snapshot
 	t.mu.Unlock()
-	if err = t.saveCache(set, now, source); err != nil {
+	if err = t.saveCache(set, now, source, snapshot); err != nil {
 		log.Printf("tor 内存已更新，磁盘缓存保存失败：%v", err)
 	}
 	log.Printf("Tor 出口列表已刷新（%s）：%d 个", source, len(set))
@@ -161,9 +167,10 @@ func torRefreshFailure(err error) string {
 }
 
 type torCache struct {
-	Updated string   `json:"updated"`
-	Source  string   `json:"source,omitempty"`
-	IPs     []string `json:"ips"`
+	Updated    string   `json:"updated"`
+	SnapshotAt string   `json:"snapshot_at,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	IPs        []string `json:"ips"`
 }
 
 func (t *TorList) cachePath() string { return filepath.Join(t.dataDir, "tor_cache.json") }
@@ -183,7 +190,7 @@ func (t *TorList) loadCache() {
 	}
 	t.mu.Lock()
 	t.set = set
-	t.updated, t.source = c.Updated, "磁盘缓存"
+	t.updated, t.source, t.snapshotAt = c.Updated, "磁盘缓存", c.SnapshotAt
 	switch c.Source {
 	case torOfficial, torGitee, torCustom:
 		t.source += " · " + c.Source
@@ -191,10 +198,10 @@ func (t *TorList) loadCache() {
 	t.mu.Unlock()
 }
 
-func (t *TorList) saveCache(set map[string]bool, updated, source string) error {
+func (t *TorList) saveCache(set map[string]bool, updated, source, snapshot string) error {
 	ips := make([]string, 0, len(set))
 	for ip := range set {
 		ips = append(ips, ip)
 	}
-	return writeIntelCache(t.cachePath(), torCache{Updated: updated, Source: source, IPs: ips})
+	return writeIntelCache(t.cachePath(), torCache{Updated: updated, Source: source, SnapshotAt: snapshot, IPs: ips})
 }

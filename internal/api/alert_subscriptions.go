@@ -70,23 +70,12 @@ func (a *API) alertSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "告警投递模式无效")
 			return
 		}
-		if input.Mode == store.AlertSubscriptionsMode {
-			items, err := a.Store.ListAlertSubscriptions()
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "读取告警订阅失败")
-				return
-			}
-			if !slices.ContainsFunc(items, func(item store.AlertSubscription) bool {
-				return item.Enabled && slices.ContainsFunc(item.Channels, func(channel string) bool {
-					return store.ValidAlertEndpoint(strings.TrimSpace(a.Store.GetSetting("alert_" + channel)))
-				})
-			}) {
-				writeErr(w, http.StatusConflict, "请先启用至少一条使用有效 HTTPS 渠道的订阅")
-				return
-			}
-		}
 		settings := map[string]string{"alert_routing_mode": input.Mode}
 		if err := a.Store.SetSettingsWithAudit(settings, consoleUser(r).Username, "修改告警投递模式", input.Mode); err != nil {
+			if errors.Is(err, store.ErrLastAlertRoute) {
+				writeAlertSubscriptionError(w, err)
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, "保存告警投递模式失败")
 			return
 		}
@@ -147,7 +136,7 @@ func writeAlertSubscriptionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrAlertSubscriptionInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, store.ErrAlertSubscriptionConflict):
+	case errors.Is(err, store.ErrAlertSubscriptionConflict), errors.Is(err, store.ErrLastAlertRoute):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, sql.ErrNoRows):
 		writeErr(w, http.StatusNotFound, "告警订阅不存在")

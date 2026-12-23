@@ -40,7 +40,20 @@ func TestAlertSubscriptionsRouteRequiresAdminAndSupportsLifecycle(t *testing.T) 
 	if updated.Code != 200 || a.Store.AlertRoutingMode() != "subscriptions" {
 		t.Fatalf("unexpected mode status %d: %s", updated.Code, updated.Body)
 	}
-	if w := request(roleAdmin, http.MethodDelete, fmt.Sprintf("%s/%d", routes, item.ID), ""); w.Code != 200 {
+	itemURL := fmt.Sprintf("%s/%d", routes, item.ID)
+	for _, edit := range []struct{ method, path, body string }{
+		{http.MethodPut, itemURL, strings.Replace(body, `"enabled":true`, `"enabled":false`, 1)},
+		{http.MethodDelete, itemURL, ""},
+		{http.MethodPut, "/api/settings", `{"alert_webhook":""}`},
+	} {
+		if w := request(roleAdmin, edit.method, edit.path, edit.body); w.Code != http.StatusConflict {
+			t.Fatalf("last active route changed: %s %s returned %d: %s", edit.method, edit.path, w.Code, w.Body)
+		}
+	}
+	if w := request(roleAdmin, http.MethodPut, routes+"/mode", `{"mode":"legacy"}`); w.Code != 200 {
+		t.Fatalf("could not switch to legacy: %d %s", w.Code, w.Body)
+	}
+	if w := request(roleAdmin, http.MethodDelete, itemURL, ""); w.Code != 200 {
 		t.Fatalf("unexpected delete status %d: %s", w.Code, w.Body)
 	}
 	if w := request(roleAdmin, http.MethodGet, "/api/alert/deliveries", ""); w.Code != 200 {

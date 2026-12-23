@@ -130,6 +130,8 @@ func writeSavedConfigConflict(w http.ResponseWriter) {
 
 func writeConfigSyncError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrLastAlertRoute):
+		writeAlertSubscriptionError(w, err)
 	case errors.Is(err, store.ErrRuntimeCandidate):
 		writeRuntimeEditError(w, err, "配置同步失败")
 	case errors.Is(err, store.ErrConfigConflict):

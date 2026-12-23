@@ -1527,7 +1527,7 @@ function exclForm(e) {
     <div class="form-row"><label>规则 ID（攻击日志中的规则编号）</label><input id="x-rule" type="number" min="1" value="${e.rule_id || ''}" placeholder="如 942100"></div>
   </div>
   <div class="form-row"><label>URL 前缀（留空 = 全部路径）</label><input id="x-prefix" value="${esc(e.url_prefix || '')}" placeholder="/api/upload"></div>
-  <div class="form-row"><label>参数名（留空 = 全部参数；仅作用于 URL 参数）</label><input id="x-param" value="${esc(e.param || '')}" placeholder="content"></div>
+  <div class="form-row"><label>参数或 JSON 字段（数组字段须指定站点和 URL 前缀）</label><input id="x-param" value="${esc(e.param || '')}" placeholder="json.items[].title"></div>
   <div class="form-row"><label>备注</label><input id="x-note" value="${esc(e.note || '')}" placeholder="误报原因说明"></div>
   <div class="modal-actions"><button class="btn ghost" onclick="closeModal()">取消</button>
   <button class="btn" onclick="saveExcl()">保存</button></div>

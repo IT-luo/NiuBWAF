@@ -104,6 +104,38 @@ func TestReadRequestBodyPreservesBytesAndErrors(t *testing.T) {
 	}
 }
 
+func TestLargeScanCapacityPreservesSmallRequestsAndRecovers(t *testing.T) {
+	large := `{"description":"` + strings.Repeat("office notebooks and supplies. ", 2300) + `"}`
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || (string(body) != large && string(body) != `{}`) {
+			t.Errorf("unexpected origin payload: %d bytes, err %v", len(body), err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	p := newSecurityTestProxy(t, store.Site{Domain: "inspection.test", Upstream: origin.URL, Enabled: true},
+		map[string]string{"body_scan_kb": "128"})
+	send := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://inspection.test/catalog", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+	p.largeScanBytes.Store(largeScanBudget)
+	if rec := send(large); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("saturated: HTTP %d", rec.Code)
+	}
+	if rec := send(`{}`); rec.Code != http.StatusNoContent || p.largeScanBytes.Load() != largeScanBudget {
+		t.Fatalf("small request: HTTP %d, scan reservation %d", rec.Code, p.largeScanBytes.Load())
+	}
+	p.largeScanBytes.Store(0)
+	if rec := send(large); rec.Code != http.StatusNoContent || p.largeScanBytes.Load() != 0 {
+		t.Fatalf("recovered: HTTP %d, scan reservation %d", rec.Code, p.largeScanBytes.Load())
+	}
+}
+
 func BenchmarkReadSmallRequestBody(b *testing.B) {
 	body := bytes.Repeat([]byte("a"), 2435)
 	for _, method := range []struct {

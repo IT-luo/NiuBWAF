@@ -917,11 +917,32 @@ func (s *Store) setSettings(values map[string]string, entry *AuditLog, auditID i
 		return err
 	}
 	defer tx.Rollback()
+	var checkRoutes bool
+	for key := range values {
+		switch key {
+		case "alert_routing_mode", "alert_webhook", "alert_dingtalk", "alert_wecom":
+			checkRoutes = true
+		}
+	}
+	var requireRoute bool
+	if checkRoutes {
+		if err := lockRuntimeWriter(tx); err != nil {
+			return err
+		}
+		_, usable, err := alertRoutes(tx)
+		if err != nil {
+			return err
+		}
+		requireRoute = usable || (entry != nil && values["alert_routing_mode"] == AlertSubscriptionsMode)
+	}
 	for key, value := range values {
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES(?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
 			return err
 		}
+	}
+	if err := checkAlertRoutes(tx, requireRoute); err != nil {
+		return err
 	}
 	if entry != nil {
 		if auditID == 0 {
@@ -1049,12 +1070,21 @@ func (e *RuntimeEdit) UpdateSiteIfRevision(t *Site, replaceTLS, keepUpstream boo
 }
 
 func (s *Store) DeleteSite(id int64) error {
-	return (&RuntimeEdit{s.DB}).DeleteSite(id)
+	return s.editAlertRoutes(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM sites WHERE id=?`, id)
+		return err
+	})
 }
 
 func (e *RuntimeEdit) DeleteSite(id int64) error {
-	_, err := e.db.Exec(`DELETE FROM sites WHERE id=?`, id)
-	return err
+	_, usable, err := alertRoutes(e.db)
+	if err != nil {
+		return err
+	}
+	if _, err := e.db.Exec(`DELETE FROM sites WHERE id=?`, id); err != nil {
+		return err
+	}
+	return checkAlertRoutes(e.db, usable)
 }
 
 func (s *Store) LogAttack(l *AttackLog) error {
