@@ -127,7 +127,7 @@ type Proxy struct {
 	upstreamTransport *http.Transport
 	uploadBudget      uploadBudget
 	inspectionBytes   atomic.Int64
-	largeScanBytes    atomic.Int64
+	largeScans        largeScanQueue
 	responseBytes     atomic.Int64
 	siteAuthInFlight  atomic.Int32
 	diagnostics       diagnosticCache
@@ -1021,21 +1021,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
 	}
 
-	// Go 将 Host 提升至 r.Host，需补回供 CRS 协议检查（920280 等）使用
-	hdr := r.Header.Clone()
-	hdr.Set("Host", r.Host)
-	requestInfo := &engine.RequestInfo{
-		ClientIP: ip, ServerIP: "127.0.0.1",
-		Method: r.Method, URL: r.URL.RequestURI(), Proto: r.Proto,
-		Headers: hdr, Body: body, Upload: upload,
-	}
 	// Raw-body buffering and rule evaluation have different costs. Admit large
 	// in-memory scans after reading the body, so slow clients cannot hold a scan
 	// reservation. Keep a separate budget so small requests can still proceed.
 	var finishScan func()
 	if len(body) >= largeScanThreshold && upload == nil {
-		weight := max(int64(len(body)), largeScanMinWeight)
-		if !p.reserveLargeScan(weight) {
+		finishScan = p.largeScans.acquire(r.Context(), int64(len(body)), largeScanWait)
+		if finishScan == nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			metrics.Default.IncOverloadRejected("inspection_compute")
 			sw.diagnostic.setWAFDecision("rejected", "大请求体检测容量已满", "inspection_compute", 0)
 			w.Header().Set("Retry-After", "1")
@@ -1043,8 +1038,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.Store.AddTraffic(site.ID, false, 0)
 			return
 		}
-		finishScan = sync.OnceFunc(func() { p.largeScanBytes.Add(-weight) })
 		defer finishScan()
+	}
+	// Go 将 Host 提升至 r.Host，需补回供 CRS 协议检查（920280 等）使用
+	hdr := r.Header.Clone()
+	hdr.Set("Host", r.Host)
+	requestInfo := &engine.RequestInfo{
+		ClientIP: ip, ServerIP: "127.0.0.1",
+		Method: r.Method, URL: r.URL.RequestURI(), Proto: r.Proto,
+		Headers: hdr, Body: body, Upload: upload,
 	}
 	detect := func(info *engine.RequestInfo) engine.Result {
 		if matchedUpload {
@@ -1209,24 +1211,6 @@ func newUpstreamTransport(limit int) *http.Transport {
 var upstreamTransport = newUpstreamTransport(DefaultUpstreamConnections)
 
 const inspectionBodyBudget int64 = 32 << 20
-
-const (
-	largeScanThreshold = 64 << 10
-	largeScanMinWeight = 256 << 10
-	largeScanBudget    = 2 << 20
-)
-
-func (p *Proxy) reserveLargeScan(weight int64) bool {
-	for {
-		used := p.largeScanBytes.Load()
-		if weight > largeScanBudget-used {
-			return false
-		}
-		if p.largeScanBytes.CompareAndSwap(used, used+weight) {
-			return true
-		}
-	}
-}
 
 // bodyInspectLimit 返回请求体缓冲上限，完整检查还受引擎送检上限约束。
 func (p *Proxy) bodyInspectLimit() int64 { return inspectLimit(p.Store.GetSetting("body_inspect_kb")) }

@@ -123,17 +123,79 @@ func TestLargeScanCapacityPreservesSmallRequestsAndRecovers(t *testing.T) {
 		p.ServeHTTP(rec, req)
 		return rec
 	}
-	p.largeScanBytes.Store(largeScanBudget)
+	release := p.largeScans.acquire(t.Context(), largeScanBudget, 0)
+	if release == nil {
+		t.Fatal("could not reserve active capacity")
+	}
+	defer release()
+	if !p.largeScans.waiting.TryAcquire(largeScanQueueBudget) {
+		t.Fatal("could not reserve queue capacity")
+	}
 	if rec := send(large); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
 		t.Fatalf("saturated: HTTP %d", rec.Code)
 	}
-	if rec := send(`{}`); rec.Code != http.StatusNoContent || p.largeScanBytes.Load() != largeScanBudget {
-		t.Fatalf("small request: HTTP %d, scan reservation %d", rec.Code, p.largeScanBytes.Load())
+	p.largeScans.waiting.Release(largeScanQueueBudget)
+	largeResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() { largeResult <- send(large) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for p.largeScans.waiting.TryAcquire(largeScanQueueBudget) {
+		p.largeScans.waiting.Release(largeScanQueueBudget)
+		if time.Now().After(deadline) {
+			t.Fatal("large request did not enter queue")
+		}
+		time.Sleep(time.Millisecond)
 	}
-	p.largeScanBytes.Store(0)
-	if rec := send(large); rec.Code != http.StatusNoContent || p.largeScanBytes.Load() != 0 {
-		t.Fatalf("recovered: HTTP %d, scan reservation %d", rec.Code, p.largeScanBytes.Load())
+	if rec := send(`{}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("small request: HTTP %d", rec.Code)
 	}
+	release()
+	select {
+	case rec := <-largeResult:
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("queued request after recovery: HTTP %d", rec.Code)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("large request did not recover after release")
+	}
+	onceMore := p.largeScans.acquire(t.Context(), largeScanBudget, 0)
+	if onceMore == nil {
+		t.Fatal("active and waiting reservations were not released")
+	}
+	onceMore()
+}
+
+func TestLargeScanQueueReleasesCanceledAndExpiredReservations(t *testing.T) {
+	var q largeScanQueue
+	hold := q.acquire(t.Context(), largeScanBudget, time.Second)
+	if hold == nil {
+		t.Fatal("could not hold scan budget")
+	}
+	defer hold()
+	if release := q.acquire(t.Context(), largeScanMinWeight, time.Millisecond); release != nil {
+		release()
+		t.Fatal("expired acquisition started")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceled := make(chan func(), 1)
+	go func() { canceled <- q.acquire(ctx, largeScanMinWeight, time.Second) }()
+	deadline := time.Now().Add(time.Second)
+	for q.waiting.TryAcquire(largeScanQueueBudget) {
+		q.waiting.Release(largeScanQueueBudget)
+		if time.Now().After(deadline) {
+			t.Fatal("waiting reservation never acquired")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if release := <-canceled; release != nil {
+		release()
+		t.Fatal("canceled scan started")
+	}
+	if !q.waiting.TryAcquire(largeScanQueueBudget) {
+		t.Fatal("waiting budget leaked")
+	}
+	q.waiting.Release(largeScanQueueBudget)
 }
 
 func BenchmarkReadSmallRequestBody(b *testing.B) {
