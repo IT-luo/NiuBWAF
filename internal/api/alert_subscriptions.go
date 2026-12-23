@@ -36,12 +36,17 @@ func (a *API) alertSubscriptions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			configured := make(map[string]bool)
+			blocked := []string{}
 			for _, channel := range store.AlertChannels() {
-				configured[channel] = strings.TrimSpace(a.Store.GetSetting("alert_"+channel)) != ""
+				endpoint := strings.TrimSpace(a.Store.GetSetting("alert_" + channel))
+				configured[channel] = store.ValidAlertEndpoint(endpoint)
+				if endpoint != "" && !configured[channel] {
+					blocked = append(blocked, channel)
+				}
 			}
 			writeJSON(w, map[string]any{
 				"mode": a.Store.AlertRoutingMode(), "alert_enabled": a.Store.GetSetting("alert_enabled") == "on",
-				"channels": configured, "subscriptions": items,
+				"channels": configured, "blocked_channels": blocked, "subscriptions": items,
 			})
 		case http.MethodPost:
 			a.saveAlertSubscription(w, r, 0)
@@ -64,6 +69,21 @@ func (a *API) alertSubscriptions(w http.ResponseWriter, r *http.Request) {
 		if input.Mode != "legacy" && input.Mode != store.AlertSubscriptionsMode {
 			writeErr(w, http.StatusBadRequest, "告警投递模式无效")
 			return
+		}
+		if input.Mode == store.AlertSubscriptionsMode {
+			items, err := a.Store.ListAlertSubscriptions()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取告警订阅失败")
+				return
+			}
+			if !slices.ContainsFunc(items, func(item store.AlertSubscription) bool {
+				return item.Enabled && slices.ContainsFunc(item.Channels, func(channel string) bool {
+					return store.ValidAlertEndpoint(strings.TrimSpace(a.Store.GetSetting("alert_" + channel)))
+				})
+			}) {
+				writeErr(w, http.StatusConflict, "请先启用至少一条使用有效 HTTPS 渠道的订阅")
+				return
+			}
 		}
 		settings := map[string]string{"alert_routing_mode": input.Mode}
 		if err := a.Store.SetSettingsWithAudit(settings, consoleUser(r).Username, "修改告警投递模式", input.Mode); err != nil {
@@ -106,7 +126,7 @@ func (a *API) saveAlertSubscription(w http.ResponseWriter, r *http.Request, id i
 	if item.Enabled {
 		valid := store.AlertChannels()
 		for _, channel := range item.Channels {
-			if !slices.Contains(valid, channel) || strings.TrimSpace(a.Store.GetSetting("alert_"+channel)) == "" {
+			if !slices.Contains(valid, channel) || !store.ValidAlertEndpoint(strings.TrimSpace(a.Store.GetSetting("alert_"+channel))) {
 				writeErr(w, http.StatusBadRequest, "请选择已配置的通知渠道")
 				return
 			}

@@ -1,5 +1,5 @@
 # ---------- 构建阶段 ----------
-FROM golang:1.26.11-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party/coraza ./third_party/coraza

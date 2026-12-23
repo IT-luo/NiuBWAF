@@ -385,7 +385,7 @@ func (p *Proxy) deliverAlert(ctx context.Context, event, message string, fields 
 }
 
 func (p *Proxy) postJSONContext(ctx context.Context, rawURL string, payload any, robot bool) error {
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+	if !store.ValidAlertEndpoint(rawURL) {
 		return errAlertEndpoint
 	}
 	body, err := json.Marshal(payload)

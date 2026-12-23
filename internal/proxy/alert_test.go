@@ -54,7 +54,7 @@ func setAlertSetting(t *testing.T, p *Proxy, key, value string) {
 func newAlertCaptureServer(t *testing.T, statuses map[string]int) (*httptest.Server, <-chan capturedAlert) {
 	t.Helper()
 	requests := make(chan capturedAlert, 16)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -73,6 +73,7 @@ func newAlertCaptureServer(t *testing.T, statuses map[string]int) (*httptest.Ser
 		w.WriteHeader(status)
 	}))
 	t.Cleanup(server.Close)
+	useAlertTestTransport(t, server.Client().Transport.RoundTrip)
 	return server, requests
 }
 
@@ -102,6 +103,19 @@ func TestRobotAlertRequiresAcknowledgement(t *testing.T) {
 				t.Fatalf("robot acknowledgement = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+func TestAlertRejectsPreviouslySavedCleartextEndpoint(t *testing.T) {
+	p := newAlertTestProxy(t)
+	setAlertSetting(t, p, "alert_enabled", "on")
+	setAlertSetting(t, p, "alert_webhook", "http://notify.test/hook?token=legacy")
+	useAlertTestTransport(t, func(*http.Request) (*http.Response, error) {
+		t.Fatal("a cleartext notification reached the transport")
+		return nil, nil
+	})
+	if sent, err := p.Notify(t.Context(), "monitor.inspection", "notice", nil); sent || !errors.Is(err, errAlertEndpoint) {
+		t.Fatalf("sent=%t err=%v", sent, err)
 	}
 }
 
@@ -195,7 +209,7 @@ func TestProxyNotifyPayload(t *testing.T) {
 
 func TestAlertFailureHidesWebhookCredentials(t *testing.T) {
 	p := newAlertTestProxy(t)
-	setAlertSetting(t, p, "alert_webhook", "http://127.0.0.1:1/hook?token=TEST_WEBHOOK_TOKEN")
+	setAlertSetting(t, p, "alert_webhook", "https://127.0.0.1:1/hook?token=TEST_WEBHOOK_TOKEN")
 	result := p.AlertTest()["webhook"]
 	if !strings.HasPrefix(result, "失败:") || strings.Contains(result, "TEST_WEBHOOK_TOKEN") {
 		t.Fatal("alert test failed to redact the webhook URL")

@@ -2011,7 +2011,7 @@ async function settings() {
     </div>
     <p class="hint">仅填写实际前置代理的 IP 或 CIDR。公网入口须清理客户端自带的 X-Forwarded-For 和 X-Real-IP，并用连接来源重建转发头。WAF 从右向左检查完整的 X-Forwarded-For 链，无法识别客户端时使用直连 IP。没有 X-Forwarded-For 时才接受可信代理提供的单个 X-Real-IP。留空则始终使用直连 IP。</p>
   </div>
-  <div class="panel"><h3>告警通知（攻击激增推送）</h3>
+  <div class="panel"><h3>告警渠道与阈值</h3>
     <a class="ops-link" href="#/alerts">配置告警订阅与查看投递</a>
     <div class="toolbar">
       <select id="alert-enabled"><option value="off">关闭</option><option value="on">启用</option></select>
@@ -2026,7 +2026,7 @@ async function settings() {
     </div>
     <div style="margin-top:12px;display:flex;gap:10px"><button class="btn" onclick="saveAlert()">保存</button>
     <button class="btn ghost" onclick="testAlert()">发送测试</button></div>
-    <p class="hint">启用后，窗口内攻击事件数达到阈值即向已配置通道推送告警，冷却期内不重复发送。钉钉/企业微信填群机器人 Webhook；通用 Webhook 接收 {event,message,count,window,threshold,ts} JSON。修改即时生效。</p>
+    <p class="hint">总开关和渠道供各类告警共用。达到攻击激增阈值时，按「告警订阅」中的投递模式发送，冷却期内不重复发送。三个渠道均要求 HTTPS 地址，旧的 HTTP 地址需替换后才能继续投递。</p>
   </div>
   <div class="panel"><h3>自定义拦截页面</h3>
     <p class="hint" style="margin-bottom:10px">支持占位符：{{REQ_ID}} {{REASON}} {{CLIENT_IP}} {{DOMAIN}} {{TIME}} {{RULE_ID}}，留空使用默认页面。</p>

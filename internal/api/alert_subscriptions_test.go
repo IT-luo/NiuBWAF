@@ -25,10 +25,16 @@ func TestAlertSubscriptionsRouteRequiresAdminAndSupportsLifecycle(t *testing.T) 
 		t.Fatalf("unexpected initial status %d: %s", initial.Code, initial.Body)
 	}
 	body := `{"site_id":0,"event":"auto_shield","channels":["webhook"],"enabled":true}`
+	if w := request(roleAdmin, http.MethodPut, routes+"/mode", `{"mode":"subscriptions"}`); w.Code != http.StatusConflict || a.Store.AlertRoutingMode() != "legacy" {
+		t.Fatalf("accepted subscription mode without usable subscriptions: %d %s", w.Code, w.Body)
+	}
 	created := request(roleAdmin, http.MethodPost, routes, body)
 	var item struct{ ID int64 }
 	if created.Code != 200 || json.Unmarshal(created.Body.Bytes(), &item) != nil || item.ID == 0 {
 		t.Fatalf("unexpected create status %d: %s", created.Code, created.Body)
+	}
+	if w := request(roleAdmin, http.MethodPut, "/api/settings", `{"alert_webhook":"http://example.com/hook"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("accepted cleartext alert endpoint: %d %s", w.Code, w.Body)
 	}
 	updated := request(roleAdmin, http.MethodPut, routes+"/mode", `{"mode":"subscriptions"}`)
 	if updated.Code != 200 || a.Store.AlertRoutingMode() != "subscriptions" {

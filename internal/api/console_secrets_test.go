@@ -157,7 +157,7 @@ func TestAdminSettingsSecretsWriteOnly(t *testing.T) {
 	secrets := map[string]string{
 		"metrics_token": "TEST_METRICS_TOKEN", "intel_api_key": "TEST_INTEL_KEY",
 		"intel_api_url":  "https://example.test/ip/{ip}?token=TEST_INTEL_URL_TOKEN",
-		"alert_webhook":  "http://127.0.0.1:1/hook?token=TEST_WEBHOOK_TOKEN",
+		"alert_webhook":  "https://127.0.0.1:1/hook?token=TEST_WEBHOOK_TOKEN",
 		"alert_dingtalk": "https://example.test/hook?token=TEST_DINGTALK_TOKEN",
 		"alert_wecom":    "https://example.test/hook?token=TEST_WECOM_TOKEN",
 	}

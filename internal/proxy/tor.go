@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -82,7 +83,15 @@ func (t *TorList) Status() map[string]any {
 
 // Refresh 优先拉取 Tor 官方出口列表，失败后尝试镜像。
 func (t *TorList) Refresh() {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" || len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 	mirrorURL, mirrorSource := torMirrorURL, torGitee
 	if configured := strings.TrimSpace(os.Getenv("NIUBWAF_TOR_MIRROR_URL")); configured != "" {
 		u, err := url.Parse(configured)
@@ -118,14 +127,14 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 			t.task.End(ctx, err)
 			return
 		}
-		log.Printf("Tor 官方源刷新失败，尝试镜像: %v", err)
+		log.Printf("Tor 官方源刷新失败，尝试镜像: %s", torRefreshFailure(err))
 		source = mirrorSource
 		set, err = load(mirrorURL)
 	}
 	defer func() { t.task.End(ctx, err) }()
 	if err != nil || ctx.Err() != nil {
 		if ctx.Err() == nil {
-			log.Printf("Tor 出口列表刷新失败（沿用现有数据）: %v", err)
+			log.Printf("Tor 出口列表刷新失败（沿用现有数据）: %s", torRefreshFailure(err))
 		}
 		return
 	}
@@ -138,6 +147,17 @@ func (t *TorList) refreshFrom(mirrorURL, mirrorSource string, fetch func(context
 		log.Printf("tor 内存已更新，磁盘缓存保存失败：%v", err)
 	}
 	log.Printf("Tor 出口列表已刷新（%s）：%d 个", source, len(set))
+}
+
+func torRefreshFailure(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return "连接或 TLS 请求失败"
+	}
+	return err.Error()
 }
 
 type torCache struct {

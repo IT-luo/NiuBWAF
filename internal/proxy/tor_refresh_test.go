@@ -3,9 +3,18 @@ package proxy
 import (
 	"context"
 	"errors"
+	"net/url"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestTorRefreshErrorDoesNotRevealMirrorToken(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: "https://mirror.test/tor?token=fixture", Err: errors.New("connection failed")}
+	if text := torRefreshFailure(err); strings.Contains(text, "fixture") || strings.Contains(text, "mirror.test") {
+		t.Fatalf("Tor log includes mirror URL: %s", text)
+	}
+}
 
 func TestTorMirrorFallbackAndRecovery(t *testing.T) {
 	list := &TorList{dataDir: t.TempDir()}

@@ -339,7 +339,7 @@ func TestAlertSubscriptionHistoryOnlyRecordsSafeFailureReason(t *testing.T) {
 	p := newAlertTestProxy(t)
 	setAlertSetting(t, p, "alert_enabled", "on")
 	setAlertSetting(t, p, "alert_routing_mode", "subscriptions")
-	setAlertSetting(t, p, "alert_webhook", "http://127.0.0.1:1/hook?token=TEST_SECRET")
+	setAlertSetting(t, p, "alert_webhook", "https://127.0.0.1:1/hook?token=TEST_SECRET")
 	sub := store.AlertSubscription{Event: "certificate_expiry", Channels: []string{"webhook"}, Enabled: true}
 	if err := p.Store.SaveAlertSubscription(&sub); err != nil {
 		t.Fatal(err)

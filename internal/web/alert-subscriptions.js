@@ -5,6 +5,7 @@ const alertEventLabels = {
   inspection: '运行巡检', test: '通道测试',
 };
 const alertChannelLabels = {webhook: 'Webhook', dingtalk: '钉钉', wecom: '企业微信'};
+const subscribableAlertEvents = ['attack_spike', 'certificate_expiry', 'auto_shield'];
 const alertResultLabels = {delivered: '已送达', failed: '投递失败', skipped: '已跳过'};
 const alertReasonLabels = {
   not_configured: '渠道尚未配置', invalid_endpoint: '通知地址无效', invalid_payload: '消息格式无效',
@@ -56,7 +57,7 @@ async function alertSubscriptions() {
     const item = editing || {site_id: 0, event: 'attack_spike', channels: [], enabled: true};
     const siteOptions = Array.from(siteNames, ([id, domain]) =>
       `<option value="${esc(id)}"${id === item.site_id ? ' selected' : ''}>${esc(domain)}</option>`).join('');
-    const eventOptions = ['attack_spike', 'certificate_expiry', 'auto_shield'].map(event =>
+    const eventOptions = subscribableAlertEvents.map(event =>
       `<option value="${event}"${event === item.event ? ' selected' : ''}>${alertEventLabels[event]}</option>`).join('');
     const channelOptions = Object.entries(alertChannelLabels).map(([channel, label]) => {
       const selected = item.channels.includes(channel);
@@ -76,6 +77,10 @@ async function alertSubscriptions() {
       </li>`;
     }).join('');
     const hasChannel = Object.values(state.channels).some(Boolean);
+    const enabledEvents = new Set(state.subscriptions.filter(subscription => subscription.enabled &&
+      subscription.channels.some(channel => state.channels[channel])).map(subscription => subscription.event));
+    const missingEvents = subscribableAlertEvents.filter(event => !enabledEvents.has(event)).map(event => alertEventLabels[event]);
+    const blockedChannels = (state.blocked_channels || []).map(channel => alertChannelLabels[channel] || '通知渠道');
     routing.innerHTML = `
       <section class="ops-banner" aria-labelledby="alert-routing-title">
         <div><h2 id="alert-routing-title">投递模式</h2>
@@ -90,6 +95,8 @@ async function alertSubscriptions() {
           <button type="submit" class="btn">应用</button>
         </form>
         ${!state.alert_enabled ? '<p class="ops-notice">告警总开关已关闭。<a href="#/settings">前往系统设置</a></p>' : ''}
+        ${missingEvents.length ? `<p class="ops-notice">按订阅投递时，以下事件因没有可用订阅而不会发送：${esc(missingEvents.join('、'))}。</p>` : ''}
+        ${blockedChannels.length ? `<p class="ops-notice">以下渠道需要更新为 HTTPS 地址才能发送：${esc(blockedChannels.join('、'))}。<a href="#/settings">前往安全设置</a></p>` : ''}
       </section>
       <section class="ops-panel" aria-labelledby="alert-subscription-title">
         <h2 id="alert-subscription-title">${editing ? '编辑订阅' : '添加订阅'}</h2>

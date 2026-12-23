@@ -1775,8 +1775,8 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if (k == "alert_webhook" || k == "alert_dingtalk" || k == "alert_wecom") && v != "" &&
-			!strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
-			writeErr(w, 400, k+" 必须以 http:// 或 https:// 开头")
+			!store.ValidAlertEndpoint(v) {
+			writeErr(w, 400, k+" 必须是有效的 HTTPS 通知地址")
 			return
 		}
 		if k == "trusted_proxies" {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -135,6 +136,11 @@ var (
 )
 
 func AlertChannels() []string { return []string{"webhook", "dingtalk", "wecom"} }
+
+func ValidAlertEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
 
 type AlertSubscription struct {
 	ID       int64    `json:"id"`

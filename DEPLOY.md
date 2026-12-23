@@ -2,7 +2,7 @@
 
 > 当前正式版：**v1.5.4**。 Linux AMD64 和 Windows x64 安装包及校验文件见 [GitHub Releases](https://github.com/IT-luo/NiuBWAF/releases/tag/v1.5.4) 或 [Gitee Releases](https://gitee.com/dklwj/NiuBWAF/releases/tag/v1.5.4)。Docker Hub 提供 `linux/amd64` 镜像 [v1.5.4](https://hub.docker.com/r/niubwaf/niubwaf/tags?name=v1.5.4)，也保留了 `v1.5.1`、`v1.5.2` 和 `v1.5.3`。
 
-本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS，使用 Go 1.26.11 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
+本指南覆盖系统安装、`v1.5.0` 过渡至 `v1.5.1`、控制台程序更新和 IP 离线库热切换。程序内置 Coraza v3.8.1 和 OWASP CRS 4.25.2 LTS。当前源码使用 Go 1.26.12 和 `CGO_ENABLED=0` 构建。使用预编译包时，以对应版本的发布说明和 `-h` 为准。[GitHub 发布页](https://github.com/IT-luo/NiuBWAF/releases) · [Gitee 发布页](https://gitee.com/dklwj/NiuBWAF/releases)
 
 | 部署方式 | 交付范围 |
 |---|---|
@@ -129,7 +129,7 @@ test -n "$checksum" && printf '%s\n' "$checksum" | sha256sum -c - && tar -xzf "$
 
 ### 3.2 从源码编译
 
-进入包含目标改动的源码目录，用 Go 1.26.11 执行以下命令。使用指定标签或提交时，先确认它包含需要的功能。Windows PowerShell 可先用 `$env:CGO_ENABLED='0'`、`$env:GOOS='linux'` 和 `$env:GOARCH='amd64'` 设置环境变量，再执行其中的 `go build`。
+进入包含目标改动的源码目录，使用 `go.mod` 指定的 Go 版本执行以下命令。使用指定标签或提交时，先确认它包含需要的功能。Windows PowerShell 可先用 `$env:CGO_ENABLED='0'`、`$env:GOOS='linux'` 和 `$env:GOARCH='amd64'` 设置环境变量，再执行其中的 `go build`。
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o niubwaf .
@@ -600,7 +600,7 @@ SQLite 模式下，两类日志写入 `C:\NiuBWAF\data\niubwaf.db`。WAF 在文�
 | 6 | `semantic_mode` | 安全设置 | 先 `observe` 观察误报，再 `block` | 抗混淆语义引擎 |
 | 7 | 信誉自动拉黑 | 安全设置（默认 on，阈值 30/24h） | 保持 on；重要业务 IP 加白名单 | 白名单优先；解封赦免一个窗口 |
 | 8 | 动态防护 | 站点编辑→动态防护 | 默认 off；先 `observe` 再 `block` | 仅门禁写操作；GET/HEAD 豁免 |
-| 9 | 告警通知 | 安全设置→告警 | 默认 off；按需接 webhook/钉钉/企微 | 阈值 50/60s/冷却 300s 起 |
+| 9 | 告警通知 | 安全设置→告警渠道与阈值 | 默认 off；Webhook、钉钉和企业微信地址须使用 HTTPS | 阈值 50/60s/冷却 300s 起 |
 | 10 | `metrics_token` | 安全设置→Prometheus | 设 token 或保持空（仅环回） | `/metrics` 在 9443 |
 | 11 | 请求体检查上限 | 安全设置或站点上传策略 | 按真实业务请求体配置 | 通用上限取 `body_inspect_kb` 与 `body_scan_kb` 较小值，默认有效上限 16 KiB。较大上传可单独设置精确路径策略 |
 | 12 | IP 归属库 数据 | `data/` | ip2region_v4.xdb（中国城市展示）+ mmdb（地域策略/ASN/海外城市） | 缺失自动降级 |
