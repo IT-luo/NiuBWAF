@@ -1,7 +1,7 @@
-# Coraza v3.8.1 in NiuBWAF
+# Coraza in NiuBWAF
 
-This directory contains the build sources and collection tests from Coraza v3.8.1, plus a local collection allocation optimization. See the [upstream release](https://github.com/corazawaf/coraza/releases/tag/v3.8.1) and the included Apache 2.0 license.
+NiuBWAF vends no engine patches with Coraza v3.9.0. The build uses the official Go module and the corresponding recommended configuration. OWASP CRS remains pinned independently at v4.25.3 LTS.
 
-Unkeyed map lookups allocate smaller candidates. Coraza still creates complete match records when a rule matches. Concatenation adopts the first result slice only for built-in collections that return fresh storage. Lookup order, variable labels, captures and match metadata follow the existing interfaces.
+Earlier revisions carried additional collection allocation changes against Coraza v3.8.1. Those changes remain in Git history. The v3.9.0 engine includes its upstream collection fixes without the old local overrides.
 
-From the NiuBWAF root, verify changes with `go test github.com/corazawaf/coraza/v3/internal/collections ./...`. When refreshing the pinned module, compare the upstream implementation before carrying the local collection changes forward.
+NiuBWAF enables regex prefiltering only for the CRS files pinned by checksum in `internal/engine/crs_prefilter.go`.

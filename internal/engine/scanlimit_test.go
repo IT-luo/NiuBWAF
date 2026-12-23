@@ -133,7 +133,8 @@ func TestArgumentLimitsAreEnforced(t *testing.T) {
 			ClientIP: "192.0.2.1", Method: "POST", URL: "/items", Proto: "HTTP/1.1",
 			Headers: hdr("application/x-www-form-urlencoded", len(raw)), Body: []byte(raw),
 		}
-		if got := e.Detect("balanced", nil, r); got.Status != http.StatusBadRequest || got.RuleID != 100011 {
+		if got := e.Detect("balanced", nil, r); got.Status != http.StatusBadRequest || got.RuleID != 100011 ||
+			got.Msg != "Request body argument limit exceeded" {
 			t.Fatalf("请求体参数限额结果 = %+v", got)
 		}
 	})
@@ -150,8 +151,19 @@ func TestArgumentLimitsAreEnforced(t *testing.T) {
 			ClientIP: "192.0.2.1", Method: "POST", URL: "/items", Proto: "HTTP/1.1",
 			Headers: hdr("application/vnd.items+json; charset=utf-8", len(body)), Body: body,
 		}
-		if got := e.Detect("balanced", nil, r); got.Status != http.StatusBadRequest || got.RuleID != 100011 {
+		if got := e.Detect("balanced", nil, r); got.Status != http.StatusBadRequest || got.RuleID != 100011 ||
+			got.Msg != "Request body argument limit exceeded" {
 			t.Fatalf("结构化 JSON 参数限额结果 = %+v", got)
+		}
+	})
+	t.Run("malformed JSON", func(t *testing.T) {
+		body := []byte(`{"item":`)
+		r := &RequestInfo{
+			ClientIP: "192.0.2.1", Method: "POST", URL: "/items", Proto: "HTTP/1.1",
+			Headers: hdr("application/json", len(body)), Body: body,
+		}
+		if got := e.Detect("balanced", nil, r); got.Status != http.StatusBadRequest || got.RuleID != 200002 {
+			t.Fatalf("JSON 解析错误结果 = %+v", got)
 		}
 	})
 }

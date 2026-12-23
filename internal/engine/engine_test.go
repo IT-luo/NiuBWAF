@@ -4,7 +4,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"testing"
+
+	"github.com/corazawaf/coraza/v3"
 )
 
 func TestLoginPasswordRule932240Tuning(t *testing.T) {
@@ -37,6 +40,7 @@ func TestDetect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	plain := e.engineWithoutPrefilter(t)
 	cases := []struct {
 		name    string
 		method  string
@@ -60,11 +64,15 @@ func TestDetect(t *testing.T) {
 			h.Set("Content-Type", "application/x-www-form-urlencoded")
 			h.Set("Content-Length", strconv.Itoa(len(c.body)))
 		}
-		res := e.Detect("balanced", nil, &RequestInfo{
+		request := &RequestInfo{
 			ClientIP: "1.2.3.4", ServerIP: "127.0.0.1",
 			Method: c.method, URL: c.url, Proto: "HTTP/1.1",
 			Headers: h, Body: []byte(c.body),
-		})
+		}
+		res := e.Detect("balanced", nil, request)
+		if unfiltered := plain.Detect("balanced", nil, request); unfiltered != res {
+			t.Errorf("%s: prefilter changed the result: with=%+v without=%+v", c.name, res, unfiltered)
+		}
 		if res.Blocked != c.blocked {
 			t.Errorf("%s: blocked=%v want=%v (rule=%d msg=%s)", c.name, res.Blocked, c.blocked, res.RuleID, res.Msg)
 		} else {
@@ -74,6 +82,20 @@ func TestDetect(t *testing.T) {
 			t.Errorf("POST regression should exercise SQL detection, got rule %d", res.RuleID)
 		}
 	}
+}
+
+func (e *Engine) engineWithoutPrefilter(t *testing.T) *Engine {
+	t.Helper()
+	plain := &Engine{matched: &sync.Map{}, wafs: map[string]coraza.WAF{}}
+	plain.SetScanLimit(e.ScanLimit())
+	for _, mode := range []string{"balanced", "strict"} {
+		waf, err := plain.buildWAFWithCRS(mode, nil, nil, maxScanLimit, "Include "+crsRuleGlob+"\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain.wafs[mode] = waf
+	}
+	return plain
 }
 
 func TestParanoiaLevels(t *testing.T) {
@@ -102,6 +124,7 @@ func TestCRSAllowsNormalBusinessRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	plain := e.engineWithoutPrefilter(t)
 	for _, tc := range []struct {
 		name, method, path, contentType, body string
 	}{
@@ -122,10 +145,14 @@ func TestCRSAllowsNormalBusinessRequests(t *testing.T) {
 					headers.Set("Content-Type", tc.contentType)
 					headers.Set("Content-Length", strconv.Itoa(len(tc.body)))
 				}
-				res := e.Detect(mode, nil, &RequestInfo{
+				request := &RequestInfo{
 					ClientIP: "192.0.2.10", ServerIP: "127.0.0.1", Method: tc.method, Proto: "HTTP/1.1",
 					URL: tc.path, Headers: headers, Body: []byte(tc.body),
-				})
+				}
+				res := e.Detect(mode, nil, request)
+				if unfiltered := plain.Detect(mode, nil, request); unfiltered != res {
+					t.Errorf("prefilter changed the result: with=%+v without=%+v", res, unfiltered)
+				}
 				if res.Blocked {
 					t.Errorf("normal request blocked by rule %d: %s", res.RuleID, res.Msg)
 				}

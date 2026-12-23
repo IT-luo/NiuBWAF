@@ -22,7 +22,7 @@ func (root embeddedRuleFS) Glob(pattern string) ([]string, error) {
 	return fs.Glob(root.FS, filepath.ToSlash(pattern))
 }
 
-// Coraza 3.8.1 also enables a literal-equality fast path with prefiltering.
+// Coraza also enables a literal-equality fast path with prefiltering.
 // Limit prefiltering to reviewed rule files that do not use that fast path.
 // If a bundled file changes, it keeps the default regular expression behavior.
 // Recheck the selected rules when upgrading the Coraza operator implementation.
@@ -39,7 +39,7 @@ var crsIncludeDirectives = scopedCRSIncludes(ruleFiles, crsPrefilterChecksums)
 func scopedCRSIncludes(root fs.FS, checksums map[string]string) string {
 	const defaultInclude = "Include " + crsRuleGlob + "\n"
 	files, err := fs.Glob(root, crsRuleGlob)
-	// Coraza 3.8 permits 100 Include directives. Two load its base config
+	// Coraza permits 100 Include directives. Two load its base config
 	// and the CRS setup before this list.
 	if err != nil || len(files) == 0 || len(files) > 98 {
 		return defaultInclude

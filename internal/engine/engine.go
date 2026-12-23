@@ -214,13 +214,19 @@ func New() (*Engine, error) {
 }
 
 func (e *Engine) buildWAF(mode string, excl []Exclusion, extraCT []string, bodyLimit int) (coraza.WAF, error) {
+	return e.buildWAFWithCRS(mode, excl, extraCT, bodyLimit, crsIncludeDirectives)
+}
+
+func (e *Engine) buildWAFWithCRS(mode string, excl []Exclusion, extraCT []string, bodyLimit int, includes string) (coraza.WAF, error) {
 	pl := 1
 	if mode == "strict" {
 		pl = 2
 	}
 	// 用下方同阶段的本地规则保留原有参数限额规则 ID。
+	// Coraza 3.9 也把请求体参数超限标为解析错误。专用规则必须先于通用的 200002 执行。
 	// 响应体扫描在代理层限长，给 Coraza 的阈值多留一字节，避免正好达到上限时被标为截断。
 	directives := fmt.Sprintf(`
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:100011,phase:2,t:none,deny,status:400,log,msg:'Request body argument limit exceeded'"
 Include @coraza.conf-recommended
 SecRxPreFilter Off
 SecRuleRemoveById 200004 200005
@@ -231,7 +237,6 @@ SecRequestBodyInMemoryLimit 1048576
 SecRequestBodyLimitAction Reject
 SecArgumentsLimit 1000
 SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:100010,phase:1,t:none,deny,status:400,log,msg:'Request query argument limit exceeded'"
-SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:100011,phase:2,t:none,deny,status:400,log,msg:'Request body argument limit exceeded'"
 SecRule REQUEST_HEADERS:Content-Type "@rx ^[^/;[:blank:]]+/[^;[:blank:]]+[+]json[[:blank:]]*(?:;|$)" "id:100012,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
 SecRule REQUEST_HEADERS:Content-Type "@rx ^[^/;[:blank:]]+/[^;[:blank:]]+[+]xml[[:blank:]]*(?:;|$)" "id:100013,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
 SecResponseBodyAccess On
@@ -243,7 +248,7 @@ SecAction "id:900000,phase:1,nolog,pass,t:none,setvar:tx.blocking_paranoia_level
 SecAction "id:900001,phase:1,nolog,pass,t:none,setvar:tx.inbound_anomaly_score_threshold=5,setvar:tx.outbound_anomaly_score_threshold=4"
 SecAction "id:900003,phase:1,nolog,pass,t:none,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"
 %s%sSecRule ARGS|ARGS_NAMES|REQUEST_URI|REQUEST_BODY "(?:;|\||\x60|&&|\$\()\s*(?:cat|wget|curl|bash|sh|nc|netcat|python|perl|ruby|php|chmod|chown|rm|dd|mkfifo|telnet)(?:[\s/\\;|&]|$)" "id:100001,phase:2,block,t:none,t:urlDecodeUni,t:lowercase,setvar:tx.anomaly_score=+5,setvar:tx.inbound_anomaly_score_pl1=+5,setvar:tx.inbound_anomaly_score_pl2=+5,msg:'NiuB WAF: Unix 命令注入尝试',logdata:'Matched Data: %%{MATCHED_VAR} found within %%{MATCHED_VAR_NAME}',severity:'CRITICAL'"
-%s`, bodyLimit, maxScanLimit+1, pl, pl, contentTypeDirectives(extraCT), exclusionDirectives(append(defaultExclusions(extraCT), excl...)), crsIncludeDirectives)
+%s`, bodyLimit, maxScanLimit+1, pl, pl, contentTypeDirectives(extraCT), exclusionDirectives(append(defaultExclusions(extraCT), excl...)), includes)
 	return coraza.NewWAF(coraza.NewWAFConfig().
 		WithRootFS(ruleFiles).
 		WithErrorCallback(func(mr types.MatchedRule) {
