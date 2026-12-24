@@ -908,6 +908,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	var upload *io.SectionReader
 	var inspected *inspectedBody
+	var scanDeadline time.Time
+	rejectInspectionBusy := func(reason, diagnostic string) {
+		metrics.Default.IncOverloadRejected(reason)
+		sw.diagnostic.setWAFDecision("rejected", diagnostic, reason, 0)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "请求体检测繁忙，请稍后重试", http.StatusServiceUnavailable)
+		p.Store.AddTraffic(site.ID, false, 0)
+	}
 	if r.Body != nil && r.Body != http.NoBody {
 		largeUpload := matchedUpload && (r.ContentLength < 0 || r.ContentLength > defaultLimit)
 		if largeUpload {
@@ -939,16 +947,27 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reserve := max(limit, 4<<10)
 			if p.inspectionBytes.Add(reserve) > inspectionBodyBudget {
 				p.inspectionBytes.Add(-reserve)
-				metrics.Default.IncOverloadRejected("inspection_capacity")
-				sw.diagnostic.setWAFDecision("rejected", "在途请求体检测容量已满", "inspection_capacity", 0)
-				w.Header().Set("Retry-After", "1")
-				http.Error(w, "请求体检测繁忙，请稍后重试", http.StatusServiceUnavailable)
-				p.Store.AddTraffic(site.ID, false, 0)
+				rejectInspectionBusy("inspection_capacity", "在途请求体检测容量已满")
 				return
 			}
 			inspected = &inspectedBody{release: func() { p.inspectionBytes.Add(-reserve) }}
 		}
 		defer inspected.finish()
+		if !largeUpload && r.ContentLength >= largeScanThreshold {
+			scanDeadline = time.Now().Add(largeScanWait)
+			release := p.largeScans.acquireReadAhead(r.Context(), r.ContentLength, largeScanWait)
+			if release == nil {
+				if r.Context().Err() == nil {
+					rejectInspectionBusy("inspection_read_ahead", "大请求体读取队列超时")
+				}
+				return
+			}
+			releaseBytes := inspected.release
+			inspected.release = func() {
+				releaseBytes()
+				release()
+			}
+		}
 		boundedBody := http.MaxBytesReader(sw.ResponseWriter, r.Body, limit)
 		var err error
 		if largeUpload {
@@ -1026,16 +1045,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// reservation. Keep a separate budget so small requests can still proceed.
 	var finishScan func()
 	if len(body) >= largeScanThreshold && upload == nil {
-		finishScan = p.largeScans.acquire(r.Context(), int64(len(body)), largeScanWait)
+		wait := largeScanWait
+		if !scanDeadline.IsZero() {
+			wait = time.Until(scanDeadline)
+		}
+		finishScan = p.largeScans.acquire(r.Context(), int64(len(body)), wait)
 		if finishScan == nil {
 			if r.Context().Err() != nil {
 				return
 			}
-			metrics.Default.IncOverloadRejected("inspection_compute")
-			sw.diagnostic.setWAFDecision("rejected", "大请求体检测容量已满", "inspection_compute", 0)
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "大请求体检测繁忙，请稍后重试", http.StatusServiceUnavailable)
-			p.Store.AddTraffic(site.ID, false, 0)
+			rejectInspectionBusy("inspection_compute", "大请求体检测容量已满")
 			return
 		}
 		defer finishScan()

@@ -209,6 +209,29 @@ func TestLargeScanQueueReleasesCanceledAndExpiredReservations(t *testing.T) {
 	q.waiting.Release(largeScanQueueBudget)
 }
 
+func TestLargeScanReadAheadDoesNotConsumeScanSlots(t *testing.T) {
+	var q largeScanQueue
+	release := q.acquireReadAhead(t.Context(), largeScanReadAhead, time.Second)
+	if release == nil {
+		t.Fatal("could not reserve body read-ahead")
+	}
+	scan := q.acquire(t.Context(), largeScanBudget, time.Second)
+	if scan == nil {
+		t.Fatal("read-ahead consumed scan capacity")
+	}
+	scan()
+	if extra := q.acquireReadAhead(t.Context(), largeScanThreshold, time.Millisecond); extra != nil {
+		extra()
+		t.Fatal("read-ahead exceeded its budget")
+	}
+	release()
+	fresh := q.acquireReadAhead(t.Context(), largeScanReadAhead, time.Second)
+	if fresh == nil {
+		t.Fatal("read-ahead capacity was not released")
+	}
+	fresh()
+}
+
 func BenchmarkReadSmallRequestBody(b *testing.B) {
 	body := bytes.Repeat([]byte("a"), 2435)
 	for _, method := range []struct {
