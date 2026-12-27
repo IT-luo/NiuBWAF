@@ -122,7 +122,7 @@ func TestAutoShieldProxyScope(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	scores, err := p.Store.ScoreIPs(now.Add(-time.Minute).Format("2006-01-02 15:04:05"), 1)
+	scores, err := p.Store.ScoreIPs(now.Add(-time.Minute).Format(time.DateTime), time.Now().Format(time.DateTime), 1)
 	if err != nil || len(scores) != 0 {
 		t.Fatalf("endpoint shield must not feed global reputation: scores=%v err=%v", scores, err)
 	}

@@ -41,6 +41,26 @@ import (
 var version = "dev"
 
 func main() {
+	if handled := handleServiceCommand(os.Args[1:]); handled {
+		return
+	}
+	runWAF(context.Background(), nil)
+}
+
+// Only the candidate started by the service updater inherits live sessions.
+// A normal service start rotates the scope, including after a database restore.
+func windowsConsoleScope(st *store.Store, updating bool) (string, error) {
+	const key = "windows_console_scope"
+	if updating {
+		if scope := st.GetSetting(key); scope != "" {
+			return scope, nil
+		}
+	}
+	scope := store.RandToken()
+	return scope, st.SetSetting(key, scope)
+}
+
+func runWAF(parent context.Context, ready func()) {
 	if handled, err := runProgramUpdateCommand(os.Args[1:]); handled {
 		if err != nil {
 			var processErr *exec.ExitError
@@ -122,6 +142,15 @@ func main() {
 
 	if err := preparePrivateDataDir(*dataDir); err != nil {
 		log.Fatalf("无法保护数据目录: %v", err)
+	}
+	if ready != nil {
+		serviceLog, err := os.OpenFile(filepath.Join(*dataDir, "windows-service.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			log.Fatalf("无法写入服务日志: %v", err)
+		}
+		defer serviceLog.Close()
+		log.SetOutput(serviceLog)
+		defer log.SetOutput(os.Stderr)
 	}
 
 	dbPath := filepath.Join(*dataDir, "niubwaf.db")
@@ -224,6 +253,7 @@ func main() {
 		log.Println("Turnstile 人机验证已配置")
 	}
 	p.HTTPSAddr = *tlsAddr
+	p.HTTPAddr = *proxyAddr
 	if publicHTTPSAddr != "" {
 		p.HTTPSAddr = publicHTTPSAddr
 	}
@@ -234,6 +264,12 @@ func main() {
 	a.Certificates = certmgr.New(st.DB, *dataDir, p.Reload, p.Notify)
 	if worker != nil {
 		a.ConsoleSessionScope = worker.SessionScope()
+	} else if ready != nil {
+		_, updating := parent.Value(serviceUpdateProofKey{}).(func(string) error)
+		a.ConsoleSessionScope, err = windowsConsoleScope(st, updating)
+		if err != nil {
+			log.Fatalf("无法初始化 Windows 服务登录会话: %v", err)
+		}
 	}
 	// 管理台默认强制 HTTPS：未显式提供证书时自动生成自签名管理证书
 	adminCertPath, adminKeyPath := *adminCert, *adminKey
@@ -328,7 +364,7 @@ func main() {
 	}
 	a.Inspector = inspector
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx = p.Tasks.Context(ctx)
 	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
@@ -352,6 +388,9 @@ func main() {
 		atRetiringLimit = func(ctx context.Context) bool { return hotUpgradeStatus(ctx).AtLimit() }
 	}
 	a.ProgramUpdate = a.ProgramUpdateHandler(version, worker != nil, programUpdatePublicKey, hotUpgradeStatus)
+	if ready != nil {
+		a.StartWindowsUpdate = startWindowsServiceUpdate
+	}
 	a.GeoDiscover = func(ctx context.Context) error {
 		return geoRequest(ctx, func(ctx context.Context) error {
 			return geoUpdater.Refresh(ctx, geoRuntime, nil, false)
@@ -372,10 +411,17 @@ func main() {
 		w.Header().Set("Cache-Control", "no-cache")
 		consoleFiles.ServeHTTP(w, r)
 	})
+	checkProgramReadiness := func(ctx context.Context) error {
+		current := p.ConfigStatus()
+		if current.Version == 0 || current.Error != "" {
+			return errors.New("proxy configuration is not ready")
+		}
+		return st.DB.PingContext(ctx)
+	}
 
 	adminServer := &http.Server{
 		Addr:              *adminAddr,
-		Handler:           withProgramHealth(a.Handler(console), version, st.DB.PingContext, atRetiringLimit),
+		Handler:           withProgramHealth(a.Handler(console), version, checkProgramReadiness, atRetiringLimit),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -414,10 +460,30 @@ func main() {
 			log.Fatalf("无法连接热升级运行事件总线: %v", err)
 		}
 		upgrade = worker
-		settingsDone = watchSharedSettings(ctx, st, p)
+		settingsDone = watchSharedSettings(ctx, st.RefreshSharedSettings, p.ApplyConfig)
 	}
 	var maintenanceTasks serviceJoins
-	runErr := runHTTPServices(ctx, services, upgrade, func() {
+	runErr := runHTTPServices(ctx, services, upgrade, func(bound []boundService) {
+		if confirm, ok := parent.Value(serviceUpdateProofKey{}).(func(string) error); ok {
+			if err := checkProgramReadiness(ctx); err != nil {
+				log.Printf("升级后的配置未就绪: %v", err)
+				stop()
+				return
+			}
+			if err := verifyProgramListeners(ctx, bound); err != nil {
+				log.Printf("升级后的监听检查失败: %v", err)
+				stop()
+				return
+			}
+			if err := confirm(*dataDir); err != nil {
+				log.Printf("无法记录更新后的就绪状态: %v", err)
+				stop()
+				return
+			}
+		}
+		if ready != nil {
+			ready()
+		}
 		p.DROP.Start(tasks.Context(maintenanceCtx))
 		maintenanceTasks.track(installReporter.Start(maintenanceCtx))
 		p.ResumeBackgroundJobs()

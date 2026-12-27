@@ -75,7 +75,7 @@ func permitConsoleRequest(role, method, path string) bool {
 		switch path {
 		case "/api/me", "/api/csrf", "/api/stats", "/api/stats/sites", "/api/trend", "/api/analytics", "/api/qps",
 			"/api/top/ips", "/api/top/rules", "/api/top/countries", "/api/top/domains", "/api/logs", "/api/logs/groups", "/api/ip-policy",
-			"/api/logs/export", "/api/ips", "/api/exclusions", "/api/events", "/api/rules",
+			"/api/logs/export", "/api/logs/cc-ban", "/api/ips", "/api/exclusions", "/api/events", "/api/rules",
 			"/api/rules/shadow", "/api/sites", "/api/upstreams", "/api/request-diagnostics":
 			return true
 		}
@@ -97,7 +97,7 @@ func permitConsoleRequest(role, method, path string) bool {
 		return strings.HasPrefix(path, "/api/rules/") ||
 			(strings.HasPrefix(path, "/api/sites/") && strings.HasSuffix(path, "/api-policy"))
 	case http.MethodDelete:
-		return strings.HasPrefix(path, "/api/rules/") || strings.HasPrefix(path, "/api/exclusions/") || strings.HasPrefix(path, "/api/ips/")
+		return path == "/api/logs/cc-ban" || strings.HasPrefix(path, "/api/rules/") || strings.HasPrefix(path, "/api/exclusions/") || strings.HasPrefix(path, "/api/ips/")
 	default:
 		return false
 	}

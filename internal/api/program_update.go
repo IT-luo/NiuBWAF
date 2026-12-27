@@ -7,10 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"niubwaf/internal/background"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"niubwaf/internal/background"
 	"niubwaf/internal/programupdate"
 	"niubwaf/internal/statefile"
 )
@@ -89,6 +90,20 @@ const programUpdateJobSetting = "program_update_internal_job"
 const programUpdateFloorSetting = "program_update_internal_floor"
 const programUpdateObservationLimit = 23 * time.Minute // installed units allow 22 minutes
 
+func (job programUpdateJob) reportedState(running string) string {
+	switch {
+	case job.State == "queued":
+		return "running"
+	case job.State == "succeeded" && job.Version != running:
+		if time.Since(job.QueuedAt) < programUpdateObservationLimit {
+			return "verifying"
+		}
+		return "version_mismatch"
+	default:
+		return job.State
+	}
+}
+
 func (a *API) rememberProgramUpdate(release programupdate.AvailableRelease) error {
 	lock, err := a.programUpdateLock()
 	if err != nil {
@@ -119,6 +134,7 @@ func (a *API) rememberProgramUpdate(release programupdate.AvailableRelease) erro
 type programUpdateResult struct {
 	Version string `json:"version"`
 	State   string `json:"state"`
+	Source  string `json:"source,omitempty"`
 }
 
 type programUpdateJob struct {
@@ -174,6 +190,22 @@ func (a *API) reconcileProgramUpdate(ctx context.Context, version string, job pr
 		(job.Attempt != "" && !updateAttemptPattern.MatchString(job.Attempt)) {
 		return job, errors.New("invalid persisted program update job")
 	}
+	if runtime.GOOS == "windows" {
+		result, err := os.ReadFile(a.windowsUpdateResult(job))
+		if err != nil && time.Since(job.QueuedAt) < programUpdateObservationLimit {
+			return job, nil
+		}
+		job.State = "failed"
+		switch string(result) {
+		case "succeeded":
+			if version == job.Version {
+				job.State = "succeeded"
+			}
+		case "rolled_back", "rollback_failed":
+			job.State = string(result)
+		}
+		return job, a.saveProgramUpdateJob(job, "程序升级结果")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "show",
@@ -199,11 +231,15 @@ func (a *API) reconcileProgramUpdate(ctx context.Context, version string, job pr
 	return job, a.saveProgramUpdateJob(job, "程序升级结果")
 }
 
+func (a *API) windowsUpdateResult(job programUpdateJob) string {
+	return filepath.Join(a.DataDir, fmt.Sprintf(".windows-update-%d.result", job.QueuedAt.UnixNano()))
+}
+
 func (a *API) RunProgramUpdateAudit(ctx context.Context, version string) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" && a.StartWindowsUpdate == nil {
 			return
 		}
 		ticker := time.NewTicker(5 * time.Second)
@@ -264,22 +300,37 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 		}
 		fail := func(code int, message string) { reply(code, map[string]string{"error": message}) }
 		status := struct {
-			Current    string               `json:"current"`
-			CanCheck   bool                 `json:"can_check"`
-			CanInstall bool                 `json:"can_install"`
-			Reason     string               `json:"reason,omitempty"`
-			LastResult *programUpdateResult `json:"last_result,omitempty"`
-			HotUpgrade *HotUpgradeStatus    `json:"hot_upgrade,omitempty"`
-		}{Current: version}
-		public, keyErr := programupdate.ConsoleKey(key, embeddedKey)
+			Current            string               `json:"current"`
+			CanCheck           bool                 `json:"can_check"`
+			CanInstall         bool                 `json:"can_install"`
+			RestartRequired    bool                 `json:"restart_required,omitempty"`
+			Reason             string               `json:"reason,omitempty"`
+			LastResult         *programUpdateResult `json:"last_result,omitempty"`
+			Pending            *programUpdateResult `json:"pending,omitempty"`
+			ObservationSeconds int                  `json:"observation_seconds"`
+			HotUpgrade         *HotUpgradeStatus    `json:"hot_upgrade,omitempty"`
+		}{Current: version, ObservationSeconds: int(programUpdateObservationLimit / time.Second)}
+		windows := runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
 		useDispatch := false
+		status.RestartRequired = windows
+		keyPath := key
+		if windows {
+			keyPath = ""
+		}
+		public, keyErr := programupdate.ConsoleKey(keyPath, embeddedKey)
 		switch {
-		case runtime.GOOS != "linux" || runtime.GOARCH != "amd64":
-			status.Reason = "程序更新目前支持 Linux amd64。"
+		case !windows && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64"):
+			status.Reason = "程序更新支持 Linux 和 Windows 的 amd64 正式版。"
 		case errors.Is(keyErr, programupdate.ErrBuildKey):
 			status.Reason = "当前程序未内置有效的发版验签公钥。请手动安装内置官方验签公钥的正式签名版后再检查更新。"
 		case keyErr != nil:
 			status.Reason = "服务器验签公钥缺失、不可读或与程序不匹配。请使用当前正式版重新运行 program-update --setup-console。"
+		case windows:
+			status.CanCheck = true
+			status.CanInstall = a.StartWindowsUpdate != nil
+			if !status.CanInstall {
+				status.Reason = "当前以 Windows 控制台进程运行。请用 service install 注册 NiuB WAF 原生服务，再用 service start 启动服务后安装更新。"
+			}
 		default:
 			status.CanCheck = true
 			if !hotUpgrade {
@@ -294,13 +345,25 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 				if !useDispatch {
 					status.Reason = "后台升级任务分发服务未启动，请检查 systemd 定时器。"
 				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				status.Reason = "无法读取后台升级任务分发配置。"
 			} else {
 				status.CanInstall = true
 			}
 		}
 		if r.Method == http.MethodGet {
 			source, target := r.URL.Query().Get("source"), r.URL.Query().Get("version")
-			if source == "" && target == "" {
+			overview := source == "" && target == ""
+			if !overview && (!programupdate.ValidSource(source) || !programupdate.ValidVersion(target)) {
+				fail(http.StatusBadRequest, "无效的更新任务")
+				return
+			}
+			job, err := a.programUpdateJob()
+			if err != nil {
+				fail(http.StatusServiceUnavailable, "暂时无法读取程序更新任务。")
+				return
+			}
+			if overview {
 				upgrade := HotUpgradeStatus{State: "disabled"}
 				if hotUpgradeStatus != nil {
 					upgrade = hotUpgradeStatus(r.Context())
@@ -310,30 +373,21 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 					status.CanInstall = false
 					status.Reason = hotUpgradeLimitReason
 				}
-				if job, err := a.programUpdateJob(); err == nil && job.State == "succeeded" && job.Version == version {
-					status.LastResult = &programUpdateResult{Version: job.Version, State: job.State}
+				state := job.reportedState(version)
+				switch state {
+				case "running", "verifying":
+					status.Pending = &programUpdateResult{Source: job.Source, Version: job.Version, State: state}
+				case "succeeded", "failed", "rolled_back", "rollback_failed", "version_mismatch":
+					status.LastResult = &programUpdateResult{Version: job.Version, State: state}
 				}
 				reply(http.StatusOK, status)
-				return
-			}
-			if !programupdate.ValidSource(source) || !programupdate.ValidVersion(target) {
-				fail(http.StatusBadRequest, "无效的更新任务")
-				return
-			}
-			job, err := a.programUpdateJob()
-			if err != nil {
-				fail(http.StatusServiceUnavailable, "暂时无法读取程序更新任务。")
 				return
 			}
 			if job.Source != source || job.Version != target {
 				fail(http.StatusNotFound, "未找到对应的更新任务。")
 				return
 			}
-			state := job.State
-			if state == "queued" {
-				state = "running"
-			}
-			reply(http.StatusOK, map[string]string{"state": state, "current": version})
+			reply(http.StatusOK, map[string]string{"state": job.reportedState(version), "current": version})
 			return
 		}
 		var req struct {
@@ -387,6 +441,21 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 			}
 			job = programUpdateJob{Source: req.Source, Version: req.Version, Digest: release.Digest,
 				Account: consoleUser(r).Username, State: "queued", QueuedAt: time.Now()}
+			if windows {
+				if err := a.saveProgramUpdateJob(job, "提交程序升级"); err != nil {
+					fail(http.StatusServiceUnavailable, "无法记录升级请求。")
+					return
+				}
+				if err := a.StartWindowsUpdate(job.Source, job.Version, job.Digest, a.windowsUpdateResult(job)); err != nil {
+					log.Printf("无法启动 Windows 升级进程: %v", err)
+					job.State = "failed"
+					_ = a.saveProgramUpdateJob(job, "程序升级结果")
+					fail(http.StatusServiceUnavailable, "无法启动 Windows 升级进程。")
+					return
+				}
+				reply(http.StatusAccepted, map[string]bool{"queued": true})
+				return
+			}
 			template, err := os.ReadFile(service)
 			if err != nil {
 				fail(http.StatusServiceUnavailable, "无法读取升级服务模板。")
@@ -401,19 +470,23 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 				fail(http.StatusConflict, err.Error())
 				return
 			}
+			if useDispatch && job.Attempt == "" {
+				fail(http.StatusConflict, "升级分发需要支持独立任务编号的服务模板，请重新运行 program-update --setup-console。")
+				return
+			}
 			if err := a.saveProgramUpdateJob(job, "提交程序升级"); err != nil {
 				fail(http.StatusServiceUnavailable, "无法记录升级请求。")
+				return
+			}
+			if useDispatch {
+				// The installed timer starts the persisted attempt; the unprivileged
+				// service does not need permission to invoke systemctl start.
+				reply(http.StatusAccepted, map[string]bool{"queued": true})
 				return
 			}
 			unit := job.unit()
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			defer cancel()
-			// Older polkit cannot scope permission to this unit. A root timer
-			// can dispatch the authenticated queue entry without granting it.
-			if useDispatch {
-				reply(http.StatusAccepted, map[string]bool{"queued": true})
-				return
-			}
 			if err := exec.CommandContext(ctx, "/usr/bin/systemctl", "--no-ask-password", "--no-block", "start", unit).Run(); err != nil {
 				// A timeout can mean systemd accepted the request before the client exited.
 				// Leave it queued for reconciliation rather than allowing another submission.
@@ -429,9 +502,15 @@ func (a *API) ProgramUpdateHandler(version string, hotUpgrade bool, embeddedKey 
 		}
 		defer check.Unlock()
 		delete(verified, req.Source)
-		release, err := programupdate.Check(req.Source, public, version)
+		checkRelease := programupdate.Check
+		if windows {
+			checkRelease = programupdate.CheckWindows
+		}
+		release, err := checkRelease(req.Source, public, version)
 		if err != nil {
 			switch {
+			case windows && errors.Is(err, programupdate.ErrReleaseUnavailable):
+				fail(http.StatusBadGateway, "所选来源暂无可验证的 Windows x64 网页更新。发布版本需同时提供 windows-amd64-update.json 和对应签名；如仅发布了 ZIP，请按部署文档手动更新。")
 			case errors.Is(err, programupdate.ErrReleaseUnavailable):
 				fail(http.StatusBadGateway, "所选来源缺少稳定发行版或签名附件。请确认该标签已发布更新清单及其签名后重试。")
 			case errors.Is(err, programupdate.ErrReleaseUnverified):

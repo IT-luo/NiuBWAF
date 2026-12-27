@@ -21,6 +21,7 @@ type attackSummary struct {
 	total     int
 	blocked   int
 	earliest  string
+	latest    string
 	seconds   map[string]int
 	scores    map[string]IPScore
 	counts    [attackCountDimensions]map[string]int64
@@ -51,6 +52,7 @@ func (a *attackSummary) add(item *AttackLog) {
 	if a.earliest == "" || item.Ts < a.earliest {
 		a.earliest = item.Ts
 	}
+	a.latest = max(a.latest, item.Ts)
 	a.seconds[item.Ts]++
 	addFileAttackScore(a.scores, item)
 	rule, country := item.Msg, item.Country
@@ -71,7 +73,7 @@ func addFileAttackScore(scores map[string]IPScore, item *AttackLog) {
 		return
 	}
 	switch item.Action {
-	case "waf", "resp", "cc", "semantic":
+	case "waf", "resp", "semantic":
 	default:
 		return
 	}
@@ -153,9 +155,12 @@ func (l *localLogs) eachSummary(since string, visit func(logSegment, *attackSumm
 	return nil
 }
 
-func (l *localLogs) scoresSince(since string, scores map[string]IPScore) error {
-	return l.eachSummary(since, func(segment logSegment, summary *attackSummary) error {
-		if summary.earliest >= since || len(summary.scores) == 0 {
+func (l *localLogs) scoresInRange(from, to string, scores map[string]IPScore) error {
+	return l.eachSummary(from, func(segment logSegment, summary *attackSummary) error {
+		if len(summary.scores) == 0 || summary.latest < from || summary.earliest > to {
+			return nil
+		}
+		if summary.earliest >= from && summary.latest <= to {
 			for _, score := range summary.scores {
 				mergeIPScore(scores, score)
 			}
@@ -166,7 +171,7 @@ func (l *localLogs) scoresSince(since string, scores map[string]IPScore) error {
 			if err := json.Unmarshal(data, &item); err != nil {
 				return err
 			}
-			if item.Ts >= since {
+			if item.Ts >= from && item.Ts <= to {
 				addFileAttackScore(scores, &item)
 			}
 			return nil

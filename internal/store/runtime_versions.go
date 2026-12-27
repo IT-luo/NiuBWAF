@@ -45,7 +45,7 @@ func (s *Store) RuntimeVersions() ([]RuntimeVersion, error) {
 
 // The first column is the immutable row key. Only these columns may be replayed.
 var versionTables = []struct{ name, columns string }{
-	{"sites", "id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at"},
+	{"sites", "id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at,domain_aliases,preserve_host,cc_auto_ban"},
 	{"site_api_policies", "site_id,mode,prefix,document"},
 	{"site_upload_policies", "site_id,policies"},
 	{"exclusions", "id,site_id,rule_id,url_prefix,param,note,created_at"},
@@ -198,7 +198,14 @@ func restoreArchive(tx *sql.Tx, a runtimeArchive) error {
 			}
 		}
 		for i, col := range cols {
-			values = append(values, fmt.Sprintf("json_extract(value,'$[%d]')", i))
+			value := fmt.Sprintf("json_extract(value,'$[%d]')", i)
+			switch col {
+			case "domain_aliases", "cc_auto_ban":
+				value = "coalesce(" + value + ", '')"
+			case "preserve_host":
+				value = "coalesce(" + value + ", 0)"
+			}
+			values = append(values, value)
 			if i > 0 {
 				updates = append(updates, col+"=excluded."+col)
 			}

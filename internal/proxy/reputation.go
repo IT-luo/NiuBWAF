@@ -113,7 +113,7 @@ func (p *Proxy) computeReputation(force bool) (result error) {
 	p.lastRepLogID.Store(maxID)
 	p.repIdle.Store(0)
 
-	scores, err := p.Store.ScoreIPs(windowStart, threshold)
+	scores, err := p.Store.ScoreIPs(windowStart, nowStr, threshold)
 	if err != nil {
 		log.Printf("信誉评分聚合失败: %v", err)
 		return err
@@ -146,7 +146,7 @@ func (p *Proxy) computeReputation(force bool) (result error) {
 			banCount++
 		}
 		reason := fmt.Sprintf("近 %dh 攻击评分 %d（%d 次攻击）", windowHours, sc.Score, sc.Count)
-		if err := p.Store.UpsertReputation(sc.IP, sc.Score, banCount, bannedUntil, reason); err != nil {
+		if err := p.Store.UpsertReputationWithWindow(sc.IP, sc.Score, banCount, bannedUntil, reason, windowStart, nowStr); err != nil {
 			log.Printf("写入信誉记录失败 %s: %v", sc.IP, err)
 			result = err
 			continue

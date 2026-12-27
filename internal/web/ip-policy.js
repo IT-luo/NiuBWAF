@@ -78,11 +78,11 @@ function ipPolicyResult(data) {
     geo: ['地区访问限制', 'danger'],
     request_rules: ['继续执行请求规则', 'neutral'],
   };
-  const [label, tone] = Object.hasOwn(decisions, data.decision) ? decisions[data.decision] : ['策略状态未知', 'neutral'];
+  const [label, tone] = Object.prototype.hasOwnProperty.call(decisions, data.decision) ? decisions[data.decision] : ['策略状态未知', 'neutral'];
   const expiry = data.reputation.banned_until ? new Date(data.reputation.banned_until).toLocaleString() : '';
   const reputation = data.reputation.active ? `封禁记录未到期${expiry ? '，到期 ' + expiry : ''}` : '无未到期的封禁记录';
   const geoModes = {block: '限制指定地区', allow: '仅允许指定地区'};
-  const geoMode = Object.hasOwn(geoModes, data.geo.mode) ? geoModes[data.geo.mode] : '已关闭';
+  const geoMode = Object.prototype.hasOwnProperty.call(geoModes, data.geo.mode) ? geoModes[data.geo.mode] : '已关闭';
   const geo = geoMode === '已关闭' ? geoMode : `${geoMode} · ${data.geo.country_name || data.geo.country || '地区未知'}${data.geo.blocked ? ' · 命中限制' : ''}`;
   const evidence = [
     ['白名单', data.allowlist ? '命中' : '未命中'],

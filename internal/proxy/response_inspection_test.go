@@ -237,18 +237,19 @@ func TestProxyPreservesJSPResponseEncoding(t *testing.T) {
 func TestDynamicResponseReportsSkipAndPreservesBody(t *testing.T) {
 	p := &Proxy{}
 	for _, tc := range []struct {
-		encoding string
+		encoding []string
 		size     int
 		reason   string
 	}{
-		{"gzip", 10, "encoding"},
-		{"", (5 << 20) + 1, "size"},
+		{[]string{"gzip"}, 10, "encoding"},
+		{[]string{"identity", "gzip"}, 10, "encoding"},
+		{nil, (5 << 20) + 1, "size"},
 	} {
 		body := strings.Repeat("x", tc.size)
 		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{
-			"Content-Type": {"text/html"}, "Content-Encoding": {tc.encoding}, "Etag": {`"origin"`},
+			"Content-Type": {"text/html"}, "Content-Encoding": tc.encoding, "Etag": {`"origin"`},
 		}, Body: io.NopCloser(strings.NewReader(body)), ContentLength: -1}
-		// Neither case should attempt to generate a token.
+		// Skipped responses must not attempt to generate a token.
 		reason, err := p.injectDynamicResponse(resp, httptest.NewRequest("GET", "/", nil), "", 0)
 		if err != nil || reason != tc.reason || resp.Header.Get("ETag") != `"origin"` {
 			t.Fatalf("skip = %q, %v, headers=%v", reason, err, resp.Header)

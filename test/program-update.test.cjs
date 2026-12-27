@@ -13,13 +13,16 @@ test('program updater explains missing prerequisites and submits the exact verif
   const saved = new Map();
   let finishJob;
   let reloads = 0;
+  const waits = [];
+  let confirmation;
   let checkError = false;
   let available = {version: 'v1.6.0', can_apply: true};
   let capabilities = {current: 'v1.5.0', can_check: false, can_install: false, reason: '服务器尚未配置有效的发版验签公钥。'};
   const context = vm.createContext({
     currentAccount: {},
-    confirm: () => true,
+    confirm: message => { confirmation = message; return true; },
     location: {reload: () => reloads++},
+    setTimeout: callback => waits.push(callback),
     URLSearchParams,
     sessionStorage: {
       getItem: key => saved.get(key),
@@ -39,7 +42,6 @@ test('program updater explains missing prerequisites and submits the exact verif
     },
     panel,
   });
-  vm.runInContext(source.slice(source.indexOf('let programUpdateCheckQueue'), source.indexOf('function startProgramUpdateNotice()')), context);
   vm.runInContext(source.slice(source.indexOf('async function initProgramUpdate('), source.indexOf('async function operations()')), context);
   const init = () => vm.runInContext('initProgramUpdate(panel)', context);
   await init();
@@ -47,31 +49,36 @@ test('program updater explains missing prerequisites and submits the exact verif
   assert.equal(elements['[data-update-install]'].disabled, true);
   assert.match(elements['[role=status]'].textContent, /验签公钥/);
 
-  capabilities = {current: 'v1.5.0', can_check: true, can_install: true};
-  capabilities.hot_upgrade = {state: 'legacy_supervisor'};
+  capabilities = {current: 'v1.5.0', can_check: true, can_install: true, restart_required: true};
   await init();
-  assert.match(elements['[data-upgrade-retirement]'].textContent, /旧版主进程.*继续使用/);
   assert.deepEqual(requests[0], {source: 'gitee'});
+  assert.match(elements['[data-upgrade-retirement]'].textContent, /Windows.*短暂停服/);
   assert.equal(elements['[data-update-install]'].textContent, '升级至 v1.6.0');
-  assert.equal(elements['[data-update-check]'].hidden, true);
-  assert.equal(elements['[data-update-install]'].hidden, false);
   elements.select.value = 'github';
   elements.select.onchange();
-  assert.equal(elements['[data-update-check]'].hidden, false);
-  assert.equal(elements['[data-update-install]'].hidden, true);
   assert.equal(elements['[data-update-install]'].disabled, true);
   elements['[data-update-check]'].onclick();
   await new Promise(setImmediate);
   elements['[data-update-install]'].onclick();
   await new Promise(setImmediate);
+  assert.match(confirmation, /Windows 服务会短暂停止/);
   assert.deepEqual(requests[2], {source: 'github', version: 'v1.6.0'});
   assert.match(elements['[role=status]'].textContent, /任务已提交/);
   assert.equal(saved.size, 1);
   assert.equal(elements['[data-update-install]'].disabled, true);
+  finishJob({state: 'succeeded', current: 'v1.5.0'});
+  await new Promise(setImmediate);
+  assert.match(elements['[role=status]'].textContent, /尚未确认.*v1.5.0/);
+  assert.equal(elements['[data-update-last-result]'].hidden, true);
+  assert.equal(elements['[data-update-install]'].disabled, true);
+  assert.equal(saved.size, 1);
+  assert.equal(reloads, 0);
+  waits.shift()();
+  await new Promise(setImmediate);
   finishJob({state: 'succeeded', current: 'v1.6.0'});
   await new Promise(setImmediate);
   assert.equal(elements['[data-update-current]'].textContent, 'v1.6.0');
-  assert.match(elements['[role=status]'].textContent, /通过健康检查/);
+  assert.match(elements['[role=status]'].textContent, /Windows 服务已重新启动/);
   assert.equal(saved.size, 0);
   assert.equal(reloads, 1);
   capabilities = {current: 'v1.6.0', can_check: true, can_install: true,
@@ -85,6 +92,13 @@ test('program updater explains missing prerequisites and submits the exact verif
   checkError = new TypeError('Failed to fetch');
   await init();
   assert.match(elements['[role=status]'].textContent, /无法连接管理台/);
+  capabilities = {current: 'v1.5.1', can_check: true, can_install: false, restart_required: true,
+    reason: '请用 service install 注册 NiuB WAF 原生服务。'};
+  checkError = new Error('所选来源暂无可验证的 Windows x64 网页更新。');
+  await init();
+  assert.match(elements['[data-upgrade-retirement]'].textContent, /service install/);
+  assert.match(elements['[role=status]'].textContent, /暂无可验证的 Windows x64 网页更新/);
+  assert.equal(elements['[data-update-install]'].disabled, true);
   checkError = false;
   capabilities = {current: 'v1.5.1', can_check: true, can_install: false,
     reason: '服务器尚未启用管理台升级权限。'};
@@ -113,25 +127,67 @@ test('program updater explains missing prerequisites and submits the exact verif
   assert.equal(elements['[data-update-install]'].disabled, false);
 });
 
-test('program update checks share requests and wait for the other source', async () => {
+test('updater resumes a delayed submission, including after storage loss and a failed initial read', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../internal/web/app.js'), 'utf8');
-  const requests = [];
-  let finishFirst;
-  const context = vm.createContext({
-    currentAccount: {},
-    api: async (_url, options) => {
-      const platform = options.body.source;
-      requests.push(platform);
-      return platform === 'gitee' ? new Promise(resolve => { finishFirst = resolve; }) : 'second';
+  const code = source.slice(source.indexOf('async function initProgramUpdate('), source.indexOf('async function operations()'));
+  const makePanel = () => {
+    const elements = {select: {value:'gitee'}};
+    return {isConnected: true, querySelector: selector => elements[selector] ??= {}};
+  };
+  const current = 'v1.5.0', version = 'v1.6.0';
+  const status = {current, can_check:true, can_install:true, observation_seconds:23 * 60};
+  let submit, polls = 0, checks = 0, fail = false, now = 0;
+  const timers = [];
+  const ctx = vm.createContext({
+    currentAccount: {}, confirm: () => true, URLSearchParams,
+    Date: {now: () => now},
+    setTimeout: callback => timers.push(callback),
+    api: async (url, options) => {
+      if (url.includes('?')) {
+        assert.equal(url, '/api/program-update?source=github&version=' + version);
+        polls++;
+        return {current, state:now >= 18 * 60 * 1000 ? 'rolled_back' : 'running'};
+      }
+      if (fail) throw new Error('offline');
+      if (!options) return {...status};
+      if (options.body.version) return new Promise(resolve => { submit = resolve; });
+      checks++;
+      return {version, can_apply:true};
     },
   });
-  vm.runInContext(source.slice(source.indexOf('let programUpdateCheckQueue'), source.indexOf('function startProgramUpdateNotice()')), context);
-  const [first, duplicate, next] = vm.runInContext("[checkProgramUpdate('gitee'), checkProgramUpdate('gitee'), checkProgramUpdate('github')]", context);
-  assert.equal(first, duplicate);
+  vm.runInContext(code, ctx);
+  const first = makePanel();
+  first.querySelector('select').value = 'github';
+  await ctx.initProgramUpdate(first);
+  first.querySelector('[data-update-install]').onclick();
+  first.isConnected = false;
+  const second = makePanel();
+  const reentry = ctx.initProgramUpdate(second);
   await new Promise(setImmediate);
-  assert.deepEqual(requests, ['gitee']);
-  finishFirst('first');
-  assert.equal(await first, 'first');
-  assert.equal(await next, 'second');
-  assert.deepEqual(requests, ['gitee', 'github']);
+  status.pending = {source:'github', version, state:'running'};
+  submit({queued:true});
+  await reentry;
+  await new Promise(setImmediate);
+  assert.equal(checks, 1);
+  assert.equal(polls, 1);
+  assert.equal(second.querySelector('[data-update-install]').disabled, true);
+  now = 18 * 60 * 1000;
+  timers.shift()();
+  await new Promise(setImmediate);
+  assert.equal(polls, 2);
+  assert.match(second.querySelector('[role=status]').textContent, /回滚/);
+  second.isConnected = false;
+  const third = makePanel();
+  fail = true;
+  await ctx.initProgramUpdate(third);
+  fail = false;
+  await third.querySelector('[data-upgrade-refresh]').onclick();
+  await new Promise(setImmediate);
+  assert.equal(third.querySelector('[data-update-current]').textContent, current);
+  assert.equal(third.querySelector('select').value, 'github');
+  assert.equal(polls, 3);
+  delete status.pending;
+  status.last_result = {state:'failed', version};
+  await third.querySelector('[data-upgrade-refresh]').onclick();
+  assert.match(third.querySelector('[data-update-last-result]').textContent, /未能完成升级/);
 });

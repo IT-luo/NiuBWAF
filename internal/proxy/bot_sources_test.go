@@ -26,6 +26,18 @@ func TestCrawlerSourceVerification(t *testing.T) {
 	}
 }
 
+func TestCrawlerFeedRejectsBytesBeyondLimit(t *testing.T) {
+	const limit = 256 << 10
+	const feed = `{"prefixes":[{"ipv4Prefix":"192.0.2.0/24"}]}`
+	atLimit := feed + strings.Repeat(" ", limit-len(feed))
+	if _, err := parseCrawlerRanges(strings.NewReader(atLimit)); err != nil {
+		t.Fatalf("feed at the size limit should still be accepted: %v", err)
+	}
+	if _, err := parseCrawlerRanges(strings.NewReader(atLimit + "{")); err == nil {
+		t.Fatal("parser accepted a truncated prefix of an oversized response")
+	}
+}
+
 func TestNewPathLimitSeparatesClientsAndWindows(t *testing.T) {
 	track := &botPathTracker{}
 	for _, path := range []string{"/docs", "/help", "/docs"} {

@@ -68,8 +68,10 @@ type hourBucket struct {
 	AttacksFiltered bool `json:"attacks_filtered,omitempty"`
 
 	uvSet
-	Sample *uvSample `json:"uv_sample_v1,omitempty"`
-	sealed bool      `json:"-"`
+	Sample      *uvSample `json:"uv_sample_v1,omitempty"`
+	Period      periodUV  `json:"uv_hll_v1,omitempty"`
+	PeriodKeyID uint64    `json:"uv_hll_key,omitempty"`
+	sealed      bool      `json:"-"`
 }
 
 func newBucket(hour int64) *hourBucket {
@@ -126,29 +128,36 @@ type analyticsStore interface {
 }
 
 type Analytics struct {
-	uvKey    []byte
-	flushMu  sync.Mutex // orders checkpoints from the same writer, including rotation
-	worker   string
-	started  int64
-	external []*hourBucket
-	pending  []*hourBucket
-	mu       sync.Mutex
-	st       analyticsStore
-	geo      geoLookup
-	cur      *hourBucket
-	hist     []*hourBucket
-	secs     [120]SecPoint // 秒级环形桶（仅内存，重启清零），支撑实时 QPS
+	uvKey        []byte
+	uvHashers    sync.Pool
+	periodKeyID  uint64
+	flushMu      sync.Mutex // orders checkpoints from the same writer, including rotation
+	worker       string
+	started      int64
+	refreshSince int64
+	external     []*hourBucket
+	pending      []*hourBucket
+	mu           sync.Mutex
+	st           analyticsStore
+	geo          geoLookup
+	cur          *hourBucket
+	hist         []*hourBucket
+	secs         [120]SecPoint // 秒级环形桶（仅内存，重启清零），支撑实时 QPS
 }
 
 func NewAnalytics(st analyticsStore, geo *GeoIP) *Analytics {
 	hour := hourOf(time.Now())
-	a := &Analytics{st: st, cur: newBucket(hour), worker: rand.Text(), started: hour, uvKey: st.AnalyticsKey()}
+	key := st.AnalyticsKey()
+	a := &Analytics{
+		st: st, cur: newBucket(hour), worker: rand.Text(), started: hour,
+		refreshSince: hour - 3600, uvKey: key, periodKeyID: uvHash(key, -2, "period-key"),
+	}
 	if geo != nil {
 		a.geo = geo // 仅在非 nil 时装箱，避免接口包裹 nil 指针后判空失效
 	}
 	if err := a.refreshExternal(time.Now().Add(-keepHours * time.Hour).Unix()); err != nil {
 		log.Printf("读取历史统计失败: %v", err)
-		a.started = time.Now().Add(-keepHours * time.Hour).Unix()
+		a.refreshSince = time.Now().Add(-keepHours * time.Hour).Unix()
 	}
 	return a
 }
@@ -309,7 +318,7 @@ func (a *Analytics) Persist() error {
 	b := a.cur
 	if b.Req == 0 && len(b.Module) == 0 {
 		a.mu.Unlock()
-		return errors.Join(pruneErr, a.refreshExternal(max(a.started-3600, cut)))
+		return errors.Join(pruneErr, a.refreshExternal(max(a.refreshSince, cut)))
 	}
 	b.UV = b.count()
 	b.Sample = b.sample()
@@ -324,7 +333,7 @@ func (a *Analytics) Persist() error {
 		log.Printf("分析桶落盘失败(ts=%d): %v", b.TS, err)
 		return err
 	}
-	return errors.Join(pruneErr, a.refreshExternal(max(a.started-3600, cut)))
+	return errors.Join(pruneErr, a.refreshExternal(max(a.refreshSince, cut)))
 }
 
 func (a *Analytics) Record(rs ReqStat) {
@@ -339,7 +348,7 @@ func (a *Analytics) Record(rs ReqStat) {
 		g = a.geo.CityInfo(rs.IP)
 	}
 	hashHour := hourOf(time.Now())
-	visitor := uvHash(a.uvKey, hashHour, rs.IP)
+	visitor, periodHash := a.visitorHashes(hashHour, rs.IP)
 	a.mu.Lock()
 	nowSec := time.Now().Unix()
 	slot := nowSec % int64(len(a.secs))
@@ -365,6 +374,11 @@ func (a *Analytics) Record(rs ReqStat) {
 		visitor = uvHash(a.uvKey, b.TS, rs.IP)
 	}
 	b.add(visitor)
+	if b.Period == nil {
+		b.Period = make(periodUV, periodRegisters)
+		b.PeriodKeyID = a.periodKeyID
+	}
+	b.Period.add(periodHash)
 	if v, ok := b.Status[rs.Status]; ok {
 		b.Status[rs.Status] = v + 1
 	} else if len(b.Status) < 64 {
@@ -452,7 +466,7 @@ func moduleOf(action string) string {
 		return "IP 黑名单"
 	case "reputation":
 		return "信誉封禁"
-	case "cc", "auto_shield":
+	case "cc", "cc_ban", "auto_shield":
 		return "CC 限流"
 	case "bot":
 		return "Bot 防护"
@@ -472,7 +486,7 @@ func categoryOf(action string, ruleID int, msg string) string {
 	switch action {
 	case "bot":
 		return "Bot 爬虫"
-	case "cc":
+	case "cc", "cc_ban":
 		return "CC 攻击"
 	case "auto_shield":
 		return "接口自动加盾"
@@ -603,6 +617,7 @@ type GeoKV struct {
 
 type AnaHourPoint struct {
 	TS         int64            `json:"ts"`
+	Unobserved bool             `json:"unobserved,omitempty"`
 	Req        int64            `json:"req"`
 	Blocked    int64            `json:"blocked"`
 	UV         int64            `json:"uv"`
@@ -613,14 +628,15 @@ type AnaHourPoint struct {
 }
 
 type AnaTotals struct {
-	Req       int64   `json:"req"`
-	Blocked   int64   `json:"blocked"`
-	UV        int64   `json:"uv"`
-	C4xx      int64   `json:"c4xx"`
-	C5xx      int64   `json:"c5xx"`
-	BlockRate float64 `json:"block_rate"`
-	Rate4xx   float64 `json:"rate_4xx"`
-	Rate5xx   float64 `json:"rate_5xx"`
+	Req         int64   `json:"req"`
+	Blocked     int64   `json:"blocked"`
+	UV          int64   `json:"uv"`
+	UVHourlySum bool    `json:"uv_hourly_sum,omitempty"`
+	C4xx        int64   `json:"c4xx"`
+	C5xx        int64   `json:"c5xx"`
+	BlockRate   float64 `json:"block_rate"`
+	Rate4xx     float64 `json:"rate_4xx"`
+	Rate5xx     float64 `json:"rate_5xx"`
 }
 
 type AnaSnapshot struct {
@@ -678,7 +694,9 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	cut := hourOf(time.Now()) - int64(hours-1)*3600
+	now := hourOf(time.Now())
+	cut := now - int64(hours-1)*3600
+	firstHour := max(cut, a.started)
 
 	s := &AnaSnapshot{ModuleIPs: map[string][]KV{}}
 	status := map[int]int64{}
@@ -696,9 +714,22 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 	hoursByTS := make(map[int64]*AnaHourPoint)
 	firstSamples := make(map[int64]*uvSample)
 	unions := make(map[int64]*uvSet)
+	var period periodUV
 	for _, bk := range all {
-		if bk.TS < cut {
+		if bk.TS < cut || bk.TS > now {
 			continue
+		}
+		firstHour = min(firstHour, bk.TS)
+		if (bk.Req > 0 || bk.UV > 0) && !s.Totals.UVHourlySum {
+			if len(bk.Period) != periodRegisters || bk.PeriodKeyID != a.periodKeyID {
+				// Old checkpoints cannot participate in a cross-hour union.
+				s.Totals.UVHourlySum = true
+			} else if hours > 1 {
+				if period == nil {
+					period = make(periodUV, periodRegisters)
+				}
+				period.merge(bk.Period)
+			}
 		}
 		// 当前桶的 map 仍会被并发写入，快照必须深拷贝
 		h := hoursByTS[bk.TS]
@@ -771,7 +802,17 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 			}
 		}
 	}
-	for _, point := range hoursByTS {
+	activeHours := 0
+	for ts := firstHour; ts <= now; ts += 3600 {
+		point := hoursByTS[ts]
+		if point == nil {
+			// The live worker observes idle hours. Older holes may be downtime.
+			s.Hours = append(s.Hours, AnaHourPoint{TS: ts, Unobserved: ts < a.started})
+			continue
+		}
+		if point.Req > 0 {
+			activeHours++
+		}
 		if u := unions[point.TS]; u != nil {
 			point.UV += u.count()
 		} else if first := firstSamples[point.TS]; first != nil {
@@ -780,7 +821,9 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 		s.Totals.UV += point.UV
 		s.Hours = append(s.Hours, *point)
 	}
-	sort.Slice(s.Hours, func(i, j int) bool { return s.Hours[i].TS < s.Hours[j].TS })
+	if activeHours > 1 && !s.Totals.UVHourlySum {
+		s.Totals.UV = min(period.count(), s.Totals.Req)
+	}
 	if s.Totals.Req > 0 {
 		s.Totals.BlockRate = round2(float64(s.Totals.Blocked) * 100 / float64(s.Totals.Req))
 		s.Totals.Rate4xx = round2(float64(s.Totals.C4xx) * 100 / float64(s.Totals.Req))
@@ -809,10 +852,8 @@ func (a *Analytics) Snapshot(hours int) *AnaSnapshot {
 		label := (GeoCity{Country: "CN", Region: name}).LocalizedRegion()
 		s.Provinces = append(s.Provinces, GeoKV{Key: name, Name: label, Count: cnt, Blocked: provB[name]})
 	}
+	// 地域榜会在访问量和拦截量之间切换，由前端按选中指标截取前十。
 	sort.Slice(s.Provinces, func(i, j int) bool { return s.Provinces[i].Count > s.Provinces[j].Count })
-	if len(s.Provinces) > topN {
-		s.Provinces = s.Provinces[:topN]
-	}
 	s.Modules = topKV(modM, 12)
 	s.Categories = topKV(catM, 10)
 	s.AttackIPs = topKV(atkM, topN)

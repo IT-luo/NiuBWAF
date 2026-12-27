@@ -1,7 +1,7 @@
 const backupPanel = (() => {
   const html = `<div class="panel"><h3>数据备份（SQLite 热备份）</h3>
     <div class="toolbar">
-      <button class="btn" onclick="backupPanel.create()">立即备份</button>
+      <button class="btn" id="backup-create" onclick="backupPanel.create()">立即备份</button>
       <button class="btn ghost" onclick="backupPanel.refresh()">刷新列表</button>
       <span id="backup-status" class="hint"></span>
     </div>
@@ -17,7 +17,28 @@ const backupPanel = (() => {
     </ol>
   </div>`;
 
-  async function create() {
+  let creating = null;
+  let refreshSequence = 0;
+
+  function showProgress() {
+    const button = $('#backup-create');
+    if (button) button.disabled = !!creating;
+    const status = $('#backup-status');
+    if (status) status.textContent = creating ? '正在备份…' : '';
+  }
+
+  function create() {
+    if (!creating) {
+      creating = createSnapshot().finally(() => {
+        creating = null;
+        showProgress();
+      });
+      showProgress();
+    }
+    return creating;
+  }
+
+  async function createSnapshot() {
     try {
       const d = await api('/api/backup', {method: 'POST'});
       toast('备份已生成：' + d.name);
@@ -28,11 +49,16 @@ const backupPanel = (() => {
   async function refresh() {
     const el = $('#backup-list');
     if (!el) return;
+    showProgress();
+    const sequence = ++refreshSequence;
     try {
       const list = await api('/api/backups');
+      if (sequence !== refreshSequence) return;
       if (!list.length) { el.textContent = '暂无备份'; return; }
       el.innerHTML = list.map(b => `<div>${esc(b.name)} · ${(b.size / 1024).toFixed(1)} KB · ${esc(b.mtime)}</div>`).join('');
-    } catch (e) { el.textContent = '加载备份列表失败：' + esc(e.message); }
+    } catch (e) {
+      if (sequence === refreshSequence) el.textContent = '加载备份列表失败：' + e.message;
+    }
   }
 
   return {html, create, refresh};

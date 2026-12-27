@@ -240,22 +240,23 @@ func (m *Manager) Bind(siteID, certID int64) error {
 			return err
 		}
 	} else {
-		var domain, certPEM, keyPEM string
-		err := m.db.QueryRow(`SELECT s.domain,c.cert_pem,c.key_pem FROM sites s,managed_certificates c
-			WHERE s.id=? AND c.id=? AND c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')`, siteID, certID, time.Now().Unix()).Scan(&domain, &certPEM, &keyPEM)
+		var site store.Site
+		var certPEM, keyPEM string
+		err := m.db.QueryRow(`SELECT s.domain,s.domain_aliases,c.cert_pem,c.key_pem FROM sites s,managed_certificates c
+			WHERE s.id=? AND c.id=? AND c.staging=0 AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')`, siteID, certID, time.Now().Unix()).Scan(&site.Domain, &site.DomainAliases, &certPEM, &keyPEM)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("请选择存在的站点和已签发的生产证书")
 		}
 		if err != nil {
 			return err
 		}
-		if _, err := validatePair([]byte(certPEM), []byte(keyPEM), []string{domain}, time.Now()); err != nil {
+		if _, err := validatePair([]byte(certPEM), []byte(keyPEM), site.Domains(), time.Now()); err != nil {
 			return err
 		}
 		result, err := m.db.Exec(`INSERT INTO managed_certificate_sites(site_id,certificate_id,domain)
 			SELECT s.id,c.id,s.domain FROM sites s,managed_certificates c
-			WHERE s.id=? AND s.domain=? AND c.id=? AND c.cert_pem=? AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')
-			ON CONFLICT(site_id) DO UPDATE SET certificate_id=excluded.certificate_id,domain=excluded.domain`, siteID, domain, certID, certPEM, time.Now().Unix())
+			WHERE s.id=? AND s.domain=? AND s.domain_aliases=? AND c.id=? AND c.cert_pem=? AND c.expires_at>? AND c.status NOT IN ('revoking','revoked')
+			ON CONFLICT(site_id) DO UPDATE SET certificate_id=excluded.certificate_id,domain=excluded.domain`, siteID, site.Domain, site.DomainAliases, certID, certPEM, time.Now().Unix())
 		if err := affected(result, err, "站点或证书已变化，请重新选择"); err != nil {
 			return err
 		}

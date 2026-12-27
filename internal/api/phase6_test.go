@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -49,6 +50,33 @@ func TestAttackLogFeedFiltersBeforePaging(t *testing.T) {
 		if response.Total != tc.total || len(response.List) != 1 || response.List[0].Action != tc.action {
 			t.Fatalf("查询 %s: %s", tc.query, rec.Body)
 		}
+	}
+}
+
+func TestAttackLogPagesKeepSnapshotAcrossNewEvents(t *testing.T) {
+	a := fullTestAPI(t)
+	seedAttackLog(t, a, "192.0.2.1", "site.test", "waf")
+	seedAttackLog(t, a, "192.0.2.2", "site.test", "waf")
+	query := func(suffix string) (string, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.logs(rec, httptest.NewRequest(http.MethodGet, "/api/logs?lookahead=1&size=1"+suffix, nil))
+		var response struct {
+			List     []store.AttackLog
+			Snapshot string
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != http.StatusOK ||
+			response.Snapshot == "" || len(response.List) != 1 {
+			t.Fatalf("unexpected log response: %d %s", rec.Code, rec.Body)
+		}
+		return response.List[0].ClientIP, response.Snapshot
+	}
+	first, snapshot := query("")
+	seedAttackLog(t, a, "192.0.2.3", "site.test", "waf")
+	second, same := query("&page=2&snapshot=" + url.QueryEscape(snapshot))
+	fresh, _ := query("")
+	if first != "192.0.2.2" || second != "192.0.2.1" || same != snapshot || fresh != "192.0.2.3" {
+		t.Fatalf("pagination first=%s second=%s fresh=%s snapshot=%s returned=%s", first, second, fresh, snapshot, same)
 	}
 }
 

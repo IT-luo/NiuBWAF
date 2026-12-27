@@ -11,6 +11,8 @@ import (
 	"unicode"
 
 	"github.com/oschwald/maxminddb-golang"
+
+	"niubwaf/internal/placenames"
 )
 
 type GeoCity struct {
@@ -24,9 +26,6 @@ type GeoCity struct {
 
 var chinesePlaceNames = map[string]map[string]string{
 	"CN": {
-		"beijing": "北京市", "tianjin": "天津市", "shanghai": "上海市", "chongqing": "重庆市",
-		"shenzhen": "深圳市", "guangzhou": "广州市", "hangzhou": "杭州市", "nanjing": "南京市",
-		"chengdu": "成都市", "wuhan": "武汉市", "xi'an": "西安市", "xian": "西安市",
 		"guangdong": "广东省", "zhejiang": "浙江省", "jiangsu": "江苏省", "shandong": "山东省",
 		"henan": "河南省", "hebei": "河北省", "hubei": "湖北省", "hunan": "湖南省",
 		"sichuan": "四川省", "fujian": "福建省", "jiangxi": "江西省", "anhui": "安徽省",
@@ -118,6 +117,11 @@ func (g GeoCity) LocalizedCity() string {
 		}
 		key := strings.ToLower(place)
 		key = strings.TrimSuffix(strings.TrimSuffix(key, " city"), " province")
+		if code == "CN" {
+			if city := placenames.ChineseCity(key); city != "" {
+				return city
+			}
+		}
 		if name := names[key]; name != "" {
 			return name
 		}
@@ -154,6 +158,11 @@ func (g GeoCity) LocalizedRegion() string {
 		return name
 	}
 	key = strings.TrimSuffix(strings.TrimSuffix(key, " city"), " province")
+	if code == "CN" {
+		if city := placenames.ChineseCity(key); city != "" {
+			return city
+		}
+	}
 	if name := chinesePlaceNames[code][key]; name != "" {
 		return name
 	}
@@ -445,6 +454,12 @@ func (g *GeoIP) Country(ip string) string {
 }
 
 func (g *GeoIP) CityInfo(ip string) GeoCity {
+	out := g.cityInfo(ip)
+	out.City = out.LocalizedCity()
+	return out
+}
+
+func (g *GeoIP) cityInfo(ip string) GeoCity {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	var out GeoCity
@@ -457,14 +472,11 @@ func (g *GeoIP) CityInfo(ip string) GeoCity {
 			}
 			out.Region = reg.Province
 			out.City = reg.City
-			out.City = out.LocalizedCity()
 			out.ISP = reg.ISP
 			return out
 		}
 	}
-	out = g.cityDatabaseInfo(ip)
-	out.City = out.LocalizedCity()
-	return out
+	return g.cityDatabaseInfo(ip)
 }
 
 // CityDatabaseInfo returns the city database's coordinates without substituting regional centroids.
@@ -543,7 +555,7 @@ func (g *GeoIP) Check(ip, mode, countries string) bool {
 	}
 	c := g.countryOf(ip)
 	if c == "" {
-		return true
+		return mode != "allow"
 	}
 	list := map[string]bool{}
 	for _, x := range strings.Split(countries, ",") {

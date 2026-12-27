@@ -47,6 +47,10 @@ func (p *Proxy) ApplyConfig() error {
 		stage = "校验或构建代理配置失败"
 		err = p.publishConfig(cfg, nil)
 	}
+	if err == nil {
+		stage = "读取站点 CC 临时封禁失败"
+		err = p.refreshSiteCCBans()
+	}
 	if err != nil {
 		p.mu.Lock()
 		p.publication.CheckedAt = time.Now()
@@ -166,12 +170,17 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 		pools = make(upstreamPools)
 	}
 	upstreams := newUpstreamBuilder(p.sites, limit, pools)
+	upstreams.staticBase = p.Store.StaticSitesDir()
 	oldShadow := map[shadowRuleKey]cachedShadowRule{}
 	oldShields := map[shadowRuleKey]*shieldRuleVersion{}
+	oldCCBans := map[int64]*ccBanPolicy{}
 	oldPolicies := map[int64]*cachedSite{}
 	oldSites := map[int64]*cachedSite{}
 	for _, os := range p.sites {
 		oldSites[os.ID] = os
+		if os.ccBan != nil {
+			oldCCBans[os.ID] = os.ccBan
+		}
 		if os.apiPolicy != nil {
 			oldPolicies[os.ID] = os
 		}
@@ -188,11 +197,23 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 	botPathLimit, _ := strconv.Atoi(cfg.Settings["bot_path_limit"])
 	botPathLimit = max(0, min(128, botPathLimit))
 	for _, s := range sites {
+		if err := s.CCAutoBan.Validate(s.CCRate); err != nil {
+			return fmt.Errorf("站点 %s: %w", s.Domain, err)
+		}
 		manager, err := upstreams.build(s)
 		if err != nil {
 			return err
 		}
 		cs := &cachedSite{Site: s, upstreamManager: manager, verifyCrawlers: verifyCrawlers, botPathLimit: botPathLimit}
+		if s.Enabled && (s.CCAutoBan.Mode == "observe" || s.CCAutoBan.Mode == "block") {
+			old := oldSites[s.ID]
+			if old != nil && old.CCAutoBan == s.CCAutoBan && old.CCRate == s.CCRate && old.CCBurst == s.CCBurst && old.ccBan != nil {
+				cs.ccBan = old.ccBan
+				delete(oldCCBans, s.ID)
+			} else {
+				cs.ccBan = &ccBanPolicy{CCAutoBan: s.CCAutoBan, siteID: s.ID, rate: s.CCRate, burst: s.CCBurst}
+			}
+		}
 		if policies := uploadPolicies[s.ID]; len(policies) > 0 {
 			cs.uploadPolicies = make(map[uploadRoute]store.UploadPolicy, len(policies))
 			for _, policy := range policies {
@@ -264,7 +285,21 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 			}
 			return cs.shadowRules[i].rule.ID < cs.shadowRules[j].rule.ID
 		})
-		m[strings.ToLower(s.Domain)] = cs
+		primary := strings.TrimSuffix(strings.ToLower(s.Domain), ".")
+		if m[primary] != nil {
+			return fmt.Errorf("站点域名重复: %s", primary)
+		}
+		m[primary] = cs
+	}
+	aliases := make(map[string]*cachedSite)
+	for _, site := range m {
+		domains := site.Domains()
+		for _, alias := range domains[1:] {
+			if m[alias] != nil || aliases[alias] != nil {
+				return fmt.Errorf("站点域名重复: %s", alias)
+			}
+			aliases[alias] = site
+		}
 	}
 	ips := cfg.IPs
 	var bn, wn []*net.IPNet
@@ -300,6 +335,18 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 			return fmt.Errorf("站点 %s 证书解析失败: %v", domain, err)
 		}
 		certs[domain] = &cert
+		if cs.DomainAliases != "" && cert.Leaf == nil {
+			cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
+			if err != nil {
+				return fmt.Errorf("站点 %s 证书解析失败: %w", domain, err)
+			}
+		}
+		for _, alias := range cs.Domains()[1:] {
+			if cert.Leaf.VerifyHostname(alias) != nil {
+				return fmt.Errorf("证书未覆盖站点域名 %s", alias)
+			}
+			certs[alias] = &cert
+		}
 	}
 	managed := cfg.Certificates
 	managedCerts := make(map[string]*tls.Certificate, len(managed))
@@ -315,6 +362,14 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 			}
 		}
 		managedCerts[strings.ToLower(item.Domain)] = &cert
+		if site := m[strings.ToLower(item.Domain)]; site != nil {
+			for _, alias := range site.Domains()[1:] {
+				if cert.Leaf.VerifyHostname(alias) != nil {
+					return fmt.Errorf("托管证书未覆盖站点域名 %s", alias)
+				}
+				managedCerts[alias] = &cert
+			}
+		}
 	}
 	// Keep compiled variants warm when only site metadata or lists change.
 	view := p.activeEngine
@@ -369,6 +424,9 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 	}
 	p.mu.Lock()
 	p.upstreamPools = pools
+	for _, policy := range oldCCBans {
+		policy.retired.Store(true)
+	}
 	for _, version := range oldShields {
 		version.retired.Store(true)
 	}
@@ -378,6 +436,7 @@ func (p *Proxy) publishConfig(cfg *store.RuntimeConfig, commit func() (store.Run
 	}
 	p.initIngressTraffic(m)
 	p.sites, p.blackNet, p.whiteNet, p.blackIP, p.whiteIP = m, bn, wn, bi, wi
+	p.siteAliases = aliases
 	p.trustedNet = trusted
 	p.certs = certs
 	p.managedCerts = managedCerts

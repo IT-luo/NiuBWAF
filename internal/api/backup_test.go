@@ -2,10 +2,40 @@ package api
 
 import (
 	"database/sql"
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestListBackupsNewestFirstAcrossTimezones(t *testing.T) {
+	a := &API{DataDir: t.TempDir()}
+	if err := os.MkdirAll(a.backupDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, recent := "niubwaf-20261212-200000.db", "niubwaf-20261212-120500.db"
+	for i, name := range []string{old, recent} {
+		path := filepath.Join(a.backupDir(), name)
+		if err := os.WriteFile(path, []byte("snapshot"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Date(2026, 12, 12, 12, 5*i, 0, 0, time.UTC)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	response := httptest.NewRecorder()
+	a.listBackups(response, httptest.NewRequest("GET", "/api/backups", nil))
+	var rows []struct{ Name string }
+	if err := json.Unmarshal(response.Body.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Name != recent || rows[1].Name != old {
+		t.Fatalf("expected most recent snapshot first, got %v", rows)
+	}
+}
 
 func TestRunBackupPublishesDistinctReadableSnapshots(t *testing.T) {
 	a := newReplayTestAPI(t)

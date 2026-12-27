@@ -76,20 +76,23 @@ type ConfigPayload struct {
 }
 
 type ConfigSite struct {
-	Name         string `json:"name"`
-	Domain       string `json:"domain"`
-	Upstream     string `json:"upstream"`
-	Enabled      bool   `json:"enabled"`
-	WAFMode      string `json:"waf_mode"`
-	AuthUser     string `json:"auth_user"`
-	CCRate       int    `json:"cc_rate"`
-	CCBurst      int    `json:"cc_burst"`
-	Captcha      bool   `json:"captcha"`
-	RespDetect   bool   `json:"resp_detect"`
-	DynamicMode  string `json:"dynamic_mode"`
-	BotMode      string `json:"bot_mode"`
-	BotStrict    bool   `json:"bot_strict"`
-	HTTPRedirect bool   `json:"http_redirect"`
+	Name          string    `json:"name"`
+	Domain        string    `json:"domain"`
+	DomainAliases string    `json:"domain_aliases,omitempty"`
+	Upstream      string    `json:"upstream"`
+	PreserveHost  bool      `json:"preserve_host,omitempty"`
+	Enabled       bool      `json:"enabled"`
+	WAFMode       string    `json:"waf_mode"`
+	AuthUser      string    `json:"auth_user"`
+	CCRate        int       `json:"cc_rate"`
+	CCBurst       int       `json:"cc_burst"`
+	CCAutoBan     CCAutoBan `json:"cc_auto_ban,omitzero"`
+	Captcha       bool      `json:"captcha"`
+	RespDetect    bool      `json:"resp_detect"`
+	DynamicMode   string    `json:"dynamic_mode"`
+	BotMode       string    `json:"bot_mode"`
+	BotStrict     bool      `json:"bot_strict"`
+	HTTPRedirect  bool      `json:"http_redirect"`
 }
 
 type ConfigRule struct {
@@ -469,13 +472,13 @@ func readConfigTarget(q configQueryer) (*configTarget, error) {
 		return nil, err
 	}
 	t.Settings = settings
-	rows, err := q.Query(`SELECT id,name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at FROM sites ORDER BY id`)
+	rows, err := q.Query(`SELECT id,name,domain,domain_aliases,upstream,preserve_host,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,cc_auto_ban,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect,created_at FROM sites ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var v Site
-		if err := rows.Scan(&v.ID, &v.Name, &v.Domain, &v.Upstream, &v.Enabled, &v.WAFMode, &v.AuthUser, &v.AuthPass, &v.CCRate, &v.CCBurst, &v.Captcha, &v.RespDetect, &v.DynamicMode, &v.BotMode, &v.BotStrict, &v.CertPEM, &v.KeyPEM, &v.HTTPRedirect, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.Name, &v.Domain, &v.DomainAliases, &v.Upstream, &v.PreserveHost, &v.Enabled, &v.WAFMode, &v.AuthUser, &v.AuthPass, &v.CCRate, &v.CCBurst, &v.CCAutoBan, &v.Captcha, &v.RespDetect, &v.DynamicMode, &v.BotMode, &v.BotStrict, &v.CertPEM, &v.KeyPEM, &v.HTTPRedirect, &v.CreatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -571,8 +574,8 @@ func portableConfigFromTarget(t *configTarget, effectiveSettings bool) (ConfigPa
 		}
 		siteDomains[v.ID] = domain
 		p.Sites = append(p.Sites, ConfigSite{
-			Name: v.Name, Domain: domain, Upstream: v.Upstream, Enabled: v.Enabled,
-			WAFMode: v.WAFMode, AuthUser: v.AuthUser, CCRate: v.CCRate, CCBurst: v.CCBurst,
+			Name: v.Name, Domain: domain, DomainAliases: v.DomainAliases, Upstream: v.Upstream, PreserveHost: v.PreserveHost, Enabled: v.Enabled,
+			WAFMode: v.WAFMode, AuthUser: v.AuthUser, CCRate: v.CCRate, CCBurst: v.CCBurst, CCAutoBan: v.CCAutoBan,
 			Captcha: v.Captcha, RespDetect: v.RespDetect, DynamicMode: v.DynamicMode,
 			BotMode: v.BotMode, BotStrict: v.BotStrict, HTTPRedirect: v.HTTPRedirect,
 		})
@@ -621,13 +624,17 @@ func normalizeConfigPayload(in ConfigPayload) (ConfigPayload, error) {
 		return out, configInvalid("配置项数量超过限制")
 	}
 	seen := map[string]bool{}
+	boundDomains := map[string]bool{}
 	for _, item := range in.Sites {
 		v, err := normalizeConfigSite(item)
 		if err != nil {
 			return out, err
 		}
-		if seen[v.Domain] {
-			return out, configInvalid("站点 domain 重复: %s", v.Domain)
+		for _, domain := range (Site{Domain: v.Domain, DomainAliases: v.DomainAliases}).Domains() {
+			if boundDomains[domain] {
+				return out, configInvalid("站点 domain 重复: %s", domain)
+			}
+			boundDomains[domain] = true
 		}
 		seen[v.Domain] = true
 		out.Sites = append(out.Sites, v)
@@ -714,9 +721,16 @@ func normalizeConfigSite(v ConfigSite) (ConfigSite, error) {
 		return v, err
 	}
 	v.Domain = domain
+	v.DomainAliases, err = NormalizeDomainAliases(v.Domain, v.DomainAliases)
+	if err != nil {
+		return v, err
+	}
 	v.Upstream, err = NormalizeUpstreams(v.Upstream)
 	if err != nil {
 		return v, configInvalid("站点 %s 的上游地址无效或含 userinfo/query", v.Domain)
+	}
+	if _, static := StaticSiteFolder(v.Upstream); static {
+		v.PreserveHost = false
 	}
 	if v.WAFMode == "" {
 		v.WAFMode = "balanced"
@@ -738,6 +752,9 @@ func normalizeConfigSite(v ConfigSite) (ConfigSite, error) {
 	}
 	if len(v.AuthUser) > 256 || strings.ContainsAny(v.AuthUser, "\r\n\x00") || v.CCRate < 0 || v.CCRate > 1000000 || v.CCBurst < 0 || v.CCBurst > 1000000 {
 		return v, configInvalid("站点 %s 的认证或限流字段无效", v.Domain)
+	}
+	if err := v.CCAutoBan.Validate(v.CCRate); err != nil {
+		return v, configInvalid("站点 %s 的 CC 自动封禁配置无效: %v", v.Domain, err)
 	}
 	return v, nil
 }
@@ -1310,14 +1327,14 @@ func applyConfigPlan(tx *sql.Tx, plan *configImportPlan) error {
 	}
 	for _, v := range plan.source.Sites {
 		if old, ok := rawSites[v.Domain]; ok {
-			_, err := tx.Exec(`UPDATE sites SET name=?,domain=?,upstream=?,enabled=?,waf_mode=?,auth_user=?,cc_rate=?,cc_burst=?,captcha=?,resp_detect=?,dynamic_mode=?,bot_mode=?,bot_strict=?,http_redirect=? WHERE id=?`,
-				v.Name, v.Domain, v.Upstream, v.Enabled, v.WAFMode, v.AuthUser, v.CCRate, v.CCBurst, v.Captcha, v.RespDetect, v.DynamicMode, v.BotMode, v.BotStrict, v.HTTPRedirect, old.ID)
+			_, err := tx.Exec(`UPDATE sites SET name=?,domain=?,domain_aliases=?,upstream=?,preserve_host=?,enabled=?,waf_mode=?,auth_user=?,cc_rate=?,cc_burst=?,cc_auto_ban=?,captcha=?,resp_detect=?,dynamic_mode=?,bot_mode=?,bot_strict=?,http_redirect=? WHERE id=?`,
+				v.Name, v.Domain, v.DomainAliases, v.Upstream, v.PreserveHost, v.Enabled, v.WAFMode, v.AuthUser, v.CCRate, v.CCBurst, v.CCAutoBan, v.Captcha, v.RespDetect, v.DynamicMode, v.BotMode, v.BotStrict, v.HTTPRedirect, old.ID)
 			if err != nil {
 				return fmt.Errorf("应用站点配置失败: %w", err)
 			}
 		} else {
-			res, err := tx.Exec(`INSERT INTO sites(name,domain,upstream,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?,?,'','',?)`,
-				v.Name, v.Domain, v.Upstream, v.Enabled, v.WAFMode, v.AuthUser, v.CCRate, v.CCBurst, v.Captcha, v.RespDetect, v.DynamicMode, v.BotMode, v.BotStrict, v.HTTPRedirect)
+			res, err := tx.Exec(`INSERT INTO sites(name,domain,domain_aliases,upstream,preserve_host,enabled,waf_mode,auth_user,auth_pass,cc_rate,cc_burst,cc_auto_ban,captcha,resp_detect,dynamic_mode,bot_mode,bot_strict,cert_pem,key_pem,http_redirect) VALUES(?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,'','',?)`,
+				v.Name, v.Domain, v.DomainAliases, v.Upstream, v.PreserveHost, v.Enabled, v.WAFMode, v.AuthUser, v.CCRate, v.CCBurst, v.CCAutoBan, v.Captcha, v.RespDetect, v.DynamicMode, v.BotMode, v.BotStrict, v.HTTPRedirect)
 			if err != nil {
 				return fmt.Errorf("创建导入站点失败: %w", err)
 			}

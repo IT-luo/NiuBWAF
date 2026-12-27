@@ -48,7 +48,7 @@ func runProgramUpdateCommand(args []string) (bool, error) {
 			return true, nil
 		}
 		if len(args) == 2 && args[1] == "--help" {
-			_, err := os.Stdout.WriteString("用法: niubwaf program-update [--check | --enable | --disable | --bootstrap | --setup-console [PUBLIC_KEY]]\n")
+			_, err := os.Stdout.WriteString("用法: niubwaf program-update [--check | --enable | --disable | --bootstrap | --recover | --setup-console [PUBLIC_KEY]]\n")
 			return true, err
 		}
 		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {

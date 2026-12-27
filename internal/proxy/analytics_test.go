@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"niubwaf/internal/store"
@@ -65,6 +66,62 @@ func newTestAnalytics() (*Analytics, *fakeAnaStore) {
 	return NewAnalytics(st, nil), st
 }
 
+func TestAnalyticsPeriodVisitorsAndIdleHours(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, st := newTestAnalytics()
+		request := ReqStat{IP: "192.0.2.1", Status: 200}
+		a.Record(request)
+		time.Sleep(time.Hour)
+		a.Record(request)
+		if got := a.Snapshot(6).Totals; got.UV != 1 || got.UVHourlySum {
+			t.Fatalf("same visitor across hours: %+v", got)
+		}
+		time.Sleep(time.Hour)
+		if err := a.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		a.Record(request)
+		a.Record(ReqStat{IP: "192.0.2.2", Status: 200})
+		s := a.Snapshot(6)
+		if s.Totals.UV != 2 || s.Totals.Req != 4 || s.Totals.UVHourlySum {
+			t.Fatalf("period totals = %+v", s.Totals)
+		}
+		if len(s.Hours) != 4 || s.Hours[2].Req != 0 || s.Hours[2].Unobserved || s.Hours[3].UV != 2 {
+			t.Fatalf("expected an idle hour before last two IPs: %+v", s.Hours)
+		}
+		if err := a.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Hour)
+		reader := NewAnalytics(st, nil)
+		reader.Record(request)
+		s = reader.Snapshot(6)
+		if s.Totals.UV != 2 || s.Totals.UVHourlySum || len(s.Hours) != 6 || !s.Hours[4].Unobserved {
+			t.Fatalf("restored period = %+v, hours = %+v", s.Totals, s.Hours)
+		}
+		if got := reader.Snapshot(2).Totals; got.UV != 1 || got.Req != 1 {
+			t.Fatalf("visitors outside selected window: %+v", got)
+		}
+		reader.external[0].PeriodKeyID++
+		if got := reader.Snapshot(6).Totals; got.UV != 5 || !got.UVHourlySum {
+			t.Fatalf("incompatible deployment key = %+v", got)
+		}
+	})
+}
+
+func TestAnalyticsLegacyPeriodUsesHourlySum(t *testing.T) {
+	a, _ := newTestAnalytics()
+	a.external = []*hourBucket{{TS: a.cur.TS - 3600, Req: 3, UV: 2, sealed: true}}
+	a.Record(ReqStat{IP: "192.0.2.1"})
+	if got := a.Snapshot(6).Totals; got.UV != 3 || !got.UVHourlySum {
+		t.Fatalf("legacy period = %+v", got)
+	}
+	if got := a.Snapshot(1).Totals; got.UV != 1 || got.UVHourlySum {
+		t.Fatalf("current hour = %+v", got)
+	}
+}
+
 func kvFind(kvs []KV, key string) (int64, bool) {
 	for _, kv := range kvs {
 		if kv.Key == key {
@@ -108,6 +165,21 @@ func TestAnalyticsUnresolvedAndUnlistedCountries(t *testing.T) {
 	}
 	if len(s.Provinces) != 0 {
 		t.Fatalf("未解析与非中国 IP 不应进入省份榜: %+v", s.Provinces)
+	}
+}
+
+func TestAnalyticsRetainsProvincesOutsideVisitTopTen(t *testing.T) {
+	a, _ := newTestAnalytics()
+	for _, name := range []string{"河北", "山西", "辽宁", "吉林", "江苏", "浙江", "安徽", "福建", "江西", "山东"} {
+		a.geo = stubGeo{info: GeoCity{Country: "CN", Region: name}}
+		a.Record(ReqStat{Status: 200})
+		a.Record(ReqStat{Status: 200})
+	}
+	a.geo = stubGeo{info: GeoCity{Country: "CN", Region: "广东"}}
+	a.Record(ReqStat{Status: 403, Blocked: true})
+	provinces := a.Snapshot(24).Provinces
+	if row, ok := geoFind(provinces, "广东"); !ok || row.Blocked != 1 {
+		t.Fatalf("省份拦截统计遗漏访问量前十以外的地区: %+v", provinces)
 	}
 }
 

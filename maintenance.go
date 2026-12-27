@@ -3,12 +3,10 @@ package main
 import (
 	"context"
 	"log"
-	"niubwaf/internal/background"
 	"time"
 
-	"niubwaf/internal/proxy"
+	"niubwaf/internal/background"
 	"niubwaf/internal/service"
-	"niubwaf/internal/store"
 )
 
 // Registration and waiting are serialized by the HTTP service owner.
@@ -26,7 +24,7 @@ func (tasks serviceJoins) wait() {
 	}
 }
 
-func watchSharedSettings(ctx context.Context, st *store.Store, p *proxy.Proxy) <-chan struct{} {
+func watchSharedSettings(ctx context.Context, refresh func() (bool, error), apply func() error) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -34,17 +32,21 @@ func watchSharedSettings(ctx context.Context, st *store.Store, p *proxy.Proxy) <
 		t := background.Open(ctx, "config.sync")
 		defer t.Close()
 		defer tick.Stop()
+		needsApply := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 				t.Begin()
-				changed, err := st.RefreshSharedSettings()
+				changed, err := refresh()
 				if err != nil {
 					log.Printf("同步进程间配置失败: %v", err)
-				} else if changed {
-					err = p.ApplyConfig()
+				} else if changed || needsApply {
+					// Refresh has already updated the cache. A failed publication
+					// must be retried even if the next snapshot is unchanged.
+					err = apply()
+					needsApply = err != nil
 				}
 				t.End(ctx, err)
 			}
@@ -72,11 +74,17 @@ func runMaintenance(ctx context.Context, maintenance service.Maintenance) <-chan
 			if err != nil {
 				log.Printf("清理历史日志失败: %v", err)
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			sessions.Begin()
 			err = maintenance.PurgeSessions()
 			sessions.End(ctx, err)
 			if err != nil {
 				log.Printf("清理过期控制台会话失败: %v", err)
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			backup.Begin()
 			name, err := maintenance.Backup()

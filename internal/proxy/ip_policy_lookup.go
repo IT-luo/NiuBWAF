@@ -38,7 +38,11 @@ type ipPolicyGeo struct {
 // proxy. The decision covers the IP policy stage of a regular site request.
 func (p *Proxy) LookupIPPolicy(siteID int64, domain, ip string) (IPPolicySnapshot, bool) {
 	p.mu.RLock()
-	site := p.sites[strings.ToLower(domain)]
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	site := p.sites[domain]
+	if site == nil {
+		site = p.siteAliases[domain]
+	}
 	if site == nil || site.ID != siteID {
 		p.mu.RUnlock()
 		return IPPolicySnapshot{}, false

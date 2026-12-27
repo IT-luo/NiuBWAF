@@ -20,6 +20,31 @@ func insertLog(s *Store, ip, action, severity, ts string) {
 	insertLogStatus(s, ip, action, severity, ts, 403)
 }
 
+func TestReputationKeepsOriginalScoringWindowUntilNextBan(t *testing.T) {
+	s := repTestStore(t)
+	const ip = "192.0.2.1"
+	const started = "2026-12-11 05:00:00"
+	const from = "2026-12-11 01:00:00"
+	const until = "2026-12-11 06:00:00"
+	if err := s.UpsertReputationWithWindow(ip, 30, 1, until, "initial", from, started); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertReputationWithWindow(ip, 35, 1, until, "rescored", "2026-12-11 03:00:00", "2026-12-11 05:30:00"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.GetReputation(ip); got == nil || got.BanStarted != started || got.BanWindowStart != from ||
+		got.Score != 30 || got.Reason != "initial" || got.Updated != started {
+		t.Fatalf("original scoring window lost: %+v", got)
+	}
+	if err := s.UpsertReputationWithWindow(ip, 40, 2, "2026-12-11 08:00:00", "new ban", "2026-12-11 04:00:00", until); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.GetReputation(ip); got == nil || got.BanStarted != until || got.BanWindowStart != "2026-12-11 04:00:00" ||
+		got.Score != 40 || got.Reason != "new ban" {
+		t.Fatalf("new scoring window not saved: %+v", got)
+	}
+}
+
 func insertLogStatus(s *Store, ip, action, severity, ts string, status int) {
 	s.DB.Exec(`INSERT INTO attack_logs(ts,client_ip,action,severity,status) VALUES(?,?,?,?,?)`, ts, ip, action, severity, status)
 }
@@ -32,9 +57,10 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		insertLog(s, "10.0.0.1", "waf", "CRITICAL", now)
 	}
-	// B: 5 WARNING cc(=10) + 5 NOTICE blacklist(排除) → 10
+	// B: site CC rejections and ban actions never affect global reputation.
 	for i := 0; i < 5; i++ {
 		insertLog(s, "10.0.0.2", "cc", "WARNING", now)
+		insertLog(s, "10.0.0.2", "cc_ban", "WARNING", now)
 		insertLog(s, "10.0.0.2", "blacklist", "NOTICE", now)
 	}
 	// C: 处置动作 reputation 不计分
@@ -50,7 +76,7 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 		insertLogStatus(s, "10.0.0.5", "semantic", "CRITICAL", now, 200)
 	}
 	windowStart := time.Now().Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
-	scores, err := s.ScoreIPs(windowStart, 10)
+	scores, err := s.ScoreIPs(windowStart, now, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,8 +87,8 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 	if a := got["10.0.0.1"]; a.Score != 30 || a.Count != 10 {
 		t.Errorf("A 期望 score=30 count=10, got %+v", a)
 	}
-	if b := got["10.0.0.2"]; b.Score != 10 || b.Count != 5 {
-		t.Errorf("B 期望 score=10 count=5（blacklist 排除）, got %+v", b)
+	if b, ok := got["10.0.0.2"]; ok {
+		t.Errorf("CC and blacklist events contributed to global reputation: %+v", b)
 	}
 	if _, ok := got["10.0.0.3"]; ok {
 		t.Error("C reputation 处置动作不应计分")
@@ -74,7 +100,7 @@ func TestScoreIPsWeightingAndFilter(t *testing.T) {
 		t.Error("E 状态 200 的语义观察不应计分")
 	}
 	// 阈值过滤
-	hi, _ := s.ScoreIPs(windowStart, 30)
+	hi, _ := s.ScoreIPs(windowStart, now, 30)
 	if len(hi) != 1 || hi[0].IP != "10.0.0.1" {
 		t.Errorf("阈值 30 应仅命中 A, got %+v", hi)
 	}

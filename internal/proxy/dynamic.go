@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"regexp"
@@ -157,8 +159,21 @@ const dynamicTokenHeader = "X-NiuB-Dyn-Token"
 
 // consumeDynToken 优先取请求头，其次扫描请求体隐藏字段。
 func (p *Proxy) consumeDynToken(r *http.Request, body []byte, ip string, siteID int64) bool {
+	return p.consumeRequestToken(r, body, nil, ip, siteID)
+}
+
+func (p *Proxy) consumeRequestToken(r *http.Request, body []byte, upload *io.SectionReader, ip string, siteID int64) bool {
 	if t := r.Header.Get(dynamicTokenHeader); t != "" && p.consumeDynTokenValue(t, ip, siteID) {
 		return true
+	}
+	if upload != nil {
+		loc := dynBodyRe.FindReaderSubmatchIndex(bufio.NewReader(upload))
+		if loc == nil {
+			return false
+		}
+		value := make([]byte, loc[3]-loc[2])
+		_, err := upload.ReadAt(value, int64(loc[2]))
+		return err == nil && p.consumeDynTokenValue(string(value), ip, siteID)
 	}
 	if m := dynBodyRe.FindSubmatch(body); m != nil {
 		return p.consumeDynTokenValue(string(m[1]), ip, siteID)

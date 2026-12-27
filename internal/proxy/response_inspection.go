@@ -236,7 +236,7 @@ func (p *Proxy) injectDynamicResponse(resp *http.Response, r *http.Request, ip s
 	if reason := responseBodyInspectionSkip(r.Method, resp, "text/html", ""); reason != "" {
 		return reason, nil
 	}
-	if encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
+	if encoding := strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ",")); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return "encoding", nil
 	}
 	if resp.ContentLength > limit {

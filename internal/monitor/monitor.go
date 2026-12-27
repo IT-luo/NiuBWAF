@@ -163,9 +163,10 @@ type Monitor struct {
 	diskUsage       DiskUsageFunc
 	now             func() time.Time
 
-	runMu     sync.Mutex
-	startOnce sync.Once
-	done      chan struct{}
+	runMu           sync.Mutex
+	retryAlertWrite bool // protected by runMu, including runs with no new findings
+	startOnce       sync.Once
+	done            chan struct{}
 
 	mu          sync.RWMutex
 	alerts      map[string]*alertState
@@ -317,8 +318,10 @@ func (m *Monitor) run(ctx context.Context, task background.Task) bool {
 			m.mu.Unlock()
 		}
 	}
-	if dirty {
-		if err := m.persistAlerts(); err != nil {
+	if dirty || m.retryAlertWrite {
+		err := m.persistAlerts()
+		m.retryAlertWrite = err != nil
+		if err != nil {
 			collected.errors = append(collected.errors, CheckError{Source: "state", Message: err.Error(), Time: now})
 		}
 	}

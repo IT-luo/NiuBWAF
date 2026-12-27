@@ -24,8 +24,28 @@ function page() {
     ['saveBlockPage','certificates'],['previewBlock','saveRetention']]) {
     vm.runInContext(source.slice(source.indexOf(`async function ${start}(`),source.indexOf(`async function ${end}(`)),ctx);
   }
+  vm.runInContext(source.slice(source.indexOf('async function saveRetention('), source.indexOf('function profile(')), ctx);
   return {$,ctx,requests,history,backups:() => backups};
 }
+
+test('late settings response preserves a newly saved retention period', async () => {
+  const {$,ctx,requests} = page();
+  const loading = ctx.settings();
+  const input = $('#retention');
+  input.value = '90';
+  input.oninput?.();
+  const save = ctx.saveRetention();
+  assert.equal(requests[1].options.body.log_retention_days, '90');
+  requests[1].resolve({});
+  await save;
+  requests[0].resolve({block_page:'', log_retention_days:'30'});
+  await loading;
+  assert.equal(input.value, '90');
+  const next = ctx.settings();
+  requests[2].resolve({block_page:'', log_retention_days:'60'});
+  await next;
+  assert.equal($('#retention').value, '60');
+});
 
 test('block page stays locked through failed and malformed reads, then permits an intentional reset', async () => {
   const {$,ctx,requests} = page();
@@ -91,4 +111,14 @@ test('operations binds history immediately and retries each failed section indep
   assert.equal($('#audit-feed-disable').disabled,false);
   assert.equal($('#inspection-save').disabled,false);
   assert.equal(backups(),1);
+});
+
+test('operations keeps the running version reported by the update endpoint over a late stats response', async () => {
+  const {$,ctx,requests} = page();
+  ctx.initProgramUpdate = (_, showVersion) => showVersion('v1.5.4');
+  const loading = ctx.operations();
+  assert.equal($('#ops-version').textContent, 'v1.5.4');
+  for (const request of requests) request.resolve(request.url === '/api/stats' ? {version: 'v1.5.1'} : {});
+  await loading;
+  assert.equal($('#ops-version').textContent, 'v1.5.4');
 });
